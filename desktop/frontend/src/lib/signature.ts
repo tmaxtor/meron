@@ -139,6 +139,10 @@ export function signatureForms(html: string): Signature {
   return { html, text: signatureToText(html) }
 }
 
+export function signatureHasImage(signature: Signature): boolean {
+  return /<img\b/i.test(signature.html) && imageSources(signature.html).length > 0
+}
+
 /**
  * Where the signature lands relative to whatever the draft was seeded with.
  * 'aboveQuote' for a forward, whose seeded body is the quoted message: the

@@ -82,6 +82,16 @@ describe('QuickReplySignatureToggle', () => {
     expect(compose$.quickReplySignatureOff.get()).toBe(false)
   })
 
+  it('can turn off a signature that contains only an image', () => {
+    settings$.signature.set('<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="Logo">')
+    const { getByRole } = render(<QuickReplySignatureToggle />)
+    const button = getByRole('switch')
+    expect(button.getAttribute('aria-checked')).toBe('true')
+
+    fireEvent.click(button)
+    expect(compose$.quickReplySignatureOff.get()).toBe(true)
+  })
+
   it("can't be switched on while the box holds another copy of the signature", () => {
     compose$.quickReplySignatureOff.set(true)
     compose$.quickReplySignatureUnmanaged.set(true)

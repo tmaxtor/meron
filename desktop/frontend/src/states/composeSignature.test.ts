@@ -16,6 +16,8 @@ import { settings$ } from './settings'
 import { ui$ } from './ui'
 import { mail$ } from './mail'
 
+const signatureLogo = '<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="Logo">'
+
 const message = (overrides: Partial<Message> = {}): Message => ({
   id: 'm1',
   account_id: 'acc-notification',
@@ -473,6 +475,55 @@ describe('signature in the quick reply', () => {
     // And the box behind the new tab is a fresh quick reply.
     expect(compose$.composer.get()).toBe('')
     expect(compose$.quickReplySignatureOff.get()).toBe(false)
+  })
+
+  it('carries the typed reply and its signature image into the full editor', () => {
+    setUpThread()
+    settings$.signature.set(signatureLogo)
+    startFreshQuickReply()
+    compose$.composer.set('Reply text')
+
+    openReplyInFullEditor()
+
+    const draft = compose$.tabs.get()[0].compose
+    expect(draft?.rich).toBe(true)
+    expect(draft?.html).toBe(`<p>Reply text</p><p></p>${signatureLogo}`)
+  })
+
+  it.each([false, true])('sends a signature image inline only while the signature is on (off=%s)', async (off) => {
+    setUpThread()
+    settings$.signature.set(`<p>from u2</p>${signatureLogo}`)
+    startFreshQuickReply()
+    compose$.composer.set('Reply text')
+    compose$.quickReplySignatureOff.set(off)
+    ;(window as any).go.main.App.Invoke = async (command: string, payload: unknown) => {
+      calls.push({ command, payload })
+      if (command === 'mail.allocateIdentity') return { message_id: 'sent@example.com' }
+      if (command === 'mail.folderList') return { folders: [] }
+      if (command === 'mail.threadList') return { threads: [] }
+      return {}
+    }
+
+    await sendReply()
+
+    const sent = calls.find((call) => call.command === 'mail.send')?.payload as {
+      body: string
+      html: string
+      attachments: { inline_id: string; mime: string; data: string }[]
+    }
+    if (off) {
+      expect(sent.body).toBe('Reply text')
+      expect(sent.attachments).toEqual([])
+      expect(sent.html).not.toContain('alt="Logo"')
+    } else {
+      expect(sent.body).toContain('Reply text\n\nfrom u2')
+      expect(sent.attachments).toHaveLength(1)
+      const image = sent.attachments[0]
+      expect(image.mime).toBe('image/gif')
+      expect(image.data).toBe('R0lGODlhAQABAAAAACw=')
+      expect(sent.html).toContain(`src="cid:${image.inline_id}" alt="Logo"`)
+      expect(sent.html.match(/from u2/g)).toHaveLength(1)
+    }
   })
 
   it('gives the full editor no signature when it was switched off', () => {

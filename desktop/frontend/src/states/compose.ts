@@ -15,6 +15,7 @@ import {
   optedOutMark,
   resolveSignature,
   signatureForms,
+  signatureHasImage,
   type Signature,
   type SignaturePlacement,
   type SignatureTracking,
@@ -138,24 +139,24 @@ export function openComposeTab(seed?: ComposeSeed): string | undefined {
   // the reply then goes out from the selected or first sendable account.
   const seededAccountId = sendable.some((acc) => acc.id === seed?.accountId) ? seed?.accountId : undefined
   const accountId = seededAccountId ?? sendable.find((acc) => acc.id === selected)?.id ?? sendable[0].id
-  // Only a truly blank compose (no seeded body) should pick up the account's
-  // HTML/plain preference; reply/forward/mailto paths that seed plain `text`
-  // stay plain since the editor only ever hydrates from `html`.
+  // A seeded plain body stays plain by default. Promote it for a signature
+  // image or an HTML quote, converting the seed text for the rich editor.
   const hasSeededBody = !!(seed?.text || seed?.html)
   const account = sendable.find((acc) => acc.id === accountId)
 
   // The signature is inserted into the body up front so it is editable (and
   // visible) like the rest of the draft, rather than appearing at send time.
   const quote = seed?.quote
+  const accountSignature = resolveSignatureFor(account)
+  const signature = seed?.noSignature || seed?.signatureOff ? undefined : accountSignature
   const rich = seed?.rich ?? (hasSeededBody ? false : (account?.conversation_html ?? true))
+  const needsSignatureHtml = seed?.rich === undefined && hasSeededBody && !!signature && signatureHasImage(signature)
   // An HTML original is quoted as HTML, so the reply goes rich with it.
   const seeded =
-    quote?.rich && !rich
+    (quote?.rich || needsSignatureHtml) && !rich
       ? { rich: true, html: seed?.html || textToHtml(seed?.text ?? ''), text: '' }
       : { rich, html: seed?.html ?? '', text: seed?.text ?? '' }
   const placement = seed?.signaturePlacement ?? 'belowText'
-  const accountSignature = resolveSignatureFor(account)
-  const signature = seed?.noSignature || seed?.signatureOff ? undefined : accountSignature
   // The placement is recorded even when the account sends no signature, so a
   // forward that later moves to an account with one still puts it above the
   // quote rather than after it. A body this app did not compose (a saved draft,
@@ -495,7 +496,7 @@ export async function forwardMessage(message: Message) {
     bcc: '',
     showCcBcc: false,
     subject: forwardedSubject(message.subject),
-    rich,
+    rich: rich || undefined,
     html,
     text: rich ? '' : forwardedPlainBody(message),
     title: forwardedSubject(message.subject),

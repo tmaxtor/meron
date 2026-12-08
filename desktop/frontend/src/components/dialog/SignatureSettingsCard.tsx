@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
-import { CodeXml, PenLine } from 'lucide-react'
+import { CodeXml, ImagePlus, PenLine } from 'lucide-react'
 import { EditorContent, useEditor } from '@tiptap/react'
 import { StarterKit } from '@tiptap/starter-kit'
 import { useValue } from '@legendapp/state/react'
 import { useTranslation } from '../../lib/i18n'
+import { chooseBrowserFiles } from '../../lib/browserFilePicker'
 import { settings$ } from '../../states/settings'
 import { accounts$, setAccountSignature } from '../../states/accounts'
+import { showToast } from '../../states/ui'
 import { accountSignaturePayload, savedSignatureHtml, unsupportedSignatureMarkup } from '../../lib/signature'
 import type { Account, AccountSignature } from '../../types'
 import { ComposerToolbar, ToolbarButton } from '../composer/ComposerToolbar'
@@ -61,8 +63,13 @@ function SignatureEditor({
   // paste does. All are read before any is inserted, so they land together
   // and in order rather than each at wherever the previous one left the caret.
   const insertImageFiles = async (files: File[], at?: number) => {
-    const sources = await Promise.all(files.map(readAsDataUrl))
-    if (!editor || editor.isDestroyed) return
+    if (files.length === 0) return
+    const sources = await Promise.all(files.map(readAsDataUrl)).catch(() => null)
+    if (!editor || editor.isDestroyed || !editor.isEditable) return
+    if (!sources) {
+      showToast(t('chat.failedToChooseImages'), 'error')
+      return
+    }
     const images = sources.map((src, i) => ({ type: 'image', attrs: { src, alt: files[i].name } }))
     const chain = editor.chain().focus()
     if (at === undefined) chain.insertContent(images).run()
@@ -164,6 +171,14 @@ function SignatureEditor({
 
   if (!editor) return null
 
+  const pickImages = async () => {
+    const files = await chooseBrowserFiles({ accept: 'image/*', multiple: true })
+    if (!files) return
+    const images = files.filter((file) => file.type.toLowerCase().startsWith('image/') && file.size > 0)
+    if (images.length !== files.length) showToast(t('chat.failedToChooseImages'), 'error')
+    await insertImageFiles(images)
+  }
+
   const sourceToggle = (
     <ToolbarButton active={source !== null} onClick={toggleSource} title={t('settings.signature.editHtml')}>
       <CodeXml size={15} />
@@ -175,7 +190,21 @@ function SignatureEditor({
   return (
     <div className="first:[&>:first-child]:rounded-t-2xl">
       {source === null ? (
-        <ComposerToolbar editor={editor} trailing={sourceToggle} />
+        <ComposerToolbar
+          editor={editor}
+          trailing={
+            <>
+              <ToolbarButton
+                active={false}
+                onClick={() => void pickImages()}
+                title={t('composer.actions.insertInlineImages')}
+              >
+                <ImagePlus size={15} />
+              </ToolbarButton>
+              {sourceToggle}
+            </>
+          }
+        />
       ) : (
         <div className="flex shrink-0 items-center justify-end border-b border-border bg-header px-3 py-1.5 select-none">
           {sourceToggle}

@@ -42,6 +42,7 @@ import {
 } from './composeReply'
 import { mayQuoteInto, ownSentCrypto } from '../lib/crypto'
 import { fitImageSize, imageSize } from '../lib/imageSize'
+import { bodyWithSignature, signatureHasImage, textWithTrailingSignature } from '../lib/signature'
 import { allocateMessageIdentity, compose$, newDraftMessageId } from './composeState'
 import {
   cancelQuickReplyDraftSave,
@@ -55,7 +56,7 @@ import {
   quickReplyDraftSaveInFlight,
   quickReplyScope,
   waitForQuickReplyRead,
-  quickReplyOutgoingText,
+  quickReplySignature,
   nextQuickReplyOwnershipTick,
   type QuickReplySendClaim,
   quickReplySendHydrationGuards,
@@ -114,7 +115,6 @@ export async function sendReply() {
   const pending = waitForQuickReplyRead()
   if (pending) await pending
   if (scope !== quickReplyScope) return
-  const composerText = quickReplyOutgoingText()
   const attachments = compose$.composerAttachments.get()
   const activeT = getActiveThread()
   const selectedAcc = ui$.selectedAccount.get()
@@ -127,6 +127,9 @@ export async function sendReply() {
   const activeAcc = accounts.find((acc) => acc.id === replyAccountId) || accounts[0] || null
   if (!replyAccountId || replyAccountId === 'unified') return
   if (activeAcc?.provider === 'rss' || activeAcc?.auth_type === 'rss' || isLocalAccountId(replyAccountId)) return
+  const composerText = compose$.composer.peek()
+  const signature = compose$.quickReplySignatureOff.peek() ? null : quickReplySignature(activeT)
+  const text = textWithTrailingSignature(composerText, signature?.text ?? '')
 
   // Claim the box now, synchronously: the thread load and identity allocation
   // below are awaits the user can keep typing through, and an autosave that
@@ -144,7 +147,7 @@ export async function sendReply() {
         message.thread_id === activeT.thread_id &&
         isDraftFolder(message.folder_id, message.account_id) &&
         !!message.message_id &&
-        (message.body ?? '') === composerText,
+        (message.body ?? '') === text,
     )
     .sort((left, right) => right.date - left.date)[0]
   const claim: QuickReplySendClaim = {
@@ -183,7 +186,6 @@ export async function sendReply() {
   // it — the original stranded-draft symptom. Typing on re-arms it.
   cancelQuickReplyDraftSave()
 
-  const text = composerText
   // Whether this reply is encrypted, decided now: the awaits below let the user
   // open another thread, whose choice must not decide for this reply (its send,
   // or the draft a failed send is rescued into). The thread load can only raise
@@ -194,7 +196,12 @@ export async function sendReply() {
   const encryptChosen = compose$.quickReplyEncrypt.peek()?.threadId === activeT.thread_id
   const prepared = prepareConversationAttachments(attachments)
   const sendAttachments = prepared.attachments
-  const html = prepared.hasInlineImages ? conversationHtmlBody(text, sendAttachments) : ''
+  const imageSignature = signature && signatureHasImage(signature) ? signature : null
+  const replyText = imageSignature ? composerText : text
+  const replyHtml = prepared.hasInlineImages ? conversationHtmlBody(replyText, sendAttachments) : ''
+  const html = imageSignature
+    ? bodyWithSignature({ rich: true, text, html: replyHtml || textToHtml(replyText) }, imageSignature).html
+    : replyHtml
   const subject = replySubject(activeT.subject, pickReplyTarget(activeT))
   const tempId = `${LOCAL_SEND_PREFIX}${Date.now()}`
   // Recipients and threading follow the reply target, which the thread load
@@ -436,16 +443,15 @@ export async function sendReply() {
   // A saved quoted reply carried back into the box already holds its quote.
   if (quote && !bodyHasReplyQuote(text, quote)) {
     const body = text.trim() ? `${text.replace(/\n+$/, '')}\n\n${quote.text}` : quote.text
-    if (!quote.rich && !html) {
-      outgoing = { ...outgoing, body }
-    } else {
-      // The original's inline images are served from the media cache; they go
-      // out as attachments of this reply, like a forward's.
-      const prepared = await prepareInlineImages(
-        inlineRichStyles(`${html || textToHtml(text)}${quote.html}`),
-        sendAttachments,
-      )
-      outgoing = { body, html: prepared.html, attachments: prepared.attachments }
+    outgoing = { ...outgoing, body, html: quote.rich || html ? `${html || textToHtml(text)}${quote.html}` : '' }
+  }
+  if (imageSignature || outgoing.html !== html) {
+    // Signature data URLs and the quote's cached images go out as MIME parts.
+    try {
+      const prepared = await prepareInlineImages(inlineRichStyles(outgoing.html), outgoing.attachments)
+      outgoing = { ...outgoing, ...prepared }
+    } catch (error) {
+      throw abortUnsent(error)
     }
   }
 

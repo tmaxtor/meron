@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
-import { act, cleanup, fireEvent, render } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import type { Editor } from '@tiptap/react'
 import * as tiptapReact from '@tiptap/react'
 import { accounts$ } from '../../states/accounts'
@@ -173,6 +173,22 @@ describe('AccountSignatureCard', () => {
     const saved = signatureCalls()[0].payload.signature.html
     expect(saved).toContain(hosted)
     expect(saved).toContain(embedded)
+  })
+
+  it('embeds a chosen file and saves it with the signature', async () => {
+    const view = render(<AccountSignatureCard account={accounts$.peek()[0]} />)
+    fireEvent.click(view.getByTitle('Insert inline images'))
+    const picker = document.querySelector<HTMLInputElement>('input[type="file"]')!
+    expect(picker.accept).toBe('image/*')
+    expect(picker.multiple).toBe(true)
+
+    const logo = new File(['GIF'], 'logo.gif', { type: 'image/gif' })
+    fireEvent.change(picker, { target: { files: [logo] } })
+    await waitFor(() => expect(editorHtml()).toContain('src="data:image/gif;base64,R0lG"'))
+
+    await act(async () => view.unmount())
+    expect(signatureCalls()).toHaveLength(1)
+    expect(signatureCalls()[0].payload.signature.html).toContain('alt="logo.gif"')
   })
 
   const settle = () =>

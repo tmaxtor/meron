@@ -1,4 +1,5 @@
 import { useValue } from '@legendapp/state/react'
+import { signatureHasImage } from '../../lib/signature'
 import { accounts$ } from '../../states/accounts'
 import { compose$ } from '../../states/composeState'
 import { quickReplySignature, setQuickReplySignatureOff } from '../../states/quickReply'
@@ -21,13 +22,13 @@ export function QuickReplySignatureToggle() {
   useValue(settings$.signature)
   const off = useValue(compose$.quickReplySignatureOff)
   const unmanaged = useValue(compose$.quickReplySignatureUnmanaged)
-  const signature = quickReplySignature().text
-  if (!signature) return null
+  const signature = quickReplySignature()
+  if (!signature.text && !signatureHasImage(signature)) return null
   return (
     <SignatureToggle
       size="md"
       state={unmanaged ? 'unmanaged' : off ? 'off' : 'on'}
-      signature={signature}
+      signature={signature.text}
       onChange={(on) => setQuickReplySignatureOff(!on)}
     />
   )
