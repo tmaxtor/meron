@@ -50,6 +50,7 @@ const APPEARANCE_SETTINGS: &[&str] = &[
     "font_family",
     "font_scale",
     "light_theme_id",
+    "message_body_appearance",
     "message_font_family",
     "message_font_scale",
     "mobile.app.app_font_scale_v1",

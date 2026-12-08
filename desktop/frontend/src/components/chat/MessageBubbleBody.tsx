@@ -4,6 +4,7 @@ import type { ReactNode } from 'react'
 import { Copy } from 'lucide-react'
 import { useTranslation } from '../../lib/i18n'
 import { copyText, openExternal } from '../../lib/native'
+import { cssVarStyle } from '../../lib/themes'
 import { thread$ } from '../../states/thread'
 import type { Message } from '../../types'
 import {
@@ -23,7 +24,8 @@ import { matchRanges } from './frameSearchHighlight'
 import { isQuoteUnfolded, setQuoteUnfolded, splitQuotedBody } from './quoteFold'
 import { foldStartWithOwnSignature, useOwnSignatureComposerText, useOwnSignatureText } from './ownSignatureFold'
 import { ConversationScrollIntentContext } from './useConversationScroll'
-import type { FrameSurface } from './frameTheme'
+import { surfaceColor, type FrameSurface } from './frameTheme'
+import { useMessageBodyTheme } from './useFrameTheme'
 
 const setHoveredLink = (url: string | null) => thread$.hoveredLink.set(url)
 
@@ -89,7 +91,25 @@ export function MessageBubbleBody({
   const ownSignature = useOwnSignatureText(message)
   const ownComposerSignature = useOwnSignatureComposerText(message)
 
-  const boxStyle = fullHeight ? undefined : { maxHeight: MESSAGE_BODY_MAX_HEIGHT }
+  const bodyTheme = useMessageBodyTheme()
+  const boxStyle = {
+    maxHeight: fullHeight ? undefined : MESSAGE_BODY_MAX_HEIGHT,
+    ...(bodyTheme && {
+      ...cssVarStyle(bodyTheme.tokens),
+      backgroundColor: surfaceColor(bodyTheme.tokens, outgoing, surface),
+      // The right padding reserves room for the scrollbar outside the body.
+      backgroundClip: 'content-box',
+      color:
+        surface === 'row'
+          ? bodyTheme.tokens.textPrimary
+          : outgoing
+            ? bodyTheme.tokens.bubbleOutText
+            : bodyTheme.tokens.bubbleInText,
+      colorScheme: bodyTheme.appearance,
+    }),
+  }
+  const codeBackground =
+    bodyTheme?.appearance === 'dark' ? 'bg-white/10' : bodyTheme ? 'bg-black/5' : 'bg-black/5 dark:bg-white/10'
   const boxClass = fullHeight ? 'relative' : 'relative overflow-y-auto'
   if (useHtmlBody && !translatedBody) {
     return (
@@ -159,7 +179,11 @@ export function MessageBubbleBody({
           key={`${keyPrefix}-match-${start}`}
           data-search-active={active ? 'true' : undefined}
           className={`rounded px-0.5 ${
-            active ? 'bg-amber-300 text-black' : 'bg-amber-200/70 text-inherit dark:bg-amber-400/35'
+            active
+              ? 'bg-amber-300 text-black'
+              : bodyTheme
+                ? 'bg-amber-200/70 text-black'
+                : 'bg-amber-200/70 text-inherit dark:bg-amber-400/35'
           }`}
         >
           {content.slice(start, to)}
@@ -191,7 +215,7 @@ export function MessageBubbleBody({
         return (
           <code
             key={`${keyPrefix}-${index}`}
-            className="rounded bg-black/5 px-1 py-0.5 font-mono text-[0.9em] text-primary dark:bg-white/10"
+            className={`rounded px-1 py-0.5 font-mono text-[0.9em] text-primary ${codeBackground}`}
           >
             {renderHighlightedPlainText(chunk.text, `${keyPrefix}-code-${index}`)}
           </code>
@@ -216,7 +240,7 @@ export function MessageBubbleBody({
             >
               <Copy size={13} />
             </button>
-            <pre className="m-0 max-w-full overflow-x-auto rounded-lg border border-border/60 bg-black/5 px-3 py-2.5 pr-11 pb-2 font-mono text-[calc(0.8125rem*var(--me-message-scale))] leading-relaxed text-primary shadow-inner dark:bg-white/10">
+            <pre className={`m-0 max-w-full overflow-x-auto rounded-lg border border-border/60 px-3 py-2.5 pr-11 pb-2 font-mono text-[calc(0.8125rem*var(--me-message-scale))] leading-relaxed text-primary shadow-inner ${codeBackground}`}>
               <code className="block min-w-max whitespace-pre">{block.content}</code>
             </pre>
           </div>

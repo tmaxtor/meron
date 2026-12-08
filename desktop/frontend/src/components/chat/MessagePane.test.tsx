@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it } from 'bun:test'
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { MessagePane } from './MessagePane'
+import { ConversationToolbarSettings } from '../dialog/ConversationToolbarSettings'
 import {
   activateConversationTab,
   openThreadTab,
@@ -16,7 +17,8 @@ import { mail$ } from '../../states/mail'
 import { threadData$, threadRequests } from '../../states/threadData'
 import { thread$, openThreadSearch, revealRemote, setAllMessagesExpanded } from '../../states/thread'
 import { forgetThreadViews, threadView } from '../../states/threadView'
-import { settings$ } from '../../states/settings'
+import { DEFAULT_CONVERSATION_TOOLBAR, settings$ } from '../../states/settings'
+import { DARKENED_ATTR } from './frameTheme'
 import { ui$ } from '../../states/ui'
 import type { Account, Message } from '../../types'
 
@@ -87,6 +89,79 @@ afterEach(async () => {
   forgetThreadViews()
   settings$.conversationLayout.set('chat')
   delete (window as any).go
+})
+
+it('pins a reading toggle and changes HTML and plain text bodies in either interface theme', async () => {
+  const initialTheme = settings$.themeId.peek()
+  settings$.themeId.set('light')
+  const view = render(
+    <>
+      <ConversationToolbarSettings />
+      <MessagePane />
+    </>,
+  )
+  try {
+    await waitFor(() => expect(view.container.querySelector('iframe')).not.toBeNull())
+    const showDark = 'Use dark message background'
+    const showLight = 'Use light message background'
+    expect(view.queryByRole('button', { name: showDark })).toBeNull()
+
+    const toggle = view.getByRole('switch', { name: 'Switch message background' })
+    fireEvent.click(toggle)
+    const moon = view.getByRole('button', { name: showDark })
+    expect(moon.querySelector('svg.lucide-moon')).not.toBeNull()
+
+    const frame = view.container.querySelector('iframe')!
+    const doc = new DOMParser().parseFromString(frame.getAttribute('srcdoc')!, 'text/html')
+    // A styled HTML message needs the existing dark-body rendering path.
+    doc.body.style.backgroundColor = '#fff'
+    Object.defineProperty(doc, 'readyState', { value: 'interactive' })
+    Object.defineProperty(doc.documentElement, 'clientWidth', { value: 300 })
+    Object.defineProperty(frame, 'contentDocument', { get: () => doc })
+    fireEvent.load(frame)
+    await waitFor(() => expect(frame.style.visibility).toBe('visible'))
+    expect(doc.documentElement.hasAttribute(DARKENED_ATTR)).toBe(false)
+
+    fireEvent.click(moon)
+    const sun = view.getByRole('button', { name: showLight })
+    expect(sun.querySelector('svg.lucide-sun')).not.toBeNull()
+    await waitFor(() => expect(doc.documentElement.hasAttribute(DARKENED_ATTR)).toBe(true))
+    expect(document.documentElement.classList.contains('dark')).toBe(false)
+
+    act(() => settings$.themeId.set('dark'))
+    fireEvent.click(sun)
+    expect(view.getByRole('button', { name: showDark }).querySelector('svg.lucide-moon')).not.toBeNull()
+    await waitFor(() => expect(doc.documentElement.hasAttribute(DARKENED_ATTR)).toBe(false))
+    expect(doc.documentElement.style.getPropertyValue('color-scheme')).toBe('light')
+    expect(document.documentElement.classList.contains('dark')).toBe(true)
+
+    doc.body.style.backgroundColor = '#111'
+    fireEvent.click(view.getByRole('button', { name: showDark }))
+    expect(doc.documentElement.hasAttribute(DARKENED_ATTR)).toBe(false)
+    fireEvent.click(view.getByRole('button', { name: showLight }))
+    expect(doc.documentElement.hasAttribute(DARKENED_ATTR)).toBe(true)
+
+    act(() => thread$.conversationModeOverrides.local.set('plain'))
+    await waitFor(() => expect(view.container.querySelector('iframe')).toBeNull())
+    const plainBody = view.getByText('Body').closest('div')!
+    expect(plainBody.style.colorScheme).toBe('light')
+    const lightBackground = plainBody.style.backgroundColor
+    expect(lightBackground).not.toBe('')
+    fireEvent.click(view.getByRole('button', { name: showDark }))
+    expect(plainBody.style.colorScheme).toBe('dark')
+    expect(plainBody.style.backgroundColor).not.toBe(lightBackground)
+
+    fireEvent.click(view.getByRole('switch', { name: 'Switch message background' }))
+    expect(view.queryByRole('button', { name: showLight })).toBeNull()
+    expect(plainBody.style.backgroundColor).toBe('')
+  } finally {
+    act(() => {
+      thread$.conversationModeOverrides.local.delete()
+      settings$.themeId.set(initialTheme)
+      settings$.conversationToolbar.set(DEFAULT_CONVERSATION_TOOLBAR)
+      settings$.messageBodyAppearance.set(null)
+    })
+  }
 })
 
 it('keeps Current and pinned scrollers mounted with independent search state', async () => {
@@ -182,6 +257,7 @@ it('keeps a single quick-reply editor across conversation and reader switches', 
   ;(window as any).go.main.App.Invoke = async (command: string, payload: any) => {
     if (command === 'mail.threadRead') return { messages: [{ ...message(payload.thread_id), account_id: 'acc' }] }
     if (command === 'mail.allocateIdentity') return { message_id: 'draft@example.com' }
+    if (command === 'pgp.keys.forRecipients') return { enabled: false, own_key_unusable: false, missing: [] }
     return { ok: true }
   }
   const view = render(<MessagePane />)

@@ -72,6 +72,8 @@ export interface BubbleTheme {
   appearance: Appearance
   /** Draw a light self-styled message inverted rather than as a light card. */
   darkenStyled: boolean
+  /** Invert an authored dark canvas when the toolbar selects light reading. */
+  lightenStyled?: boolean
   text: string
   link: string
   /** Code blocks and inline code. */
@@ -115,7 +117,7 @@ export type FrameSurface = 'bubble' | 'draft' | 'row'
 const DRAFT_BUBBLE_OPACITY = 0.55
 
 /** The colour of the surface a frame sits on, for a darkened body to blend onto. */
-function surfaceColor(tokens: ThemeTokens, outgoing: boolean, surface: FrameSurface): string {
+export function surfaceColor(tokens: ThemeTokens, outgoing: boolean, surface: FrameSurface): string {
   if (surface === 'row') return tokens.bgChats
   // A draft's bubble is see-through; over the conversation's own background it
   // comes out as this. A wallpaper behind it can't be matched from in here.

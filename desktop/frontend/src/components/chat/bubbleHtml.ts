@@ -515,9 +515,9 @@ export function applyBubbleTheme(doc: Document, theme: BubbleTheme, preparedCanv
   } = preparedCanvas ?? frameCanvas(doc, theme.appearance, LIGHT_ON_DARK_TEXT, needsCanvas)
   const palette = canvas && colorTone(canvas) !== 'dark' ? DEFAULT_BUBBLE_THEME : theme
   const text = declaredText ?? palette.text
-  const darkened = darkensCanvas(theme.appearance, theme.darkenStyled, canvas)
-  // A darkened canvas blends into the bubble, so there is no card left to inset.
-  const inset = framePaints && !darkened
+  const floor = bubbleInversionFloor(theme, canvas)
+  // An inverted canvas blends into the bubble, so there is no card left to inset.
+  const inset = framePaints && floor === null
 
   const vars: Array<[string, string | null]> = [
     // The canvas itself is painted on the body by `frameCanvas`; a canvas of
@@ -539,7 +539,7 @@ export function applyBubbleTheme(doc: Document, theme: BubbleTheme, preparedCanv
     ...chipFills(v, palette.appearance === 'dark'),
     [v('highlight-text'), palette.highlightText],
     [v('darkened-backdrop'), theme.darkenedBackdrop],
-    [v('darkened-floor'), darkenedFloor(theme.darkenedBackdrop)],
+    [v('darkened-floor'), floor],
   ]
   for (const [name, value] of vars) {
     if (value === null) style.removeProperty(name)
@@ -550,10 +550,16 @@ export function applyBubbleTheme(doc: Document, theme: BubbleTheme, preparedCanv
   // an opaque white backdrop from the engine, and the dark palette above ends
   // up as light text on white. Important, so a sender's `:root` can't undo it.
   style.setProperty('color-scheme', theme.appearance, 'important')
-  if (!preparedCanvas) setDarkened(doc, darkened, darkenedFloor(theme.darkenedBackdrop))
+  if (!preparedCanvas) setDarkened(doc, floor !== null, floor ?? '')
 }
 
-/** Theme large documents in small batches before the first visible measurement. */
+function bubbleInversionFloor(theme: BubbleTheme, canvas: string | null): string | null {
+  if (darkensCanvas(theme.appearance, theme.darkenStyled, canvas)) return darkenedFloor(theme.darkenedBackdrop)
+  // White leaves the authored colors uncapped so the filter can lighten them.
+  if (theme.lightenStyled && canvas && colorTone(canvas) === 'dark') return '#ffffff'
+  return null
+}
+
 /** The quote chip's fills: MessageBubbleBody's `bg-black/5`, `hover:bg-black/10`,
  * `aria-expanded:bg-black/15` on light, and their `white/10`, `/15`, `/25` on dark. */
 const CHIP_LIGHT = { rest: 'rgba(0, 0, 0, 0.05)', hover: 'rgba(0, 0, 0, 0.1)', open: 'rgba(0, 0, 0, 0.15)' }
@@ -573,6 +579,7 @@ function chipFills(v: (name: string) => string, dark: boolean): Array<[string, s
   ]
 }
 
+/** Theme large documents in small batches before the first visible measurement. */
 export async function applyBubbleThemeAsync(doc: Document, theme: BubbleTheme, cancelled: () => boolean) {
   await new Promise<void>((resolve) => window.setTimeout(resolve, 0))
   if (cancelled()) return
@@ -580,10 +587,6 @@ export async function applyBubbleThemeAsync(doc: Document, theme: BubbleTheme, c
   const canvas = await frameCanvasAsync(doc, theme.appearance, LIGHT_ON_DARK_TEXT, needsCanvas, cancelled)
   if (!canvas || cancelled()) return
   applyBubbleTheme(doc, theme, canvas)
-  await setDarkenedAsync(
-    doc,
-    darkensCanvas(theme.appearance, theme.darkenStyled, canvas.background),
-    darkenedFloor(theme.darkenedBackdrop),
-    cancelled,
-  )
+  const floor = bubbleInversionFloor(theme, canvas.background)
+  await setDarkenedAsync(doc, floor !== null, floor ?? '', cancelled)
 }

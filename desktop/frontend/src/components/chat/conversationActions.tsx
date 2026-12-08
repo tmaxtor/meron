@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Archive, Download, ExternalLink, ListPlus, Printer, ShieldAlert, Star, Trash2 } from 'lucide-react'
+import { Archive, Download, ExternalLink, ListPlus, Moon, Printer, ShieldAlert, Star, Sun, Trash2 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { useValue } from '@legendapp/state/react'
 import { printThread } from '../../lib/printMail'
@@ -17,6 +17,7 @@ import { accountFolderForRole } from '../../lib/unifiedFolders'
 import { settings$ } from '../../states/settings'
 import type { ConversationToolbarAction } from '../../states/settings'
 import type { Message } from '../../types'
+import { useMessageBodyTheme } from './useFrameTheme'
 
 /** What Settings shows for each action that can be pinned to the toolbar. */
 export const CONVERSATION_ACTION_META: Record<ConversationToolbarAction, { icon: LucideIcon; labelKey: string }> = {
@@ -28,6 +29,7 @@ export const CONVERSATION_ACTION_META: Record<ConversationToolbarAction, { icon:
   print: { icon: Printer, labelKey: 'chat.actions.printThread' },
   saveEml: { icon: Download, labelKey: 'chat.actions.saveAsEml' },
   openInNewWindow: { icon: ExternalLink, labelKey: 'threads.actions.openInNewWindow' },
+  messageBodyAppearance: { icon: Moon, labelKey: 'settings.appearance.messageBodyAppearance' },
 }
 
 export type ConversationAction = {
@@ -58,6 +60,8 @@ export function useConversationActions(
   const isRSS = isRssAccount(account, thread.account_id)
   const isLocal = isLocalAccountId(thread.account_id)
   const tasksEnabled = useValue(settings$.tasksEnabled)
+  const bodyTheme = useMessageBodyTheme()
+  const darkBody = bodyTheme?.appearance === 'dark'
   const [printing, setPrinting] = useState(false)
 
   // The same wording, and the same permanence in Trash, as the thread list's menu.
@@ -133,6 +137,12 @@ export function useConversationActions(
       // Already the conversation's own window.
       available: !threadWindowSession,
       run: () => void openThreadWindow(thread.thread_id, thread, scope),
+    },
+    messageBodyAppearance: {
+      icon: darkBody ? Sun : Moon,
+      label: t(darkBody ? 'chat.useLightMessageBackground' : 'chat.useDarkMessageBackground'),
+      available: true,
+      run: () => settings$.messageBodyAppearance.set(darkBody ? 'light' : 'dark'),
     },
   }
   return { actions, printing }

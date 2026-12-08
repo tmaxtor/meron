@@ -1,6 +1,8 @@
 [Desktop Entry]
 Name=Meron
 Comment=Modern mail and feed client
+# Use GNOME Platform 50 or newer for Flatpak launchers.
+# Pin GNOME Platform 50 if a newer runtime shows a blank gray window.
 Exec=/app/bin/meron %U
 Type=Application
 Categories=Network;Email;Feed;

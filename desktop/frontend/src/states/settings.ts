@@ -79,6 +79,7 @@ export const CONVERSATION_TOOLBAR_ACTIONS = [
   'print',
   'saveEml',
   'openInNewWindow',
+  'messageBodyAppearance',
 ] as const
 export type ConversationToolbarAction = (typeof CONVERSATION_TOOLBAR_ACTIONS)[number]
 export const DEFAULT_CONVERSATION_TOOLBAR: ConversationToolbarAction[] = ['archive', 'delete', 'tasks', 'star']
@@ -155,6 +156,8 @@ export type Settings = {
   /** Whether a message that brings its own light design is drawn inverted under
    *  a dark theme, instead of as a light card (see `darkensCanvas`). */
   darkMessageBodies: boolean
+  /** Reading appearance selected with the conversation toolbar button. */
+  messageBodyAppearance: Appearance | null
   /** Whether a bubble shrinks a table too wide for it to fit, instead of scrolling it. */
   autoFitMessages: boolean
   /** Whether to overlay an inbox unread-count badge on side navigation account avatars. */
@@ -288,6 +291,7 @@ const DB_KEY = {
   showThreadAvatars: 'show_thread_avatars',
   threadPreviewLine: 'thread_preview_line',
   darkMessageBodies: 'dark_message_bodies',
+  messageBodyAppearance: 'message_body_appearance',
   autoFitMessages: 'auto_fit_messages',
   showUnreadAccountBadge: 'show_unread_account_badge',
   sendShortcut: 'send_shortcut',
@@ -522,6 +526,7 @@ export const settings$ = observable<Settings>({
   showThreadAvatars: true,
   threadPreviewLine: false,
   darkMessageBodies: false,
+  messageBodyAppearance: null,
   autoFitMessages: false,
   showUnreadAccountBadge: false,
   sendShortcut: 'mod_enter',
@@ -1079,6 +1084,10 @@ export function hydrateSettings(prefs: Record<string, unknown>) {
 
     if (typeof prefs[DB_KEY.darkMessageBodies] === 'boolean') {
       settings$.darkMessageBodies.set(prefs[DB_KEY.darkMessageBodies] as boolean)
+    }
+    const messageBodyAppearance = prefs[DB_KEY.messageBodyAppearance]
+    if (messageBodyAppearance === 'light' || messageBodyAppearance === 'dark' || messageBodyAppearance === null) {
+      settings$.messageBodyAppearance.set(messageBodyAppearance)
     }
 
     if (typeof prefs[DB_KEY.autoFitMessages] === 'boolean') {
