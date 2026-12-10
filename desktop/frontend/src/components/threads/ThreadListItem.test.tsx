@@ -1,5 +1,5 @@
-import { afterEach, expect, it } from 'bun:test'
-import { cleanup, render } from '@testing-library/react'
+import { afterEach, expect, it, mock } from 'bun:test'
+import { cleanup, fireEvent, render } from '@testing-library/react'
 import type { Account, Message } from '../../types'
 import { settings$ } from '../../states/settings'
 import { ThreadListItem } from './ThreadListItem'
@@ -84,4 +84,37 @@ it('gives the preview its own line under the subject when asked', () => {
   settings$.threadPreviewLine.set(true)
   const { container } = render(<ThreadListItem thread={thread} onSelect={() => {}} />)
   expect(lines(container)).toEqual(['Hello', 'Hi there'])
+})
+
+it('runs the row delete action without opening or selecting the thread', () => {
+  const run = mock(() => {})
+  const onSelect = mock(() => {})
+  const onOpenInNewTab = mock(() => {})
+  const { getByRole } = render(
+    <ThreadListItem
+      thread={thread}
+      deleteAction={{ label: 'Move to Trash', run }}
+      onSelect={onSelect}
+      onOpenInNewTab={onOpenInNewTab}
+    />,
+  )
+
+  fireEvent.click(getByRole('button', { name: 'Move to Trash' }))
+
+  expect(run).toHaveBeenCalledTimes(1)
+  expect(onSelect).not.toHaveBeenCalled()
+  expect(onOpenInNewTab).not.toHaveBeenCalled()
+})
+
+it('hides the individual delete action during bulk selection', () => {
+  const { queryByRole } = render(
+    <ThreadListItem
+      thread={thread}
+      bulkSelectable
+      deleteAction={{ label: 'Move to Trash', run: () => {} }}
+      onSelect={() => {}}
+    />,
+  )
+
+  expect(queryByRole('button', { name: 'Move to Trash' })).toBeNull()
 })

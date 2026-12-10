@@ -28,7 +28,9 @@ import {
   listFilterKey,
 } from '../../states/mail'
 import { markAllRead } from '../../states/mailFlags'
+import { deleteThread } from '../../states/mailMoves'
 import {
+  deletesForever,
   isDraftFolder,
   folderUnread,
   emptiableFolder,
@@ -542,6 +544,8 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
           <>
             {filteredThreads.map((thread) => {
               const bulkItem = bulkItemFor(thread)
+              const inDrafts = thread.folder_role === 'drafts' || bulkItem.draft
+              const permanent = thread.folder_role === 'trash' || deletesForever(thread.account_id, thread.folder_id)
               return (
                 <ThreadListItem
                   key={thread.id}
@@ -567,6 +571,18 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
                   onDragStart={(event) => startFeedDrag(event, thread)}
                   bulkSelectable={desktopBulk && bulkInThisList}
                   bulkSelected={!!bulkSelection[bulkItem.key]}
+                  deleteAction={
+                    bulkItem.kind === 'mail'
+                      ? {
+                          label: inDrafts
+                            ? t('threads.actions.discardDraft')
+                            : permanent
+                              ? t('threads.actions.deleteForever')
+                              : t('threads.actions.moveToTrash'),
+                          run: () => void deleteThread(thread.thread_id),
+                        }
+                      : undefined
+                  }
                   onSelect={(event) => {
                     if (!bulkInThisList && (event.metaKey || event.ctrlKey)) {
                       openInNewTab(thread)

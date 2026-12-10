@@ -1,9 +1,10 @@
 import type { DragEvent, MouseEvent, Ref } from 'react'
-import { Check, Lock, Star } from 'lucide-react'
+import { Check, Lock, Star, Trash2 } from 'lucide-react'
 import { TONE_CLASS } from '../../lib/crypto'
 import type { Account, Message } from '../../types'
 import { Avatar } from '../avatar/Avatar'
 import { AccountAvatar } from '../avatar/AccountAvatar'
+import { IconButton } from '../button/IconButton'
 import { formatThreadDate } from '../../lib/date'
 import { clsx } from '../../lib/utils'
 import { useTranslation } from '../../lib/i18n'
@@ -21,6 +22,7 @@ export function ThreadListItem({
   onSelect,
   onOpenInNewTab,
   onContextMenu,
+  deleteAction,
   contextMenuOpen = false,
   draggable,
   onDragStart,
@@ -42,6 +44,7 @@ export function ThreadListItem({
   // Double-click opens the row in its own tab (single click previews it).
   onOpenInNewTab?: () => void
   onContextMenu?: (event: MouseEvent) => void
+  deleteAction?: { label: string; run: () => void }
   contextMenuOpen?: boolean
   draggable?: boolean
   onDragStart?: (event: DragEvent<HTMLDivElement>) => void
@@ -65,6 +68,7 @@ export function ThreadListItem({
   // row's edge; one without a colour falls back to its avatar as a badge.
   const accountColor = badgeAccount?.color || undefined
   const accountBadge = accountColor ? undefined : badgeAccount
+  const rowDelete = bulkSelectable || contextMenuOpen ? undefined : deleteAction
 
   return (
     <div
@@ -72,7 +76,7 @@ export function ThreadListItem({
       draggable={draggable}
       onDragStart={onDragStart}
       onDragEnd={onDragEnd}
-      className={clsx('group relative', draggable && 'cursor-grab active:cursor-grabbing', className)}
+      className={clsx('group group/thread-row relative', draggable && 'cursor-grab active:cursor-grabbing', className)}
     >
       <button
         data-thread-row
@@ -84,6 +88,7 @@ export function ThreadListItem({
           // preview regular either way. No tint. In dark mode, where weight alone
           // reads weakly, read rows also step down to the muted text colour.
           'relative w-full rounded-lg px-2.5 py-2.5 text-primary transition-colors duration-150 flex items-center gap-2.5 cursor-pointer select-none text-left',
+          rowDelete && 'group-hover/thread-row:pr-11 group-has-[:focus-visible]/thread-row:pr-11',
           (bulkSelectable ? bulkSelected : active)
             ? 'bg-accent/[0.13] dark:bg-accent/20'
             : contextMenuOpen
@@ -247,6 +252,16 @@ export function ThreadListItem({
           {!!thread.files?.length && <AttachmentChips files={thread.files} />}
         </div>
       </button>
+      {rowDelete && (
+        <IconButton
+          icon={Trash2}
+          label={rowDelete.label}
+          size="sm"
+          radius="lg"
+          className="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 opacity-0 hover:text-rose-600 focus-visible:text-rose-600 dark:hover:text-rose-400 dark:focus-visible:text-rose-400 motion-safe:transition-opacity group-hover/thread-row:pointer-events-auto group-hover/thread-row:opacity-100 group-has-[:focus-visible]/thread-row:pointer-events-auto group-has-[:focus-visible]/thread-row:opacity-100"
+          onClick={rowDelete.run}
+        />
+      )}
     </div>
   )
 }
