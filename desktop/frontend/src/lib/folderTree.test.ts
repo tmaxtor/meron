@@ -63,3 +63,27 @@ describe('folderLeafName', () => {
     expect(folderLeafName(named('/', '/'))).toBe('/')
   })
 })
+
+describe('feed folders', () => {
+  it('lists every name as its own folder, slashes and all', () => {
+    const feeds = ['inbox', 'News', '/News', 'Tech/AI'].map((id) => ({
+      ...folder(id),
+      account_id: 'rss-a',
+      delimiter: '',
+    }))
+    expect(buildFolderTree(feeds).map((node) => [node.name, node.folder?.id, node.children.length])).toEqual([
+      ['inbox', 'inbox', 0],
+      ['News', 'News', 0],
+      ['/News', '/News', 0],
+      ['Tech/AI', 'Tech/AI', 0],
+    ])
+  })
+
+  it('keeps the Inbox apart from a folder of the name it is shown under', () => {
+    const feeds = [
+      { ...folder('inbox'), name: 'Feed', account_id: 'rss-a', delimiter: '' },
+      { ...folder('Feed'), account_id: 'rss-a', delimiter: '' },
+    ]
+    expect(buildFolderTree(feeds).map((node) => node.folder?.id)).toEqual(['inbox', 'Feed'])
+  })
+})

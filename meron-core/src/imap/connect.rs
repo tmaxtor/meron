@@ -180,6 +180,113 @@ impl OmittedSettings {
     }
 }
 
+/// The server answered a password LOGIN with NO: it refused the username or
+/// the password. Displays like any other failed login.
+#[derive(Debug)]
+pub struct LoginRejected(String);
+
+impl std::fmt::Display for LoginRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "login failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for LoginRejected {}
+
+/// Response codes (RFC 5530 and others) of a NO that is about something other
+/// than the username and password, so another username would not help.
+const NOT_A_REFUSAL: [&str; 9] = [
+    "[AUTHORIZATIONFAILED]",
+    "[UNAVAILABLE]",
+    "[PRIVACYREQUIRED]",
+    "[EXPIRED]",
+    "[CONTACTADMIN]",
+    "[INUSE]",
+    "[LIMIT]",
+    "[SERVERBUG]",
+    "[THROTTLED]",
+];
+
+/// The error for a failed password login. As with [`oauth_login_error`], only
+/// the server's own NO is a refusal, unless its response code says otherwise.
+fn login_error(error: async_imap::error::Error) -> anyhow::Error {
+    let refused = |answer: &str| {
+        let answer = answer.to_ascii_uppercase();
+        !NOT_A_REFUSAL.iter().any(|code| answer.contains(code))
+    };
+    match &error {
+        async_imap::error::Error::No(answer) if refused(answer) => {
+            anyhow::Error::new(LoginRejected(error.to_string()))
+        }
+        _ => anyhow!("login failed: {error}"),
+    }
+}
+
+/// Whether a failed [`connect`] is the server refusing the username or
+/// password, as opposed to the login timing out or the connection failing.
+pub fn login_rejected(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.is::<LoginRejected>())
+}
+
+/// Checks the login of a password account before it is saved, whether new,
+/// edited or reconnected, so a wrong username or password shows right away
+/// rather than at the first sync.
+/// The username may change, see [`connect_new_account`]. The submission server
+/// can be a different daemon with a certificate of its own, so its certificate
+/// is checked too: an account that only passed IMAP would fail at the first
+/// send.
+pub async fn check_new_account(creds: &mut Creds) -> Result<()> {
+    let limit = std::time::Duration::from_secs(20);
+    let mut session = connect_new_account(creds, limit).await?;
+    // Only a courtesy: a server that never answers it must not hold the save.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), session.logout()).await;
+    tokio::time::timeout(limit, crate::smtp::check_certificate(creds))
+        .await
+        .unwrap_or(Ok(()))
+}
+
+/// [`connect`] for an account about to be saved. Many hosters take the part of
+/// the address before the @ as the username, not the whole address. So when
+/// the server refuses a password login with the whole address, it is tried
+/// once more with that part alone, and `creds.user` becomes it if that works.
+/// Any other username is taken as the user typed it and not retried, and the
+/// first refusal is the error when the retry fails too. `limit` covers both
+/// attempts; a retry that runs out of it counts as failed.
+pub async fn connect_new_account(creds: &mut Creds, limit: std::time::Duration) -> Result<Session> {
+    let deadline = tokio::time::Instant::now() + limit;
+    let first = tokio::time::timeout_at(deadline, connect(creds))
+        .await
+        .map_err(|_| anyhow!("IMAP validation timed out"))?;
+    let refused = match first {
+        Err(err) if login_rejected(&err) => err,
+        other => return other,
+    };
+    let Some(local_part) = local_part_to_retry(creds) else {
+        return Err(refused);
+    };
+    let retry = Creds {
+        user: local_part,
+        ..creds.clone()
+    };
+    match tokio::time::timeout_at(deadline, connect(&retry)).await {
+        Ok(Ok(session)) => {
+            creds.user = retry.user;
+            Ok(session)
+        }
+        _ => Err(refused),
+    }
+}
+
+/// The part before the @ of a password login's username, when that is a
+/// whole address.
+fn local_part_to_retry(creds: &Creds) -> Option<String> {
+    if creds.is_oauth() {
+        return None;
+    }
+    let (local, domain) = creds.user.trim().rsplit_once('@')?;
+    (!local.is_empty() && !domain.is_empty() && !local.contains('@')).then(|| local.to_string())
+}
+
 /// The server answered an XOAUTH2 login with NO: it refused the access token.
 /// Displays like any other failed OAuth login.
 #[derive(Debug)]
@@ -442,8 +549,8 @@ pub(super) fn interleave_address_families(
 pub(crate) async fn connect_tcp(host: &str, port: u16) -> Result<TcpStream> {
     tokio::time::timeout(TCP_CONNECT_TIMEOUT, connect_tcp_inner(host, port))
         .await
-        .map_err(|_| {
-            anyhow!(
+        .with_context(|| {
+            format!(
                 "TCP connect timed out after {}s",
                 TCP_CONNECT_TIMEOUT.as_secs()
             )
@@ -512,14 +619,14 @@ pub(super) async fn connect_tcp_inner(host: &str, port: u16) -> Result<TcpStream
                 return Ok(tcp);
             }
             Ok(Err(err)) => last_err = anyhow::Error::new(err).context(format!("connect {addr}")),
-            Err(_) => {
+            Err(err) => {
                 crate::mlog!(
                     crate::log::Level::Warn,
                     "net",
                     "connect to {addr} timed out after {}ms",
                     elapsed.as_millis()
                 );
-                last_err = anyhow!("connect {addr}: timed out");
+                last_err = anyhow::Error::new(err).context(format!("connect {addr}: timed out"));
             }
         }
         if let Some(addr) = pending.next() {
@@ -586,8 +693,7 @@ pub async fn upgrade_to_tls(
     let handshake_started = std::time::Instant::now();
     let result = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, connector.connect(server_name, tcp))
         .await
-        .map_err(|_| anyhow::anyhow!("timed out"))
-        .context("tls handshake")?;
+        .context("tls handshake timed out")?;
     let handshake_ms = handshake_started.elapsed().as_millis();
     if handshake_ms > 1_000 {
         crate::mlog!(
@@ -600,6 +706,31 @@ pub async fn upgrade_to_tls(
     // to show the certificate and pin it rather than dead-ending on a rustls
     // error. See [`crate::tls::UntrustedCertificate`].
     result.map_err(crate::tls::UntrustedCertificate::from_io)
+}
+
+/// Transport I/O that may clear when the connection is retried.
+pub fn retryable_connection_io(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        error.kind(),
+        TimedOut
+            | ConnectionRefused
+            | ConnectionReset
+            | ConnectionAborted
+            | NotConnected
+            | BrokenPipe
+            | UnexpectedEof
+            | Interrupted
+            | WouldBlock
+            | HostUnreachable
+            | NetworkUnreachable
+            | NetworkDown
+            | AddrNotAvailable
+            | Other
+    ) || error.raw_os_error().is_some_and(|_| {
+        // DNS lookup failures can carry platform-specific error codes.
+        !matches!(error.kind(), InvalidInput | InvalidData | PermissionDenied)
+    })
 }
 
 pub struct XOAuth2Simple {
@@ -728,7 +859,7 @@ pub(super) async fn connect_inner(creds: &Creds) -> Result<Session> {
         )
         .await
         .map_err(|_| anyhow!("login timed out"))?
-        .map_err(|(e, _)| anyhow!("login failed: {e}"))
+        .map_err(|(e, _)| login_error(e))
     };
     let mut session = session_result?;
     let auth_ms = auth_started.elapsed().as_millis();
@@ -834,6 +965,17 @@ impl std::fmt::Display for OAuthGrantRejected {
 
 impl std::error::Error for OAuthGrantRejected {}
 
+#[derive(Debug)]
+pub struct OAuthRefreshUnavailable(String);
+
+impl std::fmt::Display for OAuthRefreshUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OAuthRefreshUnavailable {}
+
 /// Whether a failed [`refresh_oauth_token`] means the grant itself is dead
 /// rather than the request having failed in transit or on the server's side.
 pub fn oauth_grant_rejected(err: &anyhow::Error) -> bool {
@@ -853,7 +995,16 @@ pub(super) fn oauth_refresh_error(status: &str, body: &str) -> anyhow::Error {
             body: body.to_string(),
         });
     }
-    anyhow!("oauth refresh failed ({status}): {body}")
+    let message = format!("oauth refresh failed ({status}): {body}");
+    if status
+        .split_whitespace()
+        .next()
+        .and_then(|code| code.parse::<u16>().ok())
+        .is_some_and(|code| code == 429 || (500..600).contains(&code))
+    {
+        return anyhow::Error::new(OAuthRefreshUnavailable(message));
+    }
+    anyhow!(message)
 }
 
 /// Exchange a refresh token for a fresh access token via an OAuth token

@@ -20,6 +20,7 @@ import jp.nonbili.meron.shared.MarkReadParams
 import jp.nonbili.meron.shared.MarkStarredParams
 import jp.nonbili.meron.shared.MessageBody
 import jp.nonbili.meron.shared.MobileMailCommandClient
+import jp.nonbili.meron.shared.MoveRssFeedParams
 import jp.nonbili.meron.shared.MoveThreadParams
 import jp.nonbili.meron.shared.RemoveRssFeedParams
 import jp.nonbili.meron.shared.RenameRssFeedParams
@@ -28,6 +29,7 @@ import jp.nonbili.meron.shared.RssMarkStarredParams
 import jp.nonbili.meron.shared.Rule
 import jp.nonbili.meron.shared.RuleMatches
 import jp.nonbili.meron.shared.RuleStatus
+import jp.nonbili.meron.shared.SetRssFeedFolderParams
 import jp.nonbili.meron.shared.SetTagsParams
 import jp.nonbili.meron.shared.SyncMailParams
 import jp.nonbili.meron.shared.TagCount
@@ -55,6 +57,7 @@ import jp.nonbili.meron.shared.parseThreadActionLocationResponse
 import jp.nonbili.meron.shared.requireCoreAllOk
 import jp.nonbili.meron.shared.requireCoreOk
 import jp.nonbili.meron.shared.rulesSaveConflicted
+import jp.nonbili.meron.shared.threadIdIsAllFeeds
 import jp.nonbili.meron.shared.threadIdIsRss
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
@@ -278,8 +281,29 @@ private fun MeronMobileState.refreshUnifiedStarredAfterFlagChange() {
     syncCoreThreads(syncFirst = false)
 }
 
+// An RSS item counts on two cards: its feed's and its account's "All" card. A
+// read or star change made in one is re-read from the store for both, as the
+// lists hold no items to count from. Reading the store is cheap: no server.
+internal fun MeronMobileState.refreshFeedCards(
+    threadId: String,
+    accountId: String,
+) {
+    if (!threadIdIsRss(threadId) || accountId.isBlank()) return
+    reloadVisibleMailboxFor(accountId, "")
+    refreshKanbanColumnsForAccount(accountId)
+    // Starred lists every account's feed items, Unified or not.
+    kanbanBoards
+        .firstOrNull { it.id == activeKanbanBoardId }
+        ?.columns
+        ?.filter { it.accountId == UNIFIED_ACCOUNT_ID && isUnifiedStarredFolder(it.folderId) }
+        ?.distinctBy(::kanbanColumnKey)
+        ?.forEach { loadKanbanColumn(it, refresh = false) }
+}
+
 internal fun MeronMobileState.toggleStar(thread: ThreadSummary) {
     val backendThreadId = thread.backendThreadId()
+    // Starring every item of every feed at once is not offered (the core refuses it).
+    if (threadIdIsAllFeeds(backendThreadId)) return
     val isRssThread = threadIdIsRss(backendThreadId)
     val itemIds = listOf(thread.id).takeIf { backendThreadId != thread.id }.orEmpty()
     runCoreThreadAction(
@@ -303,6 +327,7 @@ internal fun MeronMobileState.toggleStar(thread: ThreadSummary) {
         update = { threads -> threads.map { if (it.id == thread.id) it.copy(starred = !thread.starred) else it } },
         afterSuccess = {
             refreshUnifiedStarredAfterFlagChange()
+            refreshFeedCards(backendThreadId, thread.accountId)
         },
     )
 }
@@ -318,27 +343,32 @@ internal fun MeronMobileState.changeThreadTags(
     remove: List<String> = emptyList(),
     onDone: (List<String>?) -> Unit,
 ) {
+    scope.launch {
+        onDone(runCatching { setThreadTags(thread, add, remove) }.getOrNull())
+    }
+}
+
+/** Change [thread]'s tags now, returning its tags after; throws if the core refuses. */
+internal suspend fun MeronMobileState.setThreadTags(
+    thread: ThreadSummary,
+    add: List<String> = emptyList(),
+    remove: List<String> = emptyList(),
+): List<String> {
     val backendThreadId = thread.backendThreadId()
     val itemIds = listOf(thread.id).takeIf { backendThreadId != thread.id }.orEmpty()
-    scope.launch {
-        val tags =
-            runCatching {
-                parseSetTagsResponse(
-                    requireCoreOk(
-                        withContext(ioDispatcher) {
-                            MobileMailCommandClient(core).setTags(
-                                SetTagsParams(threadId = backendThreadId, add = add, remove = remove, messageIds = itemIds),
-                            )
-                        },
-                    ),
-                )
-            }.getOrNull()
-        if (tags != null) {
-            updateThreadEverywhere(thread) { it.copy(tags = tags) }
-            reloadTagColumns()
-        }
-        onDone(tags)
-    }
+    val tags =
+        parseSetTagsResponse(
+            requireCoreOk(
+                withContext(ioDispatcher) {
+                    MobileMailCommandClient(core).setTags(
+                        SetTagsParams(threadId = backendThreadId, add = add, remove = remove, messageIds = itemIds),
+                    )
+                },
+            ),
+        )
+    updateThreadEverywhere(thread) { it.copy(tags = tags) }
+    reloadTagColumns()
+    return tags
 }
 
 /** A tag column may gain or lose threads, which no sync announces. */
@@ -506,6 +536,7 @@ internal fun MeronMobileState.toggleRead(thread: ThreadSummary) {
                 }
             }
         },
+        afterSuccess = { refreshFeedCards(backendThreadId, thread.accountId) },
     )
 }
 
@@ -551,6 +582,7 @@ internal fun MeronMobileState.toggleMessageRead(message: MessageBody) {
                 )
             }.onSuccess {
                 applyReadChanges(thread, readLedger.finish(op, succeeded = true))
+                refreshFeedCards(backendThreadId, thread.accountId)
                 status = trs(if (seen) "mail.toast.markedReadCount" else "mail.toast.markedUnreadCount", mapOf("count" to 1))
             }.onFailure {
                 applyReadChanges(thread, readLedger.finish(op, succeeded = false))
@@ -629,6 +661,7 @@ internal fun MeronMobileState.markMessagesReadOnScroll(messageIds: List<String>)
             ops.forEach { (folder, op) ->
                 applyReadChanges(thread, readLedger.finish(op, succeeded = folder !in failedFolders))
             }
+            if (responses.isNotEmpty()) refreshFeedCards(backendThreadId, thread.accountId)
         }
     }
 }
@@ -643,6 +676,9 @@ internal fun MeronMobileState.markMessagesReadOnScroll(messageIds: List<String>)
 internal fun MeronMobileState.markThreadReadOnScroll() {
     val thread = selectedCoreThread ?: return
     val backendThreadId = thread.backendThreadId()
+    // An RSS account's "All" thread spans every feed: reaching its end marks only
+    // the items read on the way, never the whole account's.
+    if (threadIdIsAllFeeds(backendThreadId)) return
     if (!thread.unread && messages.none { it.unread }) return
     val (op, changes) = readLedger.begin(messages.map { Triple(it.id, it.folderId, it.unread) }, unread = false)
     val loadedOnCard = changes.count { it.moved && cardCountsFolder(thread, it.folder) }
@@ -667,6 +703,7 @@ internal fun MeronMobileState.markThreadReadOnScroll() {
             }.onSuccess { response ->
                 applyCoreFolderUnreadChanges(response)
                 applyReadChanges(thread, readLedger.finish(op, succeeded = true))
+                refreshFeedCards(backendThreadId, thread.accountId)
             }.onFailure {
                 Log.w("Mail", "thread mark read failed", it)
                 applyReadChanges(thread, readLedger.finish(op, succeeded = false), extraCardDelta = unloadedOnCard)
@@ -753,6 +790,7 @@ internal fun MeronMobileState.toggleMessageStarred(message: MessageBody) {
             )
         }.onSuccess {
             refreshUnifiedStarredAfterFlagChange()
+            refreshFeedCards(backendThreadId, thread.accountId)
             status = trs(if (starred) "mobile.status.starAdded" else "mobile.status.starRemoved")
         }.onFailure {
             messages = messagesBefore
@@ -1173,6 +1211,12 @@ private fun MeronMobileState.markKanbanColumnsAllRead(columns: List<KanbanColumn
                         )
                         succeededIds += readIds
                         marked += unread.map { it.accountId to it.backendThreadId() }
+                        // A feed item read here also counts on its feed's and its
+                        // account's "All" card, which other columns may show.
+                        unread
+                            .filter { threadIdIsRss(it.backendThreadId()) }
+                            .distinctBy { it.accountId }
+                            .forEach { refreshFeedCards(it.backendThreadId(), it.accountId) }
                     }.onFailure {
                         if (it is kotlinx.coroutines.CancellationException) throw it
                         Log.w("Mail", "kanban mark all read failed", it)
@@ -1277,7 +1321,8 @@ internal fun MeronMobileState.deleteMailFolder(
         return
     }
     val account = coreAccounts.firstOrNull { it.id == accountId }
-    if (accountId == UNIFIED_ACCOUNT_ID || account == null || accountSummaryIsRss(account)) return
+    // A feed folder goes too: the core leaves its feeds in no folder.
+    if (accountId == UNIFIED_ACCOUNT_ID || account == null) return
 
     // The delete takes the subtree with it, so the local cleanup below has to
     // cover every folder under it, not just the one the menu named.
@@ -1315,6 +1360,9 @@ internal fun MeronMobileState.deleteMailFolder(
             if (selectedCoreAccountId == accountId && selectedCoreFolder in removed) {
                 openCoreMailbox(accountId, INBOX_FOLDER)
             }
+            // Each feed card names its folder, and the deleted folder's feeds
+            // join the Inbox.
+            if (accountSummaryIsRss(account)) refreshFeedCards("$accountId#rss#", accountId)
             status = result.warning ?: trs("mobile.status.folderDeleted")
         }.onFailure {
             Log.w("Mail", "delete folder failed", it)
@@ -1429,7 +1477,8 @@ internal fun MeronMobileState.renameMailFolder(
     }
     val accountId = target.accountId
     val account = coreAccounts.firstOrNull { it.id == accountId }
-    if (accountId == UNIFIED_ACCOUNT_ID || account == null || accountSummaryIsRss(account)) return
+    // A feed folder is renamed too, by moving its feeds.
+    if (accountId == UNIFIED_ACCOUNT_ID || account == null) return
 
     scope.launch {
         val folderReadVersion = folderReadGuard.version
@@ -1486,7 +1535,13 @@ internal fun MeronMobileState.renameMailFolder(
                 // Supersedes any read in flight, which would show the old names.
                 syncCoreThreads(syncFirst = false)
             }
-            resyncRenamedFolders(account, renames.values - setOfNotNull(renamedSelected))
+            if (accountSummaryIsRss(account)) {
+                // Nothing to fetch: the feeds kept their items. Each card names
+                // its folder, and the Inbox lists them all.
+                refreshFeedCards("$accountId#rss#", accountId)
+            } else {
+                resyncRenamedFolders(account, renames.values - setOfNotNull(renamedSelected))
+            }
             if (pendingRenameFolder == target) pendingRenameFolder = null
             folderNameInput = ""
             status = trs("folders.rename.done", mapOf("folder" to trimmed))
@@ -1629,8 +1684,158 @@ internal fun MeronMobileState.renameFeed(
     )
 }
 
+/** Files a feed under [folder] of its account; a blank one leaves it in none.
+ *  The feed leaves the lists of the folder it was in and joins the new one's. */
+internal fun MeronMobileState.setFeedFolder(
+    thread: ThreadSummary,
+    folder: String,
+) {
+    val feedId = thread.backendThreadId()
+    if (!threadIdIsRss(feedId) || threadIdIsAllFeeds(feedId)) return
+    if (!coreLoaded) {
+        status = coreUnavailableMessage
+        return
+    }
+    val accountId = thread.accountId
+    scope.launch {
+        runCatching {
+            withContext(ioDispatcher) {
+                requireCoreOk(MobileMailCommandClient(core).setRssFeedFolder(SetRssFeedFolderParams(feedId, folder.trim())))
+            }
+        }.onSuccess {
+            refreshFolderCountsFor(accountId)
+            // The open feed now shows, and offers to move from, its new folder.
+            val filed = folder.trim().takeUnless { it.isEmpty() || it.equals(INBOX_FOLDER, ignoreCase = true) } ?: INBOX_FOLDER
+            selectedCoreThread?.takeIf { it.id == thread.id }?.let { selectedCoreThread = it.copy(folder = filed) }
+            // A folder lasts until it is deleted, but a list left showing one
+            // gone from the account (deleted on another device) goes back to
+            // the Inbox.
+            val emptied =
+                selectedCoreAccountId == accountId &&
+                    !selectedCoreFolder.equals(INBOX_FOLDER, ignoreCase = true) &&
+                    foldersByAccount[accountId].orEmpty().none { it.name == selectedCoreFolder }
+            if (emptied) openCoreMailbox(accountId, INBOX_FOLDER)
+            refreshFeedCards(feedId, accountId)
+            status = trs("feeds.toast.folderChanged")
+        }.onFailure {
+            Log.w("Mail", "set feed folder failed", it)
+            status = trsError("feeds.toast.failedToChangeFolder", it)
+        }
+    }
+}
+
+/**
+ * Move a feed to [folder] (an id: "inbox" for no folder) of [targetAccountId],
+ * like desktop's "Move to". Within its own account it is filed there; into
+ * another, the feed takes a new thread id, so [onMovedAway] closes what showed
+ * it.
+ */
+internal fun MeronMobileState.moveFeed(
+    thread: ThreadSummary,
+    targetAccountId: String,
+    folder: String,
+    onMovedAway: () -> Unit = {},
+) {
+    val filed = if (folder.equals(INBOX_FOLDER, ignoreCase = true)) "" else folder
+    if (targetAccountId == thread.accountId) {
+        setFeedFolder(thread, filed)
+        return
+    }
+    val feedId = thread.backendThreadId()
+    if (!threadIdIsRss(feedId) || threadIdIsAllFeeds(feedId)) return
+    if (!coreLoaded) {
+        status = coreUnavailableMessage
+        return
+    }
+    val sourceAccountId = thread.accountId
+    scope.launch {
+        runCatching {
+            withContext(ioDispatcher) {
+                requireCoreOk(
+                    MobileMailCommandClient(core).moveRssFeed(
+                        MoveRssFeedParams(threadId = feedId, targetAccountId = targetAccountId, folder = filed),
+                    ),
+                )
+            }
+        }.onSuccess {
+            refreshFolderCountsFor(sourceAccountId)
+            refreshFolderCountsFor(targetAccountId)
+            refreshFeedCards(feedId, sourceAccountId)
+            refreshFeedCards(feedId, targetAccountId)
+            status = trs("feeds.toast.feedMoved")
+            onMovedAway()
+        }.onFailure {
+            Log.w("Mail", "move feed failed", it)
+            status = trsError("feeds.toast.failedToMove", it)
+        }
+    }
+}
+
+/** Where [feed] can move: every RSS account (its own first) with its folders,
+ *  its Inbox ("All feeds", [feedTitle]) first; none for a
+ *  thread that is not a feed of its own. */
+internal fun MeronMobileState.feedMoveTargets(
+    feed: ThreadSummary?,
+    feedTitle: String,
+): List<FeedMoveTarget> {
+    if (feed == null || !threadIdIsRss(feed.id) || feed.rssItemKeys().isNotEmpty() || threadIdIsAllFeeds(feed.id)) {
+        return emptyList()
+    }
+    return coreAccounts
+        .filter { accountSummaryIsRss(it) }
+        .sortedBy { it.id != feed.accountId }
+        .map { account ->
+            val folders =
+                foldersByAccount[account.id]
+                    .orEmpty()
+                    .ifEmpty { listOf(FolderSummary(account.id, INBOX_FOLDER, role = INBOX_FOLDER)) }
+            FeedMoveTarget(
+                accountId = account.id,
+                accountLabel = account.displayName.ifBlank { account.email.ifBlank { account.id } },
+                inboxName = feedTitle,
+                folders = folders.sortedBy { it.role != INBOX_FOLDER },
+            )
+        }
+}
+
+/** The "Move to" of [feed]'s page, or null where it is no feed of its own;
+ *  moving it to another account runs [onMovedAway]. */
+internal fun MeronMobileState.feedMove(
+    feed: ThreadSummary?,
+    feedTitle: String,
+    open: Boolean,
+    setOpen: (Boolean) -> Unit,
+    onMovedAway: () -> Unit,
+): FeedMove? {
+    val targets = feedMoveTargets(feed, feedTitle)
+    if (feed == null || targets.isEmpty()) return null
+    val currentFolderId = feed.folder.ifBlank { INBOX_FOLDER }
+    // Nowhere else to go, once its account's folders are known: no "Move to".
+    val elsewhere =
+        targets.any { target ->
+            target.accountId != feed.accountId ||
+                target.folders.any { !it.name.equals(currentFolderId, ignoreCase = true) }
+        }
+    if (!elsewhere && !foldersByAccount[feed.accountId].isNullOrEmpty()) return null
+    return FeedMove(
+        targets = targets,
+        currentAccountId = feed.accountId,
+        currentFolderId = currentFolderId,
+        open = open,
+        setOpen = setOpen,
+        onMove = { accountId, folderId -> moveFeed(feed, accountId, folderId, onMovedAway) },
+    )
+}
+
+/** Read every RSS account's folders, for a feed's "Move to". */
+internal fun MeronMobileState.loadFeedMoveTargets() {
+    coreAccounts.filter { accountSummaryIsRss(it) }.forEach { ensureAccountFolders(it.id) }
+}
+
 internal fun MeronMobileState.archiveOrRemove(thread: ThreadSummary) {
     if (threadIdIsRss(thread.id)) {
+        // The "All" card is no feed to remove.
+        if (threadIdIsAllFeeds(thread.id)) return
         if (thread.rssItemKeys().isNotEmpty()) {
             status = trs("mobile.status.rssItemsCannotBeRemoved")
             return
@@ -1725,6 +1930,7 @@ private fun MeronMobileState.removeArchivedCard(threadId: String) {
 }
 
 internal fun MeronMobileState.deleteThread(thread: ThreadSummary) {
+    if (threadIdIsAllFeeds(thread.backendThreadId())) return
     if (threadIdIsRss(thread.backendThreadId())) {
         status = trs(if (thread.rssItemKeys().isNotEmpty()) "mobile.status.rssItemsCannotBeDeleted" else "mobile.status.useRemoveFeed")
         return

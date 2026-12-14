@@ -134,15 +134,17 @@ pub(crate) async fn dispatch(
             Ok(store::tag_counts_json(counts))
         }
 
-        "rules.list" => {
-            Ok(json!({ "rules": store::rules_for_editing(&engine.db.lock().unwrap())? }))
-        }
-        "rules.parse" => {
-            Ok(json!({ "rules": [store::parse_rule_source(&req_str(p, "source")?)?] }))
-        }
+        "rules.list" => Ok(json!(store::RuleList::new(store::rules_for_editing(
+            &engine.db.lock().unwrap()
+        )?))),
+        "rules.parse" => Ok(json!(store::RuleList::new(vec![store::parse_rule_source(
+            &req_str(p, "source")?
+        )?]))),
         "rules.source" => {
             let rule = serde_json::from_value(p.get("rule").cloned().unwrap_or_default())?;
-            Ok(json!({ "source": store::rule_source(&rule)? }))
+            Ok(json!(store::RuleSource {
+                source: store::rule_source(&rule)?
+            }))
         }
         "rules.targets" => {
             let mut targets = store::rule_targets(&engine.db.lock().unwrap())?;
@@ -161,10 +163,13 @@ pub(crate) async fn dispatch(
             if let Some(expected) = p.get("expected_rules").filter(|value| !value.is_null()) {
                 let expected: Vec<store::Rule> = serde_json::from_value(expected.clone())?;
                 let (rules, saved) = store::set_rules_if_current(&db, &expected, rules)?;
-                return Ok(json!({ "rules": rules, "conflict": !saved }));
+                return Ok(json!(store::RuleList {
+                    rules,
+                    conflict: Some(!saved)
+                }));
             }
             let rules = store::set_rules(&db, rules)?;
-            Ok(json!({ "rules": rules }))
+            Ok(json!(store::RuleList::new(rules)))
         }
         "rules.create" | "rules.update" | "rules.delete" => {
             let read_rule = || serde_json::from_value::<store::Rule>(p["rule"].clone());
@@ -202,7 +207,7 @@ pub(crate) async fn dispatch(
                 .map(|folder| folder.name)
                 .collect();
             let rules = store::create_rules(&engine.db.lock().unwrap(), rules, &local_folders)?;
-            Ok(json!({ "rules": rules }))
+            Ok(json!(store::RuleList::new(rules)))
         }
         "rules.test" => {
             let db = engine.db.lock().unwrap();
@@ -227,7 +232,7 @@ pub(crate) async fn dispatch(
         }
         "rules.status" => {
             let db = engine.db.lock().unwrap();
-            Ok(json!({ "log": store::rule_log(&db)?, "running": store::running_rules(&db)? }))
+            Ok(json!(store::rule_status(&db)?))
         }
         "rules.stop" => {
             store::stop_rule(&engine.db.lock().unwrap(), &req_str(p, "id")?)?;
@@ -242,7 +247,10 @@ pub(crate) async fn dispatch(
             }
             let count = store::count_existing_rule_matches(&db, &id)?;
             let without_body = store::count_existing_rule_without_body(&db, &id)?;
-            Ok(json!({ "count": count, "without_body": without_body }))
+            Ok(json!(store::RuleCount {
+                count,
+                without_body: Some(without_body)
+            }))
         }
         "rules.run" => {
             let id = req_str(p, "id")?;
@@ -255,7 +263,10 @@ pub(crate) async fn dispatch(
             let count =
                 run_rule_on_existing_if_current(engine, &id, expected.as_ref(), only.as_deref())
                     .await?;
-            Ok(json!({ "count": count }))
+            Ok(json!(store::RuleCount {
+                count,
+                without_body: None
+            }))
         }
 
         "starred.items" => {
@@ -263,11 +274,11 @@ pub(crate) async fn dispatch(
             // Before taking the store lock: opening the archive reads the store.
             let local = crate::sidecar::local::starred_cards(engine, 2_000);
             let db = engine.db.lock().unwrap();
-            let mut items = mail_model::starred_thread_cards(&db, 2_000)?;
-            items.extend(local);
-            items.extend(rss::starred_items(&db, 2_000)?);
-            Ok(mail_model::starred_page(
-                items,
+            let mut cards = mail_model::starred_thread_cards(&db, 2_000)?;
+            cards.extend(local);
+            let feeds = rss::starred_items(&db, 2_000)?;
+            Ok(json!(mail_model::starred_page(
+                mail_model::starred_items(cards, feeds),
                 &req_str(p, "query").unwrap_or_default(),
                 &req_str(p, "filter").unwrap_or_else(|_| "all".to_string()),
                 p.get("attachments")
@@ -275,7 +286,7 @@ pub(crate) async fn dispatch(
                     .unwrap_or(false),
                 limit as usize,
                 p.get("before_cursor").and_then(Value::as_str),
-            ))
+            )))
         }
 
         "identity.allocate" => Ok(json!({
@@ -323,7 +334,7 @@ pub(crate) async fn dispatch(
                 directory,
                 source,
             )?;
-            Ok(json!({ "contacts": contacts }))
+            Ok(json!(store::ContactList { contacts }))
         }
 
         // Fire-and-forget background sync; the result arrives via mail.synced.
@@ -353,9 +364,14 @@ pub(crate) async fn dispatch(
             let uid = req_u32(p, "uid")?;
 
             let mut message = read_cached_or_fetch(engine, &account, &folder, uid).await?;
-            let (mine, ours) = {
+            let (mine, ours, others, in_sent) = {
                 let db = engine.db.lock().unwrap();
-                (store::self_addrs(&db, &account), store::all_self_addrs(&db))
+                (
+                    store::self_addrs(&db, &account),
+                    store::all_self_addrs(&db),
+                    store::other_self_addrs(&db, &account),
+                    store::in_sent_mailbox(&db, &account, &folder),
+                )
             };
             // Shaped like the thread read's, without the calendar text.
             let invite = message
@@ -375,24 +391,31 @@ pub(crate) async fn dispatch(
                         &mine,
                     )
                 });
-            let outgoing = store::account_message_is_outgoing(
-                &account,
-                &mine,
-                &folder,
-                &message.from_addr,
-                message.delivered,
-            );
+            let outgoing = in_sent
+                || store::account_message_is_outgoing(
+                    &account,
+                    &mine,
+                    &folder,
+                    &message.from_addr,
+                    message.delivered,
+                );
             // The same reply rule the thread read ships with every message, so a
             // single-message read seeds a reply identically.
-            let reply = meron_core::reply::reply_json(
+            let reply = meron_core::reply::message_reply(
                 &meron_core::reply::ReplyTarget {
                     from_name: &message.from_name,
                     from_addr: &message.from_addr,
                     reply_to: &message.reply_to,
                     to: &message.to,
                     cc: &message.cc,
+                    in_sent,
+                    delivered: Some(message.delivered),
                 },
-                &ours,
+                &meron_core::reply::OwnAddrs {
+                    account: &mine,
+                    all: &ours,
+                    others: &others,
+                },
             );
             // The OpenPGP state as the thread read ships it (trust from the
             // current keys): without it a decrypted message would look plain,

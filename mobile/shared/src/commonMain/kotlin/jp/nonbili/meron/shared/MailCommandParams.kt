@@ -1,35 +1,13 @@
 package jp.nonbili.meron.shared
 
-/**
- * The search options form, as the core's `search.parse` reads a query and
- * `search.build` writes it back. Dates are `yyyy-mm-dd`, or empty.
- */
-data class SearchFields(
-    val from: String = "",
-    val to: String = "",
-    val subject: String = "",
-    val tags: String = "",
-    val words: String = "",
-    val after: String = "",
-    val before: String = "",
-    val unread: Boolean = false,
-    val starred: Boolean = false,
-    val hasAttachment: Boolean = false,
-) {
-    fun toJson(): String =
-        jsonObject(
-            "from" to from.jsonString(),
-            "to" to to.jsonString(),
-            "subject" to subject.jsonString(),
-            "tags" to tags.jsonString(),
-            "words" to words.jsonString(),
-            "after" to after.jsonString(),
-            "before" to before.jsonString(),
-            "unread" to unread.toString(),
-            "starred" to starred.toString(),
-            "has_attachment" to hasAttachment.toString(),
-        )
-}
+import kotlinx.serialization.json.Json
+
+typealias SearchFields = jp.nonbili.meron.shared.protocol.SearchFields
+
+// Send empty fields too, so clearing an option survives the round trip.
+private val searchJson = Json { encodeDefaults = true }
+
+fun SearchFields.toJson(): String = searchJson.encodeToString(this)
 
 data class FolderListParams(
     val accountId: String,
@@ -292,8 +270,22 @@ data class SendMailParams(
     /** OpenPGP-sign a message that isn't encrypted; null leaves it to the account's default. */
     val sign: Boolean? = null,
 ) {
-    fun toJson(): String =
+    fun toJson(): String = composeJson()
+
+    fun scheduledJson(
+        sendAt: Long,
+        sourceDraftId: String,
+    ): String = composeJson(messageId, sendAt, sourceDraftId)
+
+    private fun composeJson(
+        queueId: String? = null,
+        sendAt: Long? = null,
+        sourceDraftId: String? = null,
+    ): String =
         jsonObject(
+            "id" to queueId?.jsonString(),
+            "send_at" to sendAt?.toString(),
+            "source_draft_id" to sourceDraftId?.jsonString(),
             "account_id" to accountId.jsonString(),
             "encrypt" to encrypt?.toString(),
             "plain" to encrypt?.not()?.toString(),

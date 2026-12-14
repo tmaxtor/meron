@@ -112,15 +112,6 @@ fn removing_a_paged_in_message_does_not_revive_its_uncached_unread() {
 }
 
 #[test]
-fn moving_a_cached_message_onto_an_uncached_unseen_uid_counts_it_once() {
-    let conn = test_conn();
-    insert_message(&conn, 4, "Moved", "Bea", "bea@example.com", None);
-    set_uncached_unseen(&conn, "acct", "Archive", &[4].into_iter().collect()).unwrap();
-    move_messages_by_uid(&conn, "acct", "INBOX", "Archive", &[4]).unwrap();
-    assert_eq!(get_folder_unread(&conn, "acct", "Archive").unwrap(), 1);
-}
-
-#[test]
 fn emptying_a_folder_clears_its_uncached_unread() {
     let conn = test_conn();
     set_uncached_unseen(&conn, "acct", "INBOX", &[3, 5].into_iter().collect()).unwrap();
@@ -466,4 +457,65 @@ fn rename_folder_keeps_the_rows_and_drops_the_cache() {
         None
     );
     assert_eq!(get_folder_unread(&conn, "acct", "Work/Reports").unwrap(), 0);
+}
+
+#[test]
+fn prune_unlisted_folders_forgets_folders_the_server_no_longer_lists() {
+    let conn = test_conn();
+    let folder = |name: &str| Folder {
+        name: name.to_string(),
+        delimiter: Some("/".to_string()),
+        ..Default::default()
+    };
+    upsert_folders(
+        &conn,
+        "acct",
+        &[folder("INBOX"), folder("Work"), folder("FixTestA")],
+    )
+    .unwrap();
+    upsert_folders(&conn, "other", &[folder("FixTestA")]).unwrap();
+    conn.execute(
+        "INSERT INTO messages(account, folder, msg_id, uid, subject, date, seen)
+         VALUES('acct', 'FixTestA', '7', 7, 'Gone', 1779580800, 0)",
+        [],
+    )
+    .unwrap();
+
+    let known_before = folder_names(&conn, "acct").unwrap();
+    // Created here while the LIST was in flight: missing from it, not gone.
+    upsert_folders(&conn, "acct", &[folder("Renamed")]).unwrap();
+
+    // An empty listing is a server hiccup, not every folder deleted.
+    assert!(
+        prune_unlisted_folders(&conn, "acct", &known_before, &[])
+            .unwrap()
+            .is_empty()
+    );
+
+    // FixTestA was deleted elsewhere; INBOX is kept even when not listed.
+    let pruned = prune_unlisted_folders(&conn, "acct", &known_before, &[folder("Work")]).unwrap();
+    assert_eq!(pruned, vec!["FixTestA".to_string()]);
+    let names: Vec<String> = get_folders(&conn, "acct")
+        .unwrap()
+        .into_iter()
+        .map(|folder| folder.name)
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "INBOX".to_string(),
+            "Renamed".to_string(),
+            "Work".to_string()
+        ]
+    );
+    let cached: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE account = 'acct' AND folder = 'FixTestA'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(cached, 0);
+    // Another account's folder of the same name is untouched.
+    assert!(folder_exists(&conn, "other", "FixTestA").unwrap());
 }

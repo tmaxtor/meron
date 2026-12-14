@@ -6,14 +6,28 @@ import { useValue } from '@legendapp/state/react'
 import { useTranslation } from '../../lib/i18n'
 import { accounts$ } from '../../states/accounts'
 import { ui$ } from '../../states/ui'
-import { openMessageTab, openDraftConversationOrCompose, openThreadTab } from '../../states/compose'
+import {
+  keepThread,
+  openMessageTab,
+  openDraftConversationOrCompose,
+  openThreadTab,
+  showPickedThread,
+} from '../../states/compose'
 import { compose$ } from '../../states/composeState'
 import { mail$ } from '../../states/mailState'
 import { isDraftFolder } from '../../states/mailFolders'
 import { thread$ } from '../../states/thread'
-import { focusKanbanThreadFolder, kanbanBoardColumnKey, kanban$, type KanbanColumn } from '../../states/kanban'
+import {
+  focusKanbanThreadFolder,
+  kanbanBoardColumnKey,
+  kanban$,
+  setKanbanPaneCard,
+  type KanbanColumn,
+} from '../../states/kanban'
 import { foreignFolderLabel, isUnifiedStarredColumn, useFoldersByAccount } from '../../lib/kanbanData'
+import { isLinuxPlatform } from '../../lib/platform'
 import { isRssAccount } from '../../lib/threadActions'
+import { clsx } from '../../lib/utils'
 import type { Message } from '../../types'
 import { ThreadListItem } from '../threads/ThreadListItem'
 import type { ThreadContextMenuController } from '../threads/ThreadContextMenu'
@@ -21,6 +35,10 @@ import { KANBAN_PANE_ANIMATION_MS } from './KanbanConversationPane'
 
 // The longest the selected card is followed while the conversation pane opens.
 const FOLLOW_CAP_MS = 2000
+
+const userAgent = navigator.userAgent
+// WebKit can leave a card's children blank after it scrolls into view (bug 321501).
+const isWebKitGtk = isLinuxPlatform(userAgent) && /AppleWebKit\//.test(userAgent) && !/Chrom(?:e|ium)\//.test(userAgent)
 
 // Memoized, and every store read below is narrowed to this card, so a click or
 // right-click re-renders only the cards whose highlight actually changes rather
@@ -62,6 +80,9 @@ export const KanbanThreadCard = memo(function KanbanThreadCard({
   const folders = useValue(mail$.folders)
   const foldersByAccount = useFoldersByAccount()
   const moving = useValue(() => kanban$.movingThread.get() === thread.thread_id)
+  // Carried along with the dragged card, as part of its column's selection.
+  const carryingHere = useValue(() => kanban$.carrying.get() === ownerKey)
+  const carried = bulkSelected && carryingHere
   const selectedItemRef = useRef<HTMLDivElement | null>(null)
   const starredColumn = isUnifiedStarredColumn(column)
   const starredFeed = starredColumn && isRssAccount(account, thread.account_id)
@@ -81,7 +102,9 @@ export const KanbanThreadCard = memo(function KanbanThreadCard({
     id: draggableId,
     // A unified column's cards are draggable too: the card carries the thread's
     // real account/folder, which the drop resolves as the move's origin.
-    data: { type: 'thread', threadId: thread.thread_id, source: column },
+    data: { type: 'thread', threadId: thread.thread_id, source: column, selected: bulkSelected },
+    // An RSS account's "All" card is no feed to move.
+    disabled: !!thread.all_feeds,
   })
   // The card selected from the keyboard (Esc, then the arrow keys) reads as
   // selected while nothing is on screen in the pane.
@@ -95,8 +118,13 @@ export const KanbanThreadCard = memo(function KanbanThreadCard({
     )
   })
   // Highlight is keyed off the open pane, not ui$.selectedThread, so a card can
-  // never read as "selected" while its conversation pane is closed.
-  const paneSelected = useValue(() => kanban$.paneThreadId.get() === thread.thread_id)
+  // never read as "selected" while its conversation pane is closed: the thread
+  // tab on screen, a card kept in a tab of its own, else the one in Current.
+  const paneSelected = useValue(() => {
+    const activeTab = compose$.activeTab.get()
+    const tab = compose$.tabs.get().find((item) => item.id === activeTab)
+    return (tab?.kind === 'thread' ? tab.threadId : kanban$.paneThreadId.get()) === thread.thread_id
+  })
   // A starred feed item opens in its own reader tab rather than as the card
   // conversation, so it reads as selected while that tab is on screen. Its
   // thread_id is the whole feed's, so match the tab by the item's own id.
@@ -134,9 +162,14 @@ export const KanbanThreadCard = memo(function KanbanThreadCard({
   // active tab, so paneThreadId stays the card conversation behind the tabs:
   // pointing it at the tab would leave an empty, unclosable Current behind.
   const openInNewTab = () => {
-    if (starredFeed) openMessageTab(thread)
-    else openThreadTab(thread)
-    kanban$.paneColumnKey.set(kanbanBoardColumnKey(boardId, column))
+    if (starredFeed) {
+      openMessageTab(thread)
+      kanban$.paneColumnKey.set(kanbanBoardColumnKey(boardId, column))
+    } else {
+      openThreadTab(thread)
+      // The tab keeps its card's column; Current keeps its own.
+      setKanbanPaneCard(false, thread.thread_id, kanbanBoardColumnKey(boardId, column))
+    }
     ui$.mobilePane.set('conversation')
   }
 
@@ -146,7 +179,7 @@ export const KanbanThreadCard = memo(function KanbanThreadCard({
 
   const style = {
     transform: transform && !isDragging ? CSS.Translate.toString(transform) : undefined,
-    opacity: isDragging ? 0.18 : moving ? 0.55 : undefined,
+    opacity: isDragging || carried ? 0.18 : moving ? 0.55 : undefined,
     zIndex: isDragging ? 20 : undefined,
   }
 
@@ -173,14 +206,17 @@ export const KanbanThreadCard = memo(function KanbanThreadCard({
         rootRef={active ? selectedItemRef : undefined}
         badgeAccount={column.accountId === 'unified' ? account : undefined}
         folderLabel={sourceFolderLabel}
-        // The margin reaches past the column's own padding and border to the
-        // board's gutter, so scrolling to a card shows its whole column.
-        // Off-screen cards skip style and layout: every layout read (opening a
-        // conversation, positioning a menu) otherwise lays out the whole board,
-        // ~170ms at 300 cards in WebKitGTK. Containment clips nothing extra, as
-        // the card already hides its overflow; `auto` keeps a card's real height
-        // once it has rendered.
-        className="scroll-mx-[13px] rounded-lg border border-border bg-chats shadow-sm overflow-hidden [content-visibility:auto] [contain-intrinsic-size:auto_68px]"
+        // Rows run the column's full width, split by faint dividers. The margin
+        // reaches past the column's border to the board's gutter, so scrolling
+        // to a card shows its whole column.
+        className={clsx(
+          'scroll-mx-[9px] border-b border-border/40',
+          // Off-screen cards skip style and layout: every layout read (opening a
+          // conversation, positioning a menu) otherwise lays out the whole board.
+          // `auto` keeps a card's real height once it has rendered. Off on
+          // WebKitGTK, which can leave a card blank after it scrolls into view.
+          !isWebKitGtk && '[content-visibility:auto] [contain-intrinsic-size:auto_67px]',
+        )}
         bulkSelectable={bulkSelectable}
         bulkSelected={bulkSelected}
         onSelect={(event) => {
@@ -213,18 +249,18 @@ export const KanbanThreadCard = memo(function KanbanThreadCard({
             return
           }
           focusKanbanThreadFolder(thread.folder_id)
-          // Leave any open compose/reader/thread tab first so the selectedThread
-          // retarget is recorded as the Current tab's thread (conversationThread).
-          compose$.activeTab.set('')
-          ui$.selectedThread.set(thread.thread_id)
-          kanban$.paneThreadId.set(thread.thread_id)
-          kanban$.paneColumnKey.set(kanbanBoardColumnKey(boardId, column))
-          ui$.mobilePane.set('conversation')
+          // The pane's card is the conversation behind the tabs, so a card kept
+          // in a tab leaves it be, and its column too (see setKanbanPaneCard).
+          setKanbanPaneCard(showPickedThread(thread.thread_id), thread.thread_id, kanbanBoardColumnKey(boardId, column))
         }}
-        onOpenInNewTab={() => {
-          // A draft's first click already resumed it in the composer.
-          if (bulkSelectable || isDraftFolder(thread.folder_id, thread.account_id)) return
-          openInNewTab()
+        onKeep={() => {
+          // A draft's first click already resumed it in the composer, and a
+          // starred feed item's opened its reader tab.
+          if (bulkSelectable || starredFeed || isDraftFolder(thread.folder_id, thread.account_id)) return
+          keepThread(thread)
+          // Keeping the card in Current carries its column over (keepCurrentTab).
+          // A card in Current other than this one keeps its own column.
+          setKanbanPaneCard(false, thread.thread_id, kanbanBoardColumnKey(boardId, column))
         }}
         onContextMenu={(event) => {
           if (bulkSelectable) {
@@ -244,11 +280,14 @@ export function KanbanDragPreview({
   thread,
   column,
   copy = false,
+  count = 1,
 }: {
   thread: Message
   column: KanbanColumn
   /** The drag copies rather than moves (the copy modifier is held). */
   copy?: boolean
+  /** How many cards are carried; more than one reads as a stack. */
+  count?: number
 }) {
   const accounts = useValue(accounts$)
 
@@ -256,6 +295,9 @@ export function KanbanDragPreview({
     <div
       className={`relative w-[310px] max-w-[calc(100vw-32px)] opacity-95 shadow-2xl ${copy ? 'cursor-copy' : 'cursor-grabbing'}`}
     >
+      {count > 1 && (
+        <div className="absolute inset-0 translate-x-1.5 translate-y-1.5 rounded-lg border border-border bg-chats shadow-lg" />
+      )}
       {copy && (
         <span
           data-testid="kanban-drag-copy"
@@ -264,12 +306,20 @@ export function KanbanDragPreview({
           <Plus size={13} strokeWidth={2.5} />
         </span>
       )}
+      {count > 1 && (
+        <span
+          data-testid="kanban-drag-count"
+          className={`absolute -top-2 z-10 flex h-5 min-w-5 items-center justify-center rounded-full bg-accent px-1.5 text-[11px] font-semibold text-white shadow-md ${copy ? 'right-5' : '-right-2'}`}
+        >
+          {count}
+        </span>
+      )}
       <ThreadListItem
         thread={thread}
         badgeAccount={
           column.accountId === 'unified' ? accounts.find((item) => item.id === thread.account_id) : undefined
         }
-        className="rounded-lg border border-border bg-chats shadow-lg overflow-hidden"
+        className="relative rounded-lg border border-border bg-chats shadow-lg overflow-hidden"
         onSelect={() => undefined}
       />
     </div>

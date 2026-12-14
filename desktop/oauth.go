@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -16,50 +17,47 @@ import (
 	wailsRuntime "meron/internal/desktopruntime"
 )
 
-// oauthMailbox is where a provider's OAuth account connects.
+// oauthMailbox is where a provider's OAuth account connects, as the core
+// knows it (`oauth.mailbox`), shared by every app that adds such accounts.
 type oauthMailbox struct {
-	label    string
-	authType string
-	imapHost string
-	smtpHost string
-	smtpPort uint16
-	// SMTP over implicit TLS (Gmail) or STARTTLS (Outlook).
-	smtpTLS bool
+	AuthType     string `json:"auth_type"`
+	IMAPHost     string `json:"host"`
+	IMAPPort     uint16 `json:"port"`
+	SMTPHost     string `json:"smtp_host"`
+	SMTPPort     uint16 `json:"smtp_port"`
+	SMTPTLS      bool   `json:"smtp_tls"`
+	SMTPStartTLS bool   `json:"smtp_starttls"`
 }
 
-var oauthMailboxes = map[string]oauthMailbox{
-	"gmail":   {label: "Google", authType: "gmail_oauth", imapHost: "imap.gmail.com", smtpHost: "smtp.gmail.com", smtpPort: 465, smtpTLS: true},
-	"outlook": {label: "Outlook", authType: "outlook_oauth", imapHost: "outlook.office365.com", smtpHost: "smtp-mail.outlook.com", smtpPort: 587},
-}
+var oauthLabels = map[string]string{"gmail": "Google", "outlook": "Outlook"}
 
-func (a *App) accountAddGmailOAuth(payload map[string]any) (any, error) {
-	if googleClientID() == "" {
-		return nil, errors.New("Google client ID missing")
+func (a *App) oauthMailbox(provider string) (oauthMailbox, error) {
+	var box oauthMailbox
+	res, err := a.sidecar.Call("oauth.mailbox", map[string]any{"provider": provider})
+	if err != nil {
+		return box, err
 	}
-	if googleClientSecret() == "" {
-		return nil, errors.New("Google client secret missing")
+	obj, _ := res.(map[string]any)
+	if err := decode(obj, &box); err != nil {
+		return box, err
 	}
-	return a.accountAddOAuth("gmail", payload)
-}
-
-func (a *App) accountAddOutlookOAuth(payload map[string]any) (any, error) {
-	if outlookClientID() == "" {
-		return nil, errors.New("Outlook client ID missing")
+	if box.AuthType == "" || box.IMAPHost == "" || box.IMAPPort == 0 || box.SMTPHost == "" || box.SMTPPort == 0 {
+		return box, fmt.Errorf("no mail servers known for %s", provider)
 	}
-	return a.accountAddOAuth("outlook", payload)
+	return box, nil
 }
 
 // accountAddOAuth saves an OAuth account from the tokens the redirect
 // exchanged. A new account, or one without an avatar, takes the provider's
 // profile photo; an avatar already set, possibly chosen by the user, stays.
 func (a *App) accountAddOAuth(provider string, payload map[string]any) (any, error) {
-	box := oauthMailboxes[provider]
+	label := oauthLabels[provider]
 	var req AddOAuthRequest
 	if err := decode(payload, &req); err != nil {
 		return nil, err
 	}
 	if req.AccessToken == "" || req.RefreshToken == "" {
-		return nil, fmt.Errorf("%s sign-in returned no tokens; sign in again", box.label)
+		return nil, fmt.Errorf("%s sign-in returned no tokens; sign in again", label)
 	}
 	if !strings.Contains(req.Email, "@") {
 		return nil, errors.New("invalid email")
@@ -72,6 +70,11 @@ func (a *App) accountAddOAuth(provider string, payload map[string]any) (any, err
 	if err != nil {
 		return nil, err
 	}
+	// Before any avatar is saved, so a failed lookup leaves nothing behind.
+	box, err := a.oauthMailbox(provider)
+	if err != nil {
+		return nil, err
+	}
 	switch {
 	case existing != nil && existing.AvatarURL != "":
 		// The connect below keeps the stored avatar when it's sent none.
@@ -80,25 +83,25 @@ func (a *App) accountAddOAuth(provider string, payload map[string]any) (any, err
 		req.AvatarURL = a.downloadAndSaveAvatar(id, req.AvatarURL)
 	default:
 		if photo, err := a.fetchOAuthPhoto(provider, req.AccessToken, req.RefreshToken); err != nil {
-			a.logf("account.add%sOAuth: profile photo unavailable: %v", box.label, err)
+			a.logf("account.add%sOAuth: profile photo unavailable: %v", label, err)
 		} else {
 			req.AvatarURL = a.saveAvatar(id, photo)
 		}
 	}
 	expiresAt := time.Now().Unix() + req.ExpiresIn
-	a.logf("account.add%sOAuth: connecting account=%s email=%s token_present=%t refresh_present=%t", box.label, id, req.Email, req.AccessToken != "", req.RefreshToken != "")
+	a.logf("account.add%sOAuth: connecting account=%s email=%s token_present=%t refresh_present=%t", label, id, req.Email, req.AccessToken != "", req.RefreshToken != "")
 	if _, err := a.sidecar.Call("account.connect", map[string]any{
 		"id":               id,
-		"host":             box.imapHost,
-		"port":             993,
+		"host":             box.IMAPHost,
+		"port":             box.IMAPPort,
 		"user":             req.Email,
 		"password":         "",
 		"tls":              true,
-		"smtp_host":        box.smtpHost,
-		"smtp_port":        box.smtpPort,
-		"smtp_tls":         box.smtpTLS,
-		"smtp_starttls":    !box.smtpTLS,
-		"auth_type":        box.authType,
+		"smtp_host":        box.SMTPHost,
+		"smtp_port":        box.SMTPPort,
+		"smtp_tls":         box.SMTPTLS,
+		"smtp_starttls":    box.SMTPStartTLS,
+		"auth_type":        box.AuthType,
 		"access_token":     req.AccessToken,
 		"refresh_token":    req.RefreshToken,
 		"token_expires_at": expiresAt,
@@ -120,50 +123,35 @@ func (a *App) accountAddOAuth(provider string, payload map[string]any) (any, err
 		SenderName:        req.SenderName,
 		AvatarURL:         req.AvatarURL,
 		Provider:          provider,
-		AuthType:          box.authType,
+		AuthType:          box.AuthType,
 		IncludedInUnified: true,
-		IMAPHost:          box.imapHost,
-		IMAPPort:          993,
-		SMTPHost:          box.smtpHost,
-		SMTPPort:          box.smtpPort,
+		IMAPHost:          box.IMAPHost,
+		IMAPPort:          box.IMAPPort,
+		SMTPHost:          box.SMTPHost,
+		SMTPPort:          box.SMTPPort,
 		TLS:               true,
-		SMTPTLS:           box.smtpTLS,
-		SMTPStartTLS:      !box.smtpTLS,
-		AccessToken:       req.AccessToken,
-		RefreshToken:      req.RefreshToken,
-		TokenExpiresAt:    expiresAt,
+		SMTPTLS:           &box.SMTPTLS,
+		SMTPStartTLS:      &box.SMTPStartTLS,
 	}
-	a.logf("account.add%sOAuth: saved account=%s", box.label, id)
+	a.logf("account.add%sOAuth: saved account=%s", label, id)
 	return map[string]any{"account": account}, nil
 }
 
-func (a *App) gmailBegin() (any, error) {
-	if googleClientID() == "" {
-		return nil, errors.New("Google client ID missing")
-	}
-	if googleClientSecret() == "" {
-		return nil, errors.New("Google client secret missing")
-	}
-	return a.beginOAuth("gmail")
-}
-
-func (a *App) outlookBegin() (any, error) {
-	if outlookClientID() == "" {
-		return nil, errors.New("Outlook client ID missing")
-	}
-	return a.beginOAuth("outlook")
-}
-
 // beginOAuth starts a mailbox sign-in whose result the account dialog polls.
-func (a *App) beginOAuth(provider string) (any, error) {
+func (a *App) beginOAuth(ctx context.Context, provider string) (any, error) {
 	state := randomBase64URL(32)
-	a.oauthMu.Lock()
-	a.oauthState = state
-	a.oauthProvider = provider
-	a.oauthProfile = nil
-	a.oauthErr = ""
-	a.oauthMu.Unlock()
-	return a.startOAuth(provider, state, "", nil, func(profile *ExchangedProfile, err error) {
+	// Recorded once the sign-in is under way, and in the web version in step
+	// with the one its dialog shows (oauth_web.go): a start that fails, or
+	// loses to another tab's, leaves the sign-in in progress alone.
+	started := func() {
+		a.oauthMu.Lock()
+		defer a.oauthMu.Unlock()
+		a.oauthState = state
+		a.oauthProvider = provider
+		a.oauthProfile = nil
+		a.oauthErr = ""
+	}
+	return a.startOAuth(ctx, provider, state, "", nil, started, func(profile *ExchangedProfile, err error) {
 		if err != nil {
 			a.logf("oauth callback failed (provider=%s): %v", provider, err)
 		}
@@ -181,10 +169,15 @@ func (a *App) beginOAuth(provider string) (any, error) {
 }
 
 // oauthPollProfile reports the mailbox sign-in in flight: its profile once
-// exchanged, or the error that ended it, each handed out once.
-func (a *App) oauthPollProfile(provider string) any {
+// exchanged, or the error that ended it, each handed out once. A poll naming
+// the state its sign-in began with learns when a newer one, maybe from
+// another tab in the web version, took its place.
+func (a *App) oauthPollProfile(provider string, payload map[string]any) any {
 	a.oauthMu.Lock()
 	defer a.oauthMu.Unlock()
+	if state, _ := payload["state"].(string); state != "" && state != a.oauthState {
+		return map[string]any{"exchanged": false, "error": errWebOAuthReplaced.Error()}
+	}
 	if a.oauthProvider != provider {
 		return map[string]any{"exchanged": false}
 	}
@@ -201,11 +194,38 @@ func (a *App) oauthPollProfile(provider string) any {
 	return map[string]any{"exchanged": true, "profile": profile}
 }
 
+// oauthAttempt is one sign-in waiting for the provider to send the browser
+// back: to the loopback listener, or, in the web version, to an address the
+// user pastes (oauth_web.go).
+type oauthAttempt struct {
+	provider    string
+	state       string
+	verifier    string
+	redirectURI string
+	started     func() // nil, or called as the sign-in gets under way
+	complete    func(*ExchangedProfile, error)
+	claimed     atomic.Bool
+	server      *http.Server
+}
+
+// claim ends the wait; only the first of the listener, a pasted address and
+// the timeout gets to finish the sign-in.
+func (at *oauthAttempt) claim() bool {
+	if !at.claimed.CompareAndSwap(false, true) {
+		return false
+	}
+	forgetWebOAuthAttempt(at)
+	return true
+}
+
 // startOAuth opens the browser and binds PKCE state to this attempt's
-// listener. Calendar consent and mailbox sign-in can run independently.
+// listener. Calendar consent and mailbox sign-in can run independently,
+// except in the web version, where a new sign-in ends the one in progress.
 // scopes are the Google services sharing the account's grant (see
-// connectGoogleService); nil for a mailbox sign-in.
-func (a *App) startOAuth(provider, state, loginHint string, scopes []any, complete func(*ExchangedProfile, error)) (any, error) {
+// connectGoogleService); nil for a mailbox sign-in. ctx names the browser tab
+// that asked, in the web version. started, if not nil, is called once the
+// sign-in is sure to start, before it can complete.
+func (a *App) startOAuth(ctx context.Context, provider, state, loginHint string, scopes []any, started func(), complete func(*ExchangedProfile, error)) (any, error) {
 	verifier := randomBase64URL(32)
 	challengeBytes := sha256.Sum256([]byte(verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(challengeBytes[:])
@@ -231,62 +251,109 @@ func (a *App) startOAuth(provider, state, loginHint string, scopes []any, comple
 		return nil, err
 	}
 	authURL, _ := res.(map[string]any)["url"].(string)
-	go a.serveOAuthRedirect(listener, provider, state, verifier, redirectURI, complete)
-	if a.ctx != nil {
+	attempt := &oauthAttempt{
+		provider: provider, state: state, verifier: verifier, redirectURI: redirectURI, started: started, complete: complete,
+		server: &http.Server{ReadHeaderTimeout: 10 * time.Second},
+	}
+	if serverMode {
+		// The browser is on another machine, most likely: its tab opens the
+		// sign-in and takes the address the provider sends it back to.
+		if err := startWebOAuthAttempt(ctx, attempt, authURL); err != nil {
+			listener.Close()
+			return nil, err
+		}
+	} else if started != nil {
+		started()
+	}
+	go a.serveOAuthRedirect(listener, attempt)
+	if !serverMode && a.ctx != nil {
 		wailsRuntime.BrowserOpenURL(a.ctx, authURL)
 	}
-	return map[string]any{"url": authURL, "needs_external_browser": true}, nil
+	return map[string]any{"url": authURL, "needs_external_browser": true, "state": state}, nil
 }
 
-func (a *App) serveOAuthRedirect(listener net.Listener, provider, state, verifier, redirectURI string, complete func(*ExchangedProfile, error)) {
+func (a *App) serveOAuthRedirect(listener net.Listener, at *oauthAttempt) {
 	defer listener.Close()
 
-	server := &http.Server{ReadHeaderTimeout: 10 * time.Second}
-	var claimed atomic.Bool
-	timer := time.AfterFunc(3*time.Minute, func() {
-		if claimed.CompareAndSwap(false, true) {
+	server := at.server
+	// The web version's sign-in usually ends with its dialog (oauth_web.go);
+	// its longer timeout only frees a sign-in whose tab went away.
+	timeout := 3 * time.Minute
+	if serverMode {
+		timeout = webOAuthTimeout
+	}
+	timer := time.AfterFunc(timeout, func() {
+		if at.claim() {
 			_ = server.Close()
-			complete(nil, errors.New("Sign-in timed out. Try again."))
+			at.complete(nil, errors.New("Sign-in timed out. Try again."))
 		}
 	})
 	defer timer.Stop()
 
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/" || r.URL.Query().Get("state") != state {
+		if r.Method != http.MethodGet || r.URL.Path != "/" || r.URL.Query().Get("state") != at.state {
 			http.Error(w, "Authorization state did not match this sign-in.", http.StatusBadRequest)
 			return
 		}
-		if !claimed.CompareAndSwap(false, true) {
+		if !at.claim() {
 			http.Error(w, "This sign-in has already ended.", http.StatusBadRequest)
 			return
 		}
-		timer.Stop()
 		defer func() { go server.Shutdown(context.Background()) }()
 
-		if r.URL.Query().Get("error") != "" {
-			http.Error(w, "The provider did not authorize the request.", http.StatusBadRequest)
-			complete(nil, errors.New("Sign-in was declined"))
-			return
-		}
-		code := r.URL.Query().Get("code")
-		if code == "" {
-			http.Error(w, "Missing authorization code.", http.StatusBadRequest)
-			complete(nil, errors.New("Sign-in returned no authorization code"))
-			return
-		}
-		profile, err := a.exchangeOAuthCode(provider, code, verifier, redirectURI)
-		if err != nil {
-			http.Error(w, "Sign-in failed. Return to Meron and try again.", http.StatusBadGateway)
-			complete(nil, err)
+		if err := a.finishOAuth(at, r.URL.Query()); err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, errOAuthExchange) {
+				status = http.StatusBadGateway
+			}
+			http.Error(w, oauthFailurePage(err), status)
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = io.WriteString(w, "<html><body style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;text-align:center;padding-top:100px;background-color:#f8fafc;color:#1e293b;\"><h1>Authenticated</h1><p>You can close this tab and return to Meron.</p></body></html>")
-		complete(profile, nil)
 	})
 	err := server.Serve(listener)
-	if claimed.CompareAndSwap(false, true) {
-		complete(nil, fmt.Errorf("OAuth callback listener: %w", err))
+	if at.claim() {
+		at.complete(nil, fmt.Errorf("OAuth callback listener: %w", err))
+	}
+}
+
+var (
+	errOAuthDeclined = errors.New("Sign-in was declined")
+	errOAuthNoCode   = errors.New("Sign-in returned no authorization code")
+	errOAuthExchange = errors.New("token exchange failed")
+)
+
+// finishOAuth completes a claimed sign-in from the query the provider sent
+// the browser back with, and reports how it ended.
+func (a *App) finishOAuth(at *oauthAttempt, query url.Values) error {
+	if query.Get("error") != "" {
+		at.complete(nil, errOAuthDeclined)
+		return errOAuthDeclined
+	}
+	code := query.Get("code")
+	if code == "" {
+		at.complete(nil, errOAuthNoCode)
+		return errOAuthNoCode
+	}
+	profile, err := a.exchangeOAuthCode(at.provider, code, at.verifier, at.redirectURI)
+	if err != nil {
+		at.complete(nil, err)
+		return fmt.Errorf("%w: %v", errOAuthExchange, err)
+	}
+	at.complete(profile, nil)
+	return nil
+}
+
+// oauthFailurePage is what the loopback page says when a sign-in fails.
+func oauthFailurePage(err error) string {
+	switch {
+	case errors.Is(err, errOAuthExchange):
+		return "Sign-in failed. Return to Meron and try again."
+	case errors.Is(err, errOAuthDeclined):
+		return "The provider did not authorize the request."
+	default:
+		return "Missing authorization code."
 	}
 }
 

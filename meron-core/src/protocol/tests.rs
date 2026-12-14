@@ -2,6 +2,7 @@ use super::*;
 use crate::imap::{Folder, MessageHeader, Recipient};
 use crate::parse::Message;
 use crate::store::{RssItemExtra, RssMedia};
+use crate::test_support::TempDir;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -119,8 +120,8 @@ fn one_shot_server(path: &str, content_type: &str, body: &str) -> String {
     format!("http://{addr}{path}")
 }
 
-fn unique_data_dir(label: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("meron-mobile-{label}-{}", unique_test_suffix()))
+fn unique_data_dir(label: &str) -> TempDir {
+    TempDir::new(&format!("mobile-{label}"))
 }
 
 fn unique_test_suffix() -> String {
@@ -228,7 +229,7 @@ fn seed_rss_item(
 
 fn add_password_account(data_dir_str: &str, email: &str) {
     let add = format!(
-        r#"{{"id":1,"method":"account.addPassword","params":{{"email":"{email}","display_name":"E","sender_name":"E","imap_host":"imap.example.com","imap_port":993,"smtp_host":"smtp.example.com","smtp_port":587,"username":"{email}","password":"secret","tls":true}}}}"#
+        r#"{{"id":1,"method":"account.addPassword","params":{{"validate":false,"email":"{email}","display_name":"E","sender_name":"E","imap_host":"imap.example.com","imap_port":993,"smtp_host":"smtp.example.com","smtp_port":587,"username":"{email}","password":"secret","tls":true}}}}"#
     );
     let added = invoke_mobile_protocol_json(&add, Some(data_dir_str));
     assert_eq!(added["result"]["account"]["id"], email);

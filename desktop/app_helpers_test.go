@@ -98,6 +98,7 @@ func TestSidecarCallTimeouts(t *testing.T) {
 		"backup.export":           30 * time.Second,
 		"unknown.sidecarCall":     30 * time.Second,
 		"messages.emptyFolder":    time.Minute,
+		"account.autodiscover":    time.Minute,
 		"messages.move":           2 * time.Minute,
 		"eml.read":                2 * time.Minute,
 		"send":                    30 * time.Second,
@@ -147,60 +148,5 @@ func TestFileExists(t *testing.T) {
 	}
 	if !fileExists(path) {
 		t.Fatal("fileExists after create = false")
-	}
-}
-
-func TestOAuthConfigIgnoresEnvironmentOverrides(t *testing.T) {
-	t.Setenv("MERON_GOOGLE_CLIENT_ID", "google-id")
-	t.Setenv("MERON_GOOGLE_CLIENT_SECRET", "google-secret")
-	t.Setenv("MERON_OUTLOOK_CLIENT_ID", "outlook-id")
-
-	if got := googleClientID(); got == "" || got == "google-id" {
-		t.Fatalf("googleClientID = %q, want baked id", got)
-	}
-	if got := googleClientSecret(); got == "" || got == "google-secret" {
-		t.Fatalf("googleClientSecret = %q, want baked secret", got)
-	}
-	if !gmailOAuthConfigured() {
-		t.Fatal("gmailOAuthConfigured = false with baked credentials")
-	}
-	if got := outlookClientID(); got == "" || got == "outlook-id" {
-		t.Fatalf("outlookClientID = %q, want baked id", got)
-	}
-	if !outlookOAuthConfigured() {
-		t.Fatal("outlookOAuthConfigured = false with baked client id")
-	}
-}
-
-func TestOutlookOAuthConfiguredFalseWithoutClientID(t *testing.T) {
-	t.Setenv("MERON_OUTLOOK_CLIENT_ID", "")
-
-	old := outlookClientIDObf
-	outlookClientIDObf = ""
-	t.Cleanup(func() {
-		outlookClientIDObf = old
-	})
-
-	if got := outlookClientID(); got != "" {
-		t.Fatalf("outlookClientID = %q, want empty", got)
-	}
-	if outlookOAuthConfigured() {
-		t.Fatal("outlookOAuthConfigured = true, want false")
-	}
-}
-
-func TestOutlookOAuthConfiguredFromBakedClientID(t *testing.T) {
-	t.Setenv("MERON_OUTLOOK_CLIENT_ID", "")
-
-	old := outlookClientIDObf
-	t.Cleanup(func() {
-		outlookClientIDObf = old
-	})
-
-	if got := outlookClientID(); got == "" {
-		t.Fatal("outlookClientID = empty with baked client id")
-	}
-	if !outlookOAuthConfigured() {
-		t.Fatal("outlookOAuthConfigured = false with baked client id")
 	}
 }

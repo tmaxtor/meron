@@ -161,10 +161,20 @@ export function ConversationMessageList({
   // marking clears the flag while the user reads, so a default derived from the
   // live one would collapse an open message out from under them — and reaching
   // the bottom, which marks the whole thread read, would collapse every one of
-  // them at once. Messages still showing from the previous thread don't count.
-  for (const message of messages) {
-    if (message.unread && message.thread_id === activeThreadId) expansion.unreadOnArrival.add(message.id)
-  }
+  // them at once. Messages still showing from the previous thread don't count,
+  // nor do older pages loaded by scrolling up (see `oldestShown`).
+  // Messages are oldest first, so the first of the thread's ever shown sets it.
+  // Placed by position, not date: a page can end inside a run of messages that
+  // share one timestamp.
+  const firstOwn = messages.find((message) => message.thread_id === activeThreadId)
+  if (firstOwn) expansion.oldestShown ??= { id: firstOwn.id, date: firstOwn.date }
+  const oldestShown = expansion.oldestShown
+  const oldestIndex = oldestShown ? messages.findIndex((message) => message.id === oldestShown.id) : -1
+  messages.forEach((message, index) => {
+    if (!message.unread || message.thread_id !== activeThreadId || !oldestShown) return
+    const olderPage = oldestIndex >= 0 ? index < oldestIndex : message.date < oldestShown.date
+    if (!olderPage) expansion.unreadOnArrival.add(message.id)
+  })
 
   // Mail-client default: the newest message is open, along with anything unread
   // or matched by the in-thread search; everything older collapses to a summary
@@ -298,7 +308,7 @@ export function ConversationMessageList({
         // clears it — by the same gap, less the pt-1 the composer's footer
         // already puts above its box; the rest of the list runs on behind it.
         style={{ paddingTop: LIST_TOP_PADDING_PX, scrollPaddingTop: TOOLBAR_CLEARANCE_PX }}
-        className="message-scroll flex-1 overflow-y-auto outline-none px-3 pb-[calc(0.5rem+var(--me-composer-overlap,0px))] space-y-4 z-10 relative"
+        className="message-scroll flex-1 overflow-y-auto outline-none px-3 pb-[calc(0.5rem+var(--me-composer-overlap,0px))] stack-y-4 z-10 relative"
       >
         {showThreadLoading && (
           <div className="flex h-full items-center justify-center">
@@ -330,7 +340,7 @@ export function ConversationMessageList({
             </button>
           </div>
         )}
-        <div ref={messagesWrapperRef} className={traditional ? 'space-y-2' : 'space-y-4'}>
+        <div ref={messagesWrapperRef} className={traditional ? 'stack-y-2' : 'stack-y-4'}>
           {!showThreadLoading &&
             messages.map((message, index) => {
               const label = formatDateDivider(message.date)
@@ -386,7 +396,7 @@ export function ConversationMessageList({
                         : ((event.nativeEvent as any)?.meronImage ?? remoteContextImage(target))
                     thread$.messageContextMenu.set({ x: event.clientX, y: event.clientY, message, linkUrl, image })
                   }}
-                  className={`rounded-2xl transition-shadow ${traditional ? 'space-y-2' : 'space-y-4'} ${
+                  className={`rounded-2xl transition-shadow ${traditional ? 'stack-y-2' : 'stack-y-4'} ${
                     activeSearchId === message.id || jumpMessageId === message.id
                       ? 'ring-2 ring-amber-300/80 ring-offset-2 ring-offset-transparent'
                       : ''

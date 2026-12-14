@@ -1,7 +1,9 @@
+import type { StarredPage } from '../generated/protocol'
 import { useRef } from 'react'
 import { useValue } from '@legendapp/state/react'
 import { invoke } from './bridge'
 import { folderLeafName } from './folderTree'
+import { feedInboxName, labelThreads, newestThreadFirst } from './threadActions'
 import { accounts$, isLocalAccountId, unifiedAccounts } from '../states/accounts'
 import {
   getAllKanbanColumns,
@@ -15,9 +17,10 @@ import {
 import { beginThreadListRead, mail$, nextSelectedAfterRefresh } from '../states/mail'
 import { updateCachedFolderUnread } from '../states/mailFolders'
 import { showToast, ui$ } from '../states/ui'
+import { compose$ } from '../states/composeState'
 import type { FilterMode, SearchScope } from '../states/ui'
 import { accountFolderForRole, unifiedFolderLabel, unifiedFolderRole, type UnifiedFolderRole } from './unifiedFolders'
-import type { Account, Folder, Message } from '../types'
+import type { Account, Folder, Message, ThreadListPage } from '../types'
 import type { ThreadContextAction, ThreadContextActionDetail } from '../components/threads/ThreadContextMenu'
 
 export const COLUMN_LIMIT = 50
@@ -196,7 +199,7 @@ export function folderLabel(column: KanbanColumn, folders: Folder[], accounts: A
   if (isLocalAccountId(column.accountId)) {
     return found?.name ? folderLeafName(found) : accountLabel(column.accountId, accounts)
   }
-  if (isInbox) return isRSS ? 'Feed' : t('folders.roles.inbox')
+  if (isInbox) return isRSS ? feedInboxName() : t('folders.roles.inbox')
   if (!found?.name) return column.folderId
   // A column names its folder without the path above it ("Now", not
   // "[Gmail]/Now"); the folder switcher's tree still shows where it sits. Feed
@@ -315,9 +318,11 @@ export function subscribeKanbanMailReloads(eventsOn: EventsOn): () => void {
     for (const column of getKanbanColumns(kanban$.activeBoardId.peek())) {
       const key = kanbanColumnKey(column)
       const columnQuery = query && (scope === 'all' || scope === key) ? query : ''
-      const matches = accountWide
-        ? kanbanColumnCoversAccount(column, account)
-        : kanbanColumnMatchesMailEvent(column, account, detail?.folder, folders)
+      // A feed account syncs as one "inbox", but its folders list feeds too.
+      const matches =
+        accountWide || account.startsWith('rss-')
+          ? kanbanColumnCoversAccount(column, account)
+          : kanbanColumnMatchesMailEvent(column, account, detail?.folder, folders)
       if (matches) {
         pending.set(key, { column, query: columnQuery })
       }
@@ -349,8 +354,8 @@ export function columnSearchActive(key: string, searchQuery: string, searchScope
 export function columnSearchHighlightClass(active: boolean, overWallpaper = false): string {
   if (active) return 'border-accent/70 ring-2 ring-accent/20 bg-chats dark:bg-black/35'
   return overWallpaper
-    ? 'border-border bg-raised/95 backdrop-blur-sm dark:bg-black/45'
-    : 'border-border bg-raised dark:bg-black/20'
+    ? 'border-border bg-chats/95 backdrop-blur-sm dark:bg-black/45'
+    : 'border-border bg-chats dark:bg-black/20'
 }
 
 // A column a drag can't land in is drawn as refused rather than inviting, so the
@@ -439,6 +444,9 @@ export function resolveKanbanMove(
   accounts: { id: string; provider: string; auth_type: string; included_in_unified?: boolean }[],
   copy = false,
 ): KanbanMoveResolution {
+  // Before any refusal: a card let go over its own column, unified and saved
+  // search columns included, was never going anywhere.
+  if (kanbanColumnKey(source) === kanbanColumnKey(target)) return { kind: 'noop' }
   const sameColumn = (a: KanbanColumn, b: KanbanColumn) =>
     a.accountId === b.accountId && folderMatches(a.folderId, b.folderId)
   const sourceTag = columnTag(source)
@@ -476,7 +484,6 @@ export function resolveKanbanMove(
     }
     return copy ? { kind: 'copy', origin } : { kind: 'move', origin, removeTag: sourceTag }
   }
-  if (kanbanColumnKey(source) === kanbanColumnKey(target)) return { kind: 'noop' }
   if (source.accountId === 'unified' && !thread) {
     return { kind: 'blocked', reasonKey: KANBAN_DROP_REASONS.unknownOrigin }
   }
@@ -623,7 +630,7 @@ async function fetchColumnThreads(
 ): Promise<ColumnPage> {
   const { query: trimmedQuery, scope, filter, attachments } = view
   if (isUnifiedStarredColumn(column)) {
-    const result = await invoke<{ items: Message[]; next_cursor?: string }>('mail.starredItems', {
+    const result = await invoke<StarredPage>('mail.starredItems', {
       query: trimmedQuery,
       filter,
       attachments,
@@ -643,12 +650,7 @@ async function fetchColumnThreads(
     // The column names a role, not a folder: the core resolves each account's
     // own Sent/Archive/… and leaves out the ones whose server has none.
     const role = unifiedFolderRole(column.folderId)
-    const result = await invoke<{
-      threads: Message[]
-      next_cursor?: string
-      folder_unread?: number
-      folder_unreads?: Record<string, number>
-    }>('mail.threadList', {
+    const result = await invoke<ThreadListPage>('mail.threadList', {
       account_id: 'unified',
       folder_id: role,
       folder_role: role,
@@ -661,7 +663,7 @@ async function fetchColumnThreads(
       before_cursor: before?.single,
     })
     return {
-      threads: result.threads || [],
+      threads: labelThreads(result.threads),
       folderUnread: result.folder_unread,
       folderUnreadByAccount: result.folder_unreads,
       folderSynced: undefined,
@@ -670,12 +672,7 @@ async function fetchColumnThreads(
     }
   }
 
-  const result = await invoke<{
-    threads: Message[]
-    next_cursor?: string
-    folder_unread?: number
-    folder_synced?: boolean
-  }>('mail.threadList', {
+  const result = await invoke<ThreadListPage>('mail.threadList', {
     account_id: column.accountId,
     folder_id: column.folderId,
     query: trimmedQuery,
@@ -687,7 +684,7 @@ async function fetchColumnThreads(
     before_cursor: before?.single,
   })
   return {
-    threads: result.threads || [],
+    threads: labelThreads(result.threads),
     folderUnread: result.folder_unread,
     folderUnreadByAccount:
       typeof result.folder_unread === 'number' ? { [column.accountId]: result.folder_unread } : undefined,
@@ -718,7 +715,7 @@ function keepReadThreads(column: KanbanColumn, key: string, fetched: Message[]):
       (!tag || thread.tags?.includes(tag)),
   )
   if (kept.length === 0) return fetched
-  return [...fetched, ...kept].sort((a, b) => b.date - a.date)
+  return [...fetched, ...kept].sort(newestThreadFirst)
 }
 
 function oldestThreadDate(threads: Message[]): number | undefined {
@@ -737,8 +734,12 @@ function followOpenKanbanCard(column: KanbanColumn, previous: Message[], visible
   if (kanban$.paneColumnKey.peek() !== kanbanBoardColumnKey(boardId, column)) return
   const next = nextSelectedAfterRefresh(previous, visible, paneId)
   if (next === paneId) return
-  kanban$.paneThreadId.set(next)
+  // A next card kept in a tab shows there, never twice (see spec/tabs.json),
+  // and Current, whose card left, closes.
+  const kept = compose$.tabs.peek().some((tab) => tab.kind === 'thread' && tab.threadId === next)
+  kanban$.paneThreadId.set(kept ? '' : next)
   if (ui$.selectedThread.peek() === paneId) ui$.selectedThread.set(next)
+  if (kept && compose$.conversationThread.peek() === paneId) compose$.conversationThread.set('')
 }
 
 function showColumnThreads(
@@ -977,8 +978,13 @@ export async function refreshKanbanContextAction(
   const columns = [source]
   if ((action === 'move' || action === 'copy') && detail?.targetFolderId) {
     const targetAccountId = detail.targetAccountId ?? source.accountId
+    // A feed is listed in its folder and in its account's All feeds, so moving
+    // one changes lists the source and target columns may not be: every column
+    // of either feed account is read again.
+    const feedAccounts = [source.accountId, targetAccountId].filter((id) => id.startsWith('rss-'))
     for (const column of getAllKanbanColumns()) {
-      if (column.accountId !== targetAccountId || column.folderId !== detail.targetFolderId) continue
+      const target = column.accountId === targetAccountId && column.folderId === detail.targetFolderId
+      if (!target && !feedAccounts.includes(column.accountId)) continue
       if (columns.some((item) => kanbanColumnKey(item) === kanbanColumnKey(column))) continue
       columns.push(column)
     }

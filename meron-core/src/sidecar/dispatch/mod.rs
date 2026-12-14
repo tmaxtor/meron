@@ -12,6 +12,7 @@ pub(crate) mod google_tasks;
 pub(crate) mod messages;
 mod oauth;
 mod openpgp;
+pub(crate) mod scheduled;
 pub(crate) mod sync;
 mod tasks;
 mod watch;
@@ -33,7 +34,9 @@ pub(crate) async fn dispatch(
 ) -> anyhow::Result<Value> {
     let p = &req.params;
     if crate::sidecar::local::handles(req) {
-        return crate::sidecar::local::dispatch(engine, req, out).await;
+        return crate::sidecar::local::dispatch(engine, req, out)
+            .await
+            .map(|result| typed_result(req, result));
     }
     match req.method.as_str() {
         m if m.starts_with("sync.") => sync::dispatch(engine, req).await,
@@ -41,6 +44,13 @@ pub(crate) async fn dispatch(
         "mcp.delete" => meron_core::mcp_mail::delete(engine, p.clone()).await,
         "mcp.organize" => meron_core::mcp_mail::organize(engine, p.clone()).await,
         "ping" => Ok(ping_response()),
+        // Network lookups, so on the blocking pool.
+        "account.autodiscover" => {
+            let params = p.clone();
+            tokio::task::spawn_blocking(move || meron_core::protocol::autodiscover_account(&params))
+                .await?
+                .map_err(anyhow::Error::msg)
+        }
         "eml.read" => {
             let path = crate::sidecar::params::req_str(p, "path")?;
             let session = crate::sidecar::params::req_str(p, "session")?;
@@ -107,7 +117,7 @@ pub(crate) async fn dispatch(
             Ok(serde_json::json!({ "ok": true }))
         }
 
-        "oauth.authorizeUrl" | "oauth.exchangeCode" | "oauth.fetchPhoto" => {
+        "oauth.authorizeUrl" | "oauth.exchangeCode" | "oauth.fetchPhoto" | "oauth.mailbox" => {
             oauth::dispatch(req).await
         }
 
@@ -152,6 +162,7 @@ pub(crate) async fn dispatch(
         | "account.setSenderName"
         | "account.setAvatar"
         | "account.setAliases"
+        | "account.setAliasSmtp"
         | "account.setSignature"
         | "account.setUnified"
         | "account.setMuted"
@@ -159,11 +170,14 @@ pub(crate) async fn dispatch(
         | "account.setSaveSentCopy"
         | "account.setInviteCalendar"
         | "account.setRSSSyncInterval"
+        | "account.setRSSRetention"
         | "account.reorder" => accounts::dispatch(engine, req, out).await,
 
         "account.addRss" | "feed.add" | "feed.remove" | "feed.move" | "feed.rename"
-        | "rss.exportOpml" | "rss.importOpml" | "rss.thread" | "rss.markRead"
-        | "rss.markAllRead" | "rss.markStarred" => feeds::dispatch(engine, req, out).await,
+        | "feed.settings" | "feed.setFolder" | "rss.exportOpml" | "rss.importOpml"
+        | "rss.thread" | "rss.markRead" | "rss.markAllRead" | "rss.markStarred" => {
+            feeds::dispatch(engine, req, out).await
+        }
 
         "tasks.lists"
         | "tasks.listCreate"
@@ -199,13 +213,15 @@ pub(crate) async fn dispatch(
         | "folders.setNotify"
         | "messages.emptyFolder" => folders::dispatch(engine, req, out).await,
 
-        "messages.unifiedRecent"
-        | "messages.recent"
-        | "starred.items"
+        "messages.unifiedRecent" | "messages.recent" | "contacts.threads" => {
+            messages::dispatch(engine, req, out)
+                .await
+                .map(|result| typed_result(req, result))
+        }
+        "starred.items"
         | "messages.stillUnread"
         | "identity.allocate"
         | "contacts.suggest"
-        | "contacts.threads"
         | "messages.sync"
         | "messages.read"
         | "messages.thread"
@@ -218,6 +234,14 @@ pub(crate) async fn dispatch(
         | "messages.saveRaw"
         | "messages.exportUids"
         | "messages.saveRawBatch" => compose::dispatch(engine, req, out).await,
+
+        "scheduled.create"
+        | "scheduled.list"
+        | "scheduled.reschedule"
+        | "scheduled.sendNow"
+        | "scheduled.cancel"
+        | "scheduled.read"
+        | "scheduled.dismiss" => scheduled::dispatch(engine, req, out).await,
 
         "messages.markRead"
         | "messages.markStarred"
@@ -239,6 +263,17 @@ pub(crate) async fn dispatch(
         "watch.start" | "watch.stop" | "system.resumed" => watch::dispatch(engine, req, out).await,
 
         other => Err(anyhow::anyhow!("unknown method: {other}")),
+    }
+}
+
+/// A result as the generated protocol types describe it, for the commands
+/// that have one.
+fn typed_result(req: &Request, result: Value) -> Value {
+    match req.method.as_str() {
+        "messages.unifiedRecent" | "messages.recent" | "contacts.threads" => {
+            meron_core::thread_list::typed_page(result)
+        }
+        _ => result,
     }
 }
 

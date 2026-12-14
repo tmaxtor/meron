@@ -89,13 +89,13 @@ it('gives the preview its own line under the subject when asked', () => {
 it('runs the row delete action without opening or selecting the thread', () => {
   const run = mock(() => {})
   const onSelect = mock(() => {})
-  const onOpenInNewTab = mock(() => {})
+  const onKeep = mock(() => {})
   const { getByRole } = render(
     <ThreadListItem
       thread={thread}
       deleteAction={{ label: 'Move to Trash', run }}
       onSelect={onSelect}
-      onOpenInNewTab={onOpenInNewTab}
+      onKeep={onKeep}
     />,
   )
 
@@ -103,7 +103,7 @@ it('runs the row delete action without opening or selecting the thread', () => {
 
   expect(run).toHaveBeenCalledTimes(1)
   expect(onSelect).not.toHaveBeenCalled()
-  expect(onOpenInNewTab).not.toHaveBeenCalled()
+  expect(onKeep).not.toHaveBeenCalled()
 })
 
 it('hides the individual delete action during bulk selection', () => {

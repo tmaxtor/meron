@@ -1,3 +1,9 @@
+import type {
+  AppPasswordHint,
+  CertificateProbe,
+  DiscoveredMailSettings,
+  DiscoverySignIn,
+} from '../../generated/protocol'
 import { useEffect, useRef, useState } from 'react'
 import { useValue } from '@legendapp/state/react'
 import { invoke } from '../../lib/bridge'
@@ -11,12 +17,12 @@ import { openMailAccount } from '../../states/kanban'
 import { nextRssAccountDisplayName } from '../../states/feeds'
 import { errorMessage } from '../../lib/errors'
 import { isGoogleMailbox } from '../../lib/googleMailbox'
+import { defaultFeedSettings } from './FeedSettingsFields'
 import { securityForPort, serverSelectionAfterDiscovery, type MailSecurity } from './accountSecurity'
 import {
   certificateProbePayload,
   shouldPromptForCertificate,
   untrustedCertificateProtocol,
-  type CertificateInfo,
   type CertificateProtocol,
   type CertificatePrompt,
 } from '../../lib/certificateTrust'
@@ -87,12 +93,15 @@ export function useAccountDialog() {
     username_touched: false,
     password: '',
     feed_url: '',
+    feedSettings: defaultFeedSettings,
   })
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const [discovering, setDiscovering] = useState(false)
   const [discoverNote, setDiscoverNote] = useState('')
-  const [appPasswordHint, setAppPasswordHint] = useState<{ provider: string; url: string } | null>(null)
+  const [appPasswordHint, setAppPasswordHint] = useState<AppPasswordHint | null>(null)
+  // Google and Microsoft mostly refuse passwords: their sign-in, offered instead.
+  const [signInHint, setSignInHint] = useState<DiscoverySignIn | null>(null)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [waitingForGoogle, setWaitingForGoogle] = useState(false)
   const [certPrompt, setCertPrompt] = useState<CertificatePrompt | null>(null)
@@ -179,11 +188,13 @@ export function useAccountDialog() {
       username: reconnectAccount.username || reconnectAccount.email,
       username_touched: true,
       password: '',
-      feed_url: reconnectAccount.feed_url || '',
+      feed_url: '',
+      feedSettings: defaultFeedSettings,
     })
     setError('')
     setExchangedTokens(null)
     setAppPasswordHint(null)
+    setSignInHint(null)
     setDiscoverNote('')
     setAdvancedOpen(reconnectAccount.auth_type === 'password')
   }, [reconnectAccount])
@@ -212,9 +223,10 @@ export function useAccountDialog() {
     ui$.setupMode.set(newMode)
     setAdvancedOpen(false)
     setAppPasswordHint(null)
+    setSignInHint(null)
   }
 
-  async function pollProfile(intervalId: any, provider: 'gmail' | 'outlook') {
+  async function pollProfile(intervalId: any, provider: 'gmail' | 'outlook', state?: string) {
     const addCommand = provider === 'outlook' ? 'account.addOutlookOAuth' : 'account.addGmailOAuth'
     const providerLabel = provider === 'outlook' ? 'Microsoft' : 'Google'
     try {
@@ -229,7 +241,13 @@ export function useAccountDialog() {
           refresh_token: string
           expires_in: number
         }
-      }>(`oauth.${provider}PollProfile`)
+      }>(`oauth.${provider}PollProfile`, state ? { state } : {})
+      // A newer sign-in began while this poll was on its way: its own poll
+      // reports it, and this one would only hear it was replaced.
+      if ((window as any)._oauthPollInterval !== intervalId) {
+        clearInterval(intervalId)
+        return
+      }
 
       if (res.error) {
         clearInterval(intervalId)
@@ -291,13 +309,20 @@ export function useAccountDialog() {
       setError('')
       ui$.setupMode.set(provider)
       setWaitingForGoogle(true)
-      const res = await invoke<{ url: string; needs_external_browser?: boolean }>(`oauth.${provider}Begin`)
+      // A poll left from an earlier sign-in would hear this one replaced it.
+      if ((window as any)._oauthPollInterval) {
+        clearInterval((window as any)._oauthPollInterval)
+        ;(window as any)._oauthPollInterval = null
+      }
+      const res = await invoke<{ url: string; needs_external_browser?: boolean; state?: string }>(
+        `oauth.${provider}Begin`,
+      )
       if (res.url && !res.needs_external_browser) {
         window.location.href = res.url
       }
       if (res.url) {
         const id = setInterval(() => {
-          void pollProfile(id, provider)
+          void pollProfile(id, provider, res.state)
         }, 1000)
         ;(window as any)._oauthPollInterval = id
       } else {
@@ -322,18 +347,10 @@ export function useAccountDialog() {
     const requestGeneration = ++discoveryGenerationRef.current
     setDiscoverNote('')
     setAppPasswordHint(null)
+    setSignInHint(null)
     setDiscovering(true)
     try {
-      const cfg = await invoke<{
-        imap_host: string
-        imap_port: number
-        smtp_host: string
-        smtp_port: number
-        username: string
-        provider_name?: string
-        source: string
-        app_password_hint?: { provider: string; url: string }
-      }>('account.autodiscover', { email })
+      const cfg = await invoke<DiscoveredMailSettings>('account.autodiscover', { email })
       if (
         requestGeneration !== discoveryGenerationRef.current ||
         formRef.current.email.trim().toLowerCase() !== email.trim().toLowerCase()
@@ -348,6 +365,7 @@ export function useAccountDialog() {
           f.imap_host_touched,
           f.imap_port_touched,
           cfg.imap_host ? cfg.imap_port : 0,
+          cfg.imap_security,
         )
         const smtp = serverSelectionAfterDiscovery(
           f.smtp_port,
@@ -356,6 +374,7 @@ export function useAccountDialog() {
           f.smtp_host_touched,
           f.smtp_port_touched,
           cfg.smtp_host ? cfg.smtp_port : 0,
+          cfg.smtp_security,
         )
         return {
           ...f,
@@ -369,6 +388,7 @@ export function useAccountDialog() {
         }
       })
       setAppPasswordHint(cfg.app_password_hint ?? null)
+      setSignInHint(cfg.sign_in ?? null)
       if (cfg.source === 'guess') {
         setAdvancedOpen(true)
         setDiscoverNote("Couldn't find settings automatically — please verify the servers below.")
@@ -404,7 +424,7 @@ export function useAccountDialog() {
   async function probeCertificate(protocol: CertificateProtocol): Promise<CertificatePrompt | null> {
     const target = serverTarget(protocol)
     try {
-      const res = await invoke<{ certificate: CertificateInfo }>(
+      const res = await invoke<CertificateProbe>(
         'account.probeCert',
         certificateProbePayload({ ...target, protocol }, reconnectAccount?.proxy),
       )
@@ -465,8 +485,12 @@ export function useAccountDialog() {
         const added = await invoke<AddAccountResult>('account.addRSS', {
           feed_url: form.feed_url,
           display_name: form.display_name,
+          ...(form.feed_url.trim() ? { settings: form.feedSettings } : {}),
         })
         createdId = added.account?.id ?? ''
+        if (createdId && form.feed_url.trim() && form.feedSettings.fetch_full_article) {
+          void invoke('mail.sync', { account_id: createdId }).catch(() => {})
+        }
       } else {
         const added = await invoke<AddAccountResult>('account.addPassword', {
           ...(reconnectId ? { id: reconnectId } : {}),
@@ -517,8 +541,8 @@ export function useAccountDialog() {
       if (protocol) {
         const attemptedPin =
           protocol === 'smtp'
-            ? (smtpCertPin ?? reconnectAccount?.smtp_cert_pin)
-            : (certPin ?? reconnectAccount?.cert_pin)
+            ? (smtpCertPin ?? reconnectAccount?.smtp_cert_pin ?? undefined)
+            : (certPin ?? reconnectAccount?.cert_pin ?? undefined)
         const prompt = await probeCertificate(protocol)
         if (prompt && shouldPromptForCertificate(prompt.certificate.fingerprint, attemptedPin)) {
           setCertPrompt(prompt)
@@ -554,6 +578,7 @@ export function useAccountDialog() {
     discovering,
     discoverNote,
     appPasswordHint,
+    signInHint,
     advancedOpen,
     setAdvancedOpen,
     waitingForGoogle,

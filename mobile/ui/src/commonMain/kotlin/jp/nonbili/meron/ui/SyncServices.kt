@@ -253,26 +253,9 @@ internal fun visibleCalendarItems(
         items.filter { item -> calendarKey(item)?.let { it !in hidden } ?: true }
     }
 
-/** The colour a synced calendar's events are drawn in: its own, or for a
- *  calendar without one a preset picked by its id, so it stays the same from
- *  one session to the next and differs from its neighbours'. The same pick as
- *  desktop's `calendarColor`. */
-internal fun calendarColorHex(
-    id: String,
-    color: String,
-): String {
-    val own = color.trim().lowercase()
-    if (Regex("^#[0-9a-f]{6}$").matches(own)) return own
-    var hash = 0
-    for (ch in id) hash = hash * 31 + ch.code
-    val index = (kotlin.math.abs(hash.toLong()) % ACCOUNT_COLORS.size).toInt()
-    return ACCOUNT_COLORS[index].second
-}
-
-internal fun calendarColor(
-    id: String,
-    color: String,
-): Color = accountColorOrNull(calendarColorHex(id, color)) ?: Color.Gray
+/** The color a synced calendar's events are drawn in. The core always sends
+ *  one: the calendar's own, or a preset it picks by the calendar's id. */
+internal fun calendarColor(color: String): Color = accountColorOrNull(color) ?: Color.Gray
 
 // ---- Task lists -------------------------------------------------------------
 
@@ -416,8 +399,8 @@ internal val MeronMobileState.googleSignInConfigured: Boolean
 /** Whether an account is a Google mailbox, whose services sign in with Google. */
 internal fun isGoogleMailbox(account: jp.nonbili.meron.shared.AccountSummary): Boolean = account.provider == "gmail" || account.authType == "gmail_oauth" || account.imapHost.equals("imap.gmail.com", ignoreCase = true)
 
-/** Tell the core the app's own OAuth clients, which Google grants refresh
- *  with. Called once the core is up, before anything syncs. */
+/** Tell the core the app's own Google clients, which Google grants refresh
+ *  with (Microsoft's is the core's own, the same for every app). Called once the core is up, before anything syncs. */
 internal suspend fun MeronMobileState.configureCoreOAuth() {
     if (!coreLoaded) return
     runCatching {
@@ -426,7 +409,6 @@ internal suspend fun MeronMobileState.configureCoreOAuth() {
             buildJsonObject {
                 put("google_client_id", mobileHost.googleClientId)
                 put("google_token_url", mobileHost.googleTokenUrl)
-                put("outlook_client_id", mobileHost.outlookClientId)
             },
         )
     }.onFailure { if (it is CancellationException) throw it }

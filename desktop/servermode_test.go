@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -80,4 +81,50 @@ func pathHasDir(path, name string) bool {
 		}
 	}
 	return false
+}
+
+func TestWebServerOptionsTrustProxyOrigins(t *testing.T) {
+	env := map[string]string{"MERON_WEB_ORIGINS": " https://mail.example.com , ,https://meron.example.org"}
+	got := webServerOptions(func(key string) string { return env[key] }).WebSocketOriginPatterns
+	if len(got) != 2 || got[0] != "https://mail.example.com" || got[1] != "https://meron.example.org" {
+		t.Fatalf("origins = %q", got)
+	}
+	if got := webServerOptions(func(string) string { return "" }).WebSocketOriginPatterns; len(got) != 0 {
+		t.Fatalf("origins without the setting = %q", got)
+	}
+}
+
+func TestWebVersionKeepsSecretsInFileKeyring(t *testing.T) {
+	if !serverMode {
+		t.Skip("the desktop app uses the system keychain")
+	}
+	t.Setenv("MERON_KEYRING", "")
+	if got := envValue(sidecarEnv(), "MERON_KEYRING"); got != "file" {
+		t.Fatalf("MERON_KEYRING = %q, want file", got)
+	}
+	t.Setenv("MERON_KEYRING", "off")
+	if got := envValue(sidecarEnv(), "MERON_KEYRING"); got != "off" {
+		t.Fatalf("MERON_KEYRING = %q, want the one given, off", got)
+	}
+}
+
+func TestDesktopAppLeavesKeyringChoiceAlone(t *testing.T) {
+	if serverMode {
+		t.Skip("the web version picks the file keyring")
+	}
+	t.Setenv("MERON_KEYRING", "")
+	if got := envValue(sidecarEnv(), "MERON_KEYRING"); got != "" {
+		t.Fatalf("MERON_KEYRING = %q, want unset", got)
+	}
+}
+
+// envValue returns the last value env gives key, as a started process sees it.
+func envValue(env []string, key string) string {
+	value := ""
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok && k == key {
+			value = v
+		}
+	}
+	return value
 }

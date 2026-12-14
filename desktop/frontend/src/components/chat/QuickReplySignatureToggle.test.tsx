@@ -1,3 +1,4 @@
+import { testAccount } from '../../test/account'
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import type { Account, Message } from '../../types'
@@ -8,7 +9,7 @@ import { settings$ } from '../../states/settings'
 import { ui$ } from '../../states/ui'
 import { QuickReplySignatureToggle } from './QuickReplySignatureToggle'
 
-const account: Account = {
+const account: Account = testAccount({
   id: 'acc-1',
   email: 'me@example.com',
   display_name: 'Me',
@@ -19,7 +20,7 @@ const account: Account = {
   smtp_host: 'smtp.example.com',
   smtp_port: 465,
   tls: true,
-}
+})
 
 const thread: Message = {
   id: 'root',
@@ -43,6 +44,7 @@ const reset = () => {
   compose$.composer.set('')
   compose$.quickReplySignatureOff.set(false)
   compose$.quickReplySignatureUnmanaged.set(false)
+  compose$.quickReplySignatureKey.set(null)
   mail$.threads.set([])
   mail$.messages.set([])
   ui$.selectedThread.set('')
@@ -90,6 +92,30 @@ describe('QuickReplySignatureToggle', () => {
 
     fireEvent.click(button)
     expect(compose$.quickReplySignatureOff.get()).toBe(true)
+  })
+
+  it('offers an image-only signature alongside the account’s text signature', () => {
+    accounts$.set([
+      {
+        ...account,
+        signature: {
+          mode: 'custom',
+          html: '<p>Me</p>',
+          defaultId: 'text',
+          signatures: [
+            { id: 'text', name: 'Text', html: '<p>Me</p>' },
+            { id: 'logo', name: 'Logo', html: '<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=">' },
+          ],
+        },
+      },
+    ])
+    const { getByRole } = render(<QuickReplySignatureToggle />)
+
+    fireEvent.click(getByRole('button'))
+    fireEvent.click(getByRole('menuitemradio', { name: 'Logo' }))
+
+    expect(compose$.quickReplySignatureKey.get()).toBe('own:logo')
+    expect(getByRole('button').getAttribute('aria-label')).toContain('Logo')
   })
 
   it("can't be switched on while the box holds another copy of the signature", () => {

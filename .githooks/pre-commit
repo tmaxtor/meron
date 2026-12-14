@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Auto-formats fully staged files per-language, then checks the staged changes.
-# Installed via: git config core.hooksPath .githooks (see package.json predev/prebuild)
+# Turned on with `bun run hooks:install`; `bun run hooks` runs it by hand.
 
 set -euo pipefail
 
@@ -43,12 +43,20 @@ format_staged() {
     return "$status"
 }
 
-format_staged Go gofmt '*.go'
+# Generated protocol types are left as their generator wrote them: CI compares
+# them byte for byte with a fresh run (scripts/protocol/generate.ts --check).
+generated_protocol=(
+    ':(exclude)desktop/frontend/src/generated/protocol.ts'
+    ':(exclude)mobile/shared/src/commonMain/kotlin/jp/nonbili/meron/shared/protocol/Protocol.kt'
+    ':(exclude)desktop/protocol_gen.go'
+)
+format_staged Go gofmt '*.go' "${generated_protocol[@]}"
 format_staged Rust rustfmt 'meron-core/*.rs'
 format_staged Frontend bun \
     'desktop/frontend/src/*.ts' 'desktop/frontend/src/*.tsx' \
-    'desktop/frontend/src/*.css' 'desktop/frontend/src/*.json'
-format_staged Kotlin ktlint 'mobile/*.kt' 'mobile/*.kts'
+    'desktop/frontend/src/*.css' 'desktop/frontend/src/*.json' \
+    "${generated_protocol[@]}"
+format_staged Kotlin ktlint 'mobile/*.kt' 'mobile/*.kts' "${generated_protocol[@]}"
 format_staged Swift swiftformat 'mobile/ios/*.swift'
 
 git diff --cached --check

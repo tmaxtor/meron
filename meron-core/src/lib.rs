@@ -5,6 +5,7 @@
 //! and wire types live here so desktop, Android, and future FFI bindings share
 //! one source of truth.
 
+pub mod app;
 pub mod avatar;
 pub mod backup;
 pub mod caldav;
@@ -27,6 +28,7 @@ pub mod openpgp;
 pub mod parse;
 pub mod protocol;
 pub mod proxy;
+pub mod quiet_hours;
 pub mod quote;
 pub mod reminders;
 pub mod reply;

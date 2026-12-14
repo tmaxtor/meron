@@ -24,8 +24,7 @@ pub(crate) async fn dispatch(
         // Cache-only (instant). When refresh != false, also kicks a background
         // sync that emits mail.synced; event-driven reloads pass refresh:false to
         // avoid a sync→event→reload loop.
-        // RSS accounts return final Folder JSON (one synthetic Inbox); mail
-        // returns raw rows the bridge formats. Routed by the account's engine.
+        // Mail and feed accounts answer alike, routed by the account's engine.
         "folders.list" => {
             let account = req_str(p, "account")?;
             let read_account = account.clone();
@@ -33,10 +32,16 @@ pub(crate) async fn dispatch(
                 crate::sidecar::db::run(&engine.db, "folders.list", move |db| {
                     let rss_account =
                         store::account_engine(db, &read_account)?.as_deref() == Some("rss");
-                    let folders = if rss_account {
-                        serde_json::to_value(rss::folders(db, &read_account)?)?
+                    let folders: Vec<mail_model::FolderItem> = if rss_account {
+                        rss::folders(db, &read_account)?
+                            .iter()
+                            .map(mail_model::FolderItem::feed)
+                            .collect()
                     } else {
-                        serde_json::to_value(store::get_folders(db, &read_account)?)?
+                        store::get_folders(db, &read_account)?
+                            .into_iter()
+                            .map(|folder| mail_model::FolderItem::mail(&read_account, folder))
+                            .collect()
                     };
                     Ok((folders, rss_account))
                 })
@@ -44,13 +49,17 @@ pub(crate) async fn dispatch(
             if !rss_account && p.get("refresh").and_then(Value::as_bool).unwrap_or(true) {
                 spawn_folder_sync(engine.clone(), out.clone(), account);
             }
-            Ok(json!({ "folders": folders }))
+            Ok(json!(mail_model::FolderList { folders }))
         }
 
         "folders.create" => {
             let account = req_str(p, "account")?;
+            // A feed folder is kept by name, empty until feeds are filed in it.
             if is_rss(engine, &account)? {
-                return Err(anyhow::anyhow!("RSS accounts do not support folders"));
+                let name = req_str(p, "name")?;
+                let db = engine.db.lock().unwrap();
+                let folder = rss::create_feed_folder(&db, &account, &name)?;
+                return Ok(json!({ "folders": [folder] }));
             }
             let display_name = req_str(p, "name")?.trim().to_string();
             if display_name.is_empty() {
@@ -118,8 +127,19 @@ pub(crate) async fn dispatch(
         // gate is re-checked here rather than trusted from the caller.
         "folders.delete" => {
             let account = req_str(p, "account")?;
+            // A feed folder goes by leaving its feeds in no folder.
             if is_rss(engine, &account)? {
-                return Err(anyhow::anyhow!("RSS accounts do not support folders"));
+                let folder = req_str(p, "folder").or_else(|_| req_str(p, "name"))?;
+                let db = engine.db.lock().unwrap();
+                rss::delete_feed_folder(&db, &account, &folder)?;
+                return Ok(json!({
+                    "ok": true,
+                    "folder": folder,
+                    "removed": [folder],
+                    "deleted": 1,
+                    "folders": rss::folders(&db, &account)?,
+                    "warning": null,
+                }));
             }
             let folder = canon_folder(&req_str(p, "folder").or_else(|_| req_str(p, "name"))?);
             let targets = {
@@ -187,8 +207,18 @@ pub(crate) async fn dispatch(
         // folders are refused here rather than trusted from the caller.
         "folders.rename" => {
             let account = req_str(p, "account")?;
+            // A feed folder is renamed by moving its feeds to the new name.
             if is_rss(engine, &account)? {
-                return Err(anyhow::anyhow!("RSS accounts do not support folders"));
+                let folder = req_str(p, "folder")?;
+                let name = p.get("name").and_then(Value::as_str).unwrap_or_default();
+                let db = engine.db.lock().unwrap();
+                let renamed = rss::rename_feed_folder(&db, &account, &folder, name)?;
+                return Ok(json!({
+                    "ok": true,
+                    "folder": folder,
+                    "renamed": renamed["renamed"],
+                    "folders": rss::folders(&db, &account)?,
+                }));
             }
             let folder = canon_folder(&req_str(p, "folder")?);
             let display_name = req_str(p, "name")?.trim().to_string();

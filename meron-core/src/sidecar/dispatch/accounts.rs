@@ -1,15 +1,14 @@
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::time::Duration;
 
 use meron_core::engine::Engine;
 use meron_core::engine::*;
 use meron_core::protocol::Request;
-use meron_core::{imap, parse, proxy, secrets, smtp, store};
+use meron_core::{imap, parse, proxy, secrets, store};
 
-use crate::Writer;
 use crate::sidecar::idle::*;
 use crate::sidecar::params::*;
+use crate::{Writer, emit};
 
 /// Handle `account.*`: listing, connecting, and per-account settings.
 pub(crate) async fn dispatch(
@@ -21,33 +20,22 @@ pub(crate) async fn dispatch(
     match req.method.as_str() {
         // All accounts (mail + rss) as bridge-shaped JSON, from the one DB.
         "account.list" => {
-            let mut accounts =
-                crate::sidecar::db::run(&engine.db, "account.list", |db| store::list_accounts(db))
-                    .await?;
+            let mut accounts = crate::sidecar::db::run(&engine.db, "account.list", |db| {
+                store::list_account_records(db)
+            })
+            .await?;
             let live_accounts = engine.accounts.lock().await;
             for account in &mut accounts {
-                if account
-                    .get("auth_type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|auth_type| auth_type == "rss" || auth_type == "local")
-                {
+                if account.auth_type == "rss" || account.auth_type == "local" {
                     continue;
                 }
-                let Some(id) = account
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                else {
-                    continue;
-                };
-                if let Some(obj) = account.as_object_mut() {
-                    let needs_reconnect = live_accounts
-                        .get(&id)
-                        .is_none_or(|creds| !creds_have_required_secret(creds));
-                    obj.insert("needs_reconnect".to_string(), json!(needs_reconnect));
-                }
+                account.needs_reconnect = Some(
+                    live_accounts
+                        .get(&account.id)
+                        .is_none_or(|creds| !creds_have_required_secret(creds)),
+                );
             }
-            Ok(json!({ "accounts": accounts }))
+            Ok(serde_json::to_value(store::AccountList { accounts })?)
         }
 
         // Store (and validate) IMAP credentials for an account.
@@ -154,18 +142,11 @@ pub(crate) async fn dispatch(
             // created directly after Google's token exchange; IMAP validation
             // can be slow or network-dependent, and later sync/watch calls will
             // surface any mailbox access failure.
+            // The check may shorten the username to the part before the @, so
+            // the address that stands in for a missing email is read first.
+            let login = creds.user.clone();
             if p.get("validate").and_then(Value::as_bool).unwrap_or(true) {
-                let mut session =
-                    tokio::time::timeout(Duration::from_secs(20), imap::connect(&creds))
-                        .await
-                        .map_err(|_| anyhow::anyhow!("IMAP validation timed out"))??;
-                let _ = session.logout().await;
-                // The submission server can be a different daemon with a
-                // certificate of its own; a save that only validated IMAP would
-                // hand the user an account that fails at the first send.
-                tokio::time::timeout(Duration::from_secs(20), smtp::check_certificate(&creds))
-                    .await
-                    .unwrap_or(Ok(()))?;
+                imap::check_new_account(&mut creds).await?;
             }
             let meta = store::AccountMeta {
                 engine: "mail".to_string(),
@@ -177,7 +158,7 @@ pub(crate) async fn dispatch(
                 email: p
                     .get("email")
                     .and_then(Value::as_str)
-                    .unwrap_or(&creds.user)
+                    .unwrap_or(&login)
                     .to_string(),
                 display_name: p
                     .get("display_name")
@@ -242,7 +223,9 @@ pub(crate) async fn dispatch(
             let info =
                 meron_core::tls::probe(&host, port, &protocol, starttls, proxy.resolve().as_ref())
                     .await?;
-            Ok(json!({ "certificate": info }))
+            Ok(json!(meron_core::tls::CertificateProbe {
+                certificate: info
+            }))
         }
 
         // Forget an account: drop its in-memory creds, cached state, and the
@@ -256,6 +239,9 @@ pub(crate) async fn dispatch(
             let was_local = {
                 let db = engine.db.lock().unwrap();
                 let was_local = store::account_engine(&db, &id)?.as_deref() == Some("local");
+                for key in store::alias_smtp_secret_keys(&db, &id) {
+                    let _ = engine.host.delete_secret(&db, &key);
+                }
                 store::delete_account(&db, &id)?;
                 was_local
             };
@@ -263,6 +249,7 @@ pub(crate) async fn dispatch(
             if secrets::delete(&id).is_ok() && !was_local {
                 meron_core::sync::mark_secret_change(&engine.db.lock().unwrap(), &id, true)?;
             }
+            emit(out, "scheduled.changed", json!({})).await;
             Ok(json!({ "ok": true }))
         }
 
@@ -435,35 +422,44 @@ pub(crate) async fn dispatch(
         // {email, name?}; we trim, drop blank emails, and dedupe by email.
         "account.setAliases" => {
             let id = req_str(p, "account").or_else(|_| req_str(p, "id"))?;
-            let mut aliases: Vec<store::Alias> = match p.get("aliases") {
+            let aliases: Vec<store::Alias> = match p.get("aliases") {
                 Some(v) => serde_json::from_value(v.clone()).unwrap_or_default(),
                 None => Vec::new(),
             };
-            let mut seen = std::collections::HashSet::new();
-            aliases.retain_mut(|a| {
-                a.email = a.email.trim().to_string();
-                a.name = a.name.trim().to_string();
-                !a.email.is_empty() && seen.insert(a.email.to_lowercase())
-            });
-            {
-                let db = engine.db.lock().unwrap();
-                store::set_account_aliases(&db, &id, &aliases)?;
+            let db = engine.db.lock().unwrap();
+            for key in store::replace_account_aliases(&db, &id, aliases)? {
+                if let Err(err) = engine.host.delete_secret(&db, &key) {
+                    eprintln!("meron-core: couldn't forget an alias's SMTP password: {err:#}");
+                }
             }
             Ok(json!({ "ok": true }))
         }
 
+        // Give an alias its own SMTP server (after signing in to it with the
+        // password given) or take it away (a null `smtp`). The only way an
+        // alias's server changes: see `store::Alias::smtp`.
+        "account.setAliasSmtp" => {
+            let id = req_str(p, "account").or_else(|_| req_str(p, "id"))?;
+            let email = req_str(p, "email")?;
+            let smtp = match p.get("smtp") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(
+                    serde_json::from_value::<store::AliasSmtp>(value.clone())
+                        .map_err(|err| anyhow::anyhow!("invalid SMTP server: {err}"))?,
+                ),
+            };
+            let password = req_str(p, "password").unwrap_or_default();
+            set_alias_smtp(engine, &id, &email, smtp, &password).await?;
+            Ok(json!({ "ok": true }))
+        }
+
         // Set or clear this account's signature override. A null `signature`
-        // drops the pref, so the account follows the app-wide signature again.
+        // makes the account follow the app-wide signature again, keeping any
+        // named signatures it has.
         "account.setSignature" => {
             let id = req_str(p, "account").or_else(|_| req_str(p, "id"))?;
-            let signature = store::AccountSignature::from_param(p.get("signature"))
+            store::set_account_signature(&engine.db.lock().unwrap(), &id, p.get("signature"))
                 .map_err(|err| anyhow::anyhow!(err))?;
-            store::set_account_pref_json(
-                &engine.db.lock().unwrap(),
-                &id,
-                "signature",
-                signature.map(|sig| json!(sig)),
-            )?;
             Ok(json!({ "ok": true }))
         }
 
@@ -552,6 +548,16 @@ pub(crate) async fn dispatch(
                 minutes,
             )?;
             Ok(json!({ "ok": true, "minutes": minutes }))
+        }
+
+        // Set how many articles an RSS account's feeds keep unless they set
+        // their own; applied at once, so it reports what that removed.
+        "account.setRSSRetention" => {
+            let id = req_str(p, "account").or_else(|_| req_str(p, "id"))?;
+            let limit = req_u32(p, "limit")?;
+            let removed =
+                meron_core::rss::set_account_retention(&engine.db.lock().unwrap(), &id, limit)?;
+            Ok(json!({ "ok": true, "limit": limit, "removed": removed }))
         }
 
         // Reorder accounts in the database.

@@ -1,0 +1,84 @@
+# Web version
+
+The web version serves Meron to web browsers from a server, as hosted webmail
+for many people, like Roundcube. Everyone signs in and gets their own accounts
+and mail, kept apart from everyone else's.
+
+**It's not ready for that yet.** What exists today serves a single person,
+behind one password. The work towards hosting is tracked in
+[#252](https://github.com/nonbili/meron/issues/252): one core per person,
+sign-in with Google and Microsoft for a hosted address, and a deployment guide.
+
+The rest of this page is for trying the current preview and working on it.
+
+## Build it
+
+You need the same tools as for building the desktop app (see
+[CONTRIBUTING.md](../CONTRIBUTING.md#prerequisites)). Then build the core and
+the web version:
+
+```sh
+cargo build --release --manifest-path meron-core/Cargo.toml
+bun run build:web
+cp meron-core/target/release/meron-core web/build/bin/
+```
+
+This leaves two programs in `web/build/bin/`: `meron-web` and the core,
+`meron-core`, which it finds next to itself.
+
+## Run it
+
+Set the password it asks for, at least 12 characters, then start it:
+
+```sh
+web/build/bin/meron-web --set-password
+web/build/bin/meron-web
+```
+
+It listens on http://localhost:8080. Signing out, in Settings → General, ends
+the session in that browser, all its tabs included. Messages being written are
+saved to Drafts first. Setting a new password signs everyone out once it
+restarts.
+
+`WAILS_SERVER_PORT=8081` listens on another port.
+
+Its accounts and mail live in `~/.config/meron-web`, apart from the desktop
+app's. Passwords and the key to the mail are kept in an encrypted file in
+there, as a server has no keychain to unlock. Its key sits next to it, readable
+only by the user it runs as: a copy of the mail or a backup alone can't be
+read, but anyone who can read that whole folder can.
+
+## Reach it from another computer
+
+It only listens on the server itself. An SSH tunnel brings it to the computer
+you're at, at http://localhost:8080 there:
+
+```sh
+ssh -N -L 8080:localhost:8080 you@your-server
+```
+
+Reached by a name rather than `localhost` or an IP address, directly or behind
+a web server that adds HTTPS such as Caddy, tell Meron that address, or it
+turns the requests away:
+
+```sh
+MERON_WEB_ORIGINS=https://mail.example.com web/build/bin/meron-web
+```
+
+Several addresses can be given, separated by commas.
+
+## What's different from the desktop app
+
+- **Notifications.** New mail and reminders show as browser notifications,
+  once allowed in Settings → General. Browsers only offer them on `localhost`
+  (as with the SSH tunnel) or over HTTPS. Each one shows in a single open tab;
+  with no tab open, reminders wait until one is.
+- **Signing in with Google or Microsoft.** After signing in, the browser goes
+  to an address starting with `http://127.0.0.1`, which it can't open unless it
+  runs on the server itself. Meron asks for that address to be pasted from the
+  address bar. A hosted version will need its own sign-in setup with Google and
+  Microsoft instead (#252).
+- **Files.** Where the desktop app opens a file dialog, the browser shows its
+  file chooser or downloads the file instead. Choosing a folder, for syncing
+  between devices, isn't available.
+- **No tray icon**, and no updates from within the app.

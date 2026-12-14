@@ -13,6 +13,8 @@ pub async fn sync_folders(
     engine: &Arc<Engine>,
     account: &str,
 ) -> anyhow::Result<Vec<imap::Folder>> {
+    // Before the LIST goes out: only these may be forgotten for missing from it.
+    let known_before = store::folder_names(&engine.db.lock().unwrap(), account)?;
     let folders = engine
         .with_read_session(account, |session| {
             Box::pin(async move { imap::list_folders(session).await })
@@ -31,6 +33,15 @@ pub async fn sync_folders(
     );
     let db = engine.db.lock().unwrap();
     store::upsert_folders(&db, account, &folders)?;
+    let pruned = store::prune_unlisted_folders(&db, account, &known_before, &folders)?;
+    if !pruned.is_empty() {
+        crate::mlog!(
+            crate::log::Level::Info,
+            "mail.sync",
+            "folders account={account}: forgot {} no longer listed",
+            pruned.len()
+        );
+    }
     Ok(folders)
 }
 
@@ -43,6 +54,7 @@ pub async fn mark_starred_copies(
     starred: bool,
 ) -> anyhow::Result<()> {
     for (folder, uids) in targets {
+        let _noted = engine.local_flag_writes.writing(account, folder, uids);
         engine
             .with_flag_write_session(
                 account,
@@ -223,6 +235,23 @@ impl MovedCopies {
         store::set_folder_state(conn, account, target, batch.uidvalidity, batch.uid_next)?;
         Ok(())
     }
+
+    /// Record a finished move of `uids` from `source` in the cache: the
+    /// re-read target window, and the source rows gone. The copies have new
+    /// UIDs, so the source rows are dropped rather than relabeled: in `target`
+    /// a source UID names another message, or nothing.
+    pub fn settle(
+        &self,
+        conn: &rusqlite::Connection,
+        account: &str,
+        source: &str,
+        target: &str,
+        uids: &[u32],
+    ) -> anyhow::Result<()> {
+        self.store(conn, account, target)?;
+        store::delete_messages_by_uid(conn, account, source, uids)?;
+        Ok(())
+    }
 }
 
 /// Move `uids` to `target` on the server and cache where they went.
@@ -253,8 +282,7 @@ pub async fn move_within_account(
     )
     .await;
     let db = engine.db.lock().unwrap();
-    copies.store(&db, account, target)?;
-    store::delete_messages_by_uid(&db, account, folder, uids)?;
+    copies.settle(&db, account, folder, target, uids)?;
     drop(db);
     Ok(copies)
 }
@@ -436,6 +464,35 @@ pub struct SyncMessagesResult {
     pub count: usize,
     pub messages: Vec<imap::MessageHeader>,
     pub arrivals: Vec<imap::MessageHeader>,
+}
+
+/// `messages` as fetched, except that each one in `changed_here` keeps the
+/// flags already stored for it: they were changed on this device after the
+/// fetch read the server (see `LocalFlagWrites`).
+fn with_stored_flags<'a>(
+    db: &rusqlite::Connection,
+    account: &str,
+    folder: &str,
+    messages: &'a [imap::MessageHeader],
+    changed_here: &std::collections::HashSet<u32>,
+) -> anyhow::Result<std::borrow::Cow<'a, [imap::MessageHeader]>> {
+    if !messages
+        .iter()
+        .any(|message| changed_here.contains(&message.uid))
+    {
+        return Ok(std::borrow::Cow::Borrowed(messages));
+    }
+    let mut kept = messages.to_vec();
+    for message in &mut kept {
+        if !changed_here.contains(&message.uid) {
+            continue;
+        }
+        if let Some((seen, starred)) = store::stored_flags(db, account, folder, message.uid)? {
+            message.seen = seen;
+            message.starred = starred;
+        }
+    }
+    Ok(std::borrow::Cow::Owned(kept))
 }
 
 /// Rebuild what the batched sync would have produced, for a folder holding at
@@ -801,6 +858,9 @@ async fn sync_messages_with_policy(
     })
     .await??;
 
+    // Before the server is read: a flag change made here after this point
+    // reaches the server after that read, and must not be overwritten with it.
+    let flag_snapshot = engine.local_flag_writes.snapshot();
     let fetch = || async {
         let attempt = engine
             .with_read_session(account, |session| {
@@ -934,7 +994,11 @@ async fn sync_messages_with_policy(
     let phase_started = std::time::Instant::now();
     let fetched_uids: Vec<u32> = batch.messages.iter().map(|message| message.uid).collect();
     store::release_removed_messages(&db, account, folder, &fetched_uids, removed_epoch)?;
-    store::upsert_messages(&db, account, folder, &batch.messages)?;
+    // Changed here while this sync was reading the server: what it read is
+    // older than the change, so the stored flags stand until the next sync.
+    let changed_here = engine.local_flag_writes.since(account, folder, flag_snapshot);
+    let upserted = with_stored_flags(&db, account, folder, &batch.messages, &changed_here)?;
+    store::upsert_messages(&db, account, folder, &upserted)?;
     store::mark_attachment_metadata_attempted(&db, account, folder, &attempted)?;
     let upsert_time = phase_started.elapsed();
     // Make sure the folder is represented in the folders table so its unread
@@ -968,9 +1032,17 @@ async fn sync_messages_with_policy(
     let flag_count = flag_sync.as_ref().map_or(0, |fs| fs.changes.len());
     let phase_started = std::time::Instant::now();
     if let Some(fs) = flag_sync {
+        // A message changed here keeps its stored \Seen and \Flagged. What the
+        // server said about them may still be news from another device, so the
+        // folder's MODSEQ stays put and the next sync asks again.
+        let mut skipped = false;
         for (uid, seen, starred, tags) in &fs.changes {
-            store::update_message_seen(&db, account, folder, *uid, *seen)?;
-            store::update_message_starred(&db, account, folder, *uid, *starred)?;
+            if changed_here.contains(uid) {
+                skipped = true;
+            } else {
+                store::update_message_seen(&db, account, folder, *uid, *seen)?;
+                store::update_message_starred(&db, account, folder, *uid, *starred)?;
+            }
             store::observe_server_tags(&db, account, folder, *uid, tags)?;
         }
         if let Some(baseline) = &fs.tag_baseline {
@@ -979,7 +1051,7 @@ async fn sync_messages_with_policy(
             }
             store::mark_tag_baseline(&db, account, folder)?;
         }
-        if fs.highest_modseq > 0 {
+        if fs.highest_modseq > 0 && !skipped {
             store::set_folder_modseq(&db, account, folder, fs.highest_modseq)?;
         }
     }
@@ -1061,6 +1133,20 @@ async fn sync_messages_with_policy(
                         .map(|header| header.uid)
                         .chain(skipped)
                         .collect();
+                    // Read from the server after the main fetch, so no later
+                    // than it: flags changed here since are kept the same way.
+                    let changed_here = catchup_engine.local_flag_writes.since(
+                        &catchup_account,
+                        &catchup_folder,
+                        flag_snapshot,
+                    );
+                    let headers = with_stored_flags(
+                        &db,
+                        &catchup_account,
+                        &catchup_folder,
+                        &headers,
+                        &changed_here,
+                    )?;
                     store::upsert_messages(&db, &catchup_account, &catchup_folder, &headers)?;
                     store::mark_attachment_metadata_attempted(
                         &db,
@@ -1384,6 +1470,51 @@ mod removal_guard_tests {
         (engine, server, commands_after_poison)
     }
 
+    #[test]
+    fn a_flag_changed_here_during_the_fetch_keeps_its_stored_value() {
+        let engine = Engine::new(Box::new(TestHost)).unwrap();
+        let db = engine.db.lock().unwrap();
+        let header = |uid, seen, starred| imap::MessageHeader {
+            uid,
+            date: uid as i64,
+            seen,
+            starred,
+            ..Default::default()
+        };
+        // Marked read and starred here; the fetch read the server before that.
+        store::upsert_messages(
+            &db,
+            "acct",
+            "INBOX",
+            &[header(1, true, true), header(2, false, false)],
+        )
+        .unwrap();
+        let fetched = [
+            header(1, false, false),
+            header(2, true, true),
+            header(3, false, false),
+        ];
+
+        let unchanged =
+            with_stored_flags(&db, "acct", "INBOX", &fetched, &Default::default()).unwrap();
+        assert!(matches!(unchanged, std::borrow::Cow::Borrowed(_)));
+
+        let kept = with_stored_flags(
+            &db,
+            "acct",
+            "INBOX",
+            &fetched,
+            &std::collections::HashSet::from([1, 3]),
+        )
+        .unwrap();
+        let flags: Vec<_> = kept.iter().map(|m| (m.uid, m.seen, m.starred)).collect();
+        // 1 keeps what is stored, 2 was not changed here, 3 is not cached yet.
+        assert_eq!(
+            flags,
+            vec![(1, true, true), (2, true, true), (3, false, false)]
+        );
+    }
+
     /// UID 4 poisons every FETCH containing it, UID 3 omits BODYSTRUCTURE,
     /// and UID 2 carries a file. Catch-up must reach UID 2 on the next sync.
     #[tokio::test]
@@ -1621,5 +1752,94 @@ mod removal_guard_tests {
             })
             .unwrap();
         assert_eq!(count, 0);
+    }
+}
+
+#[cfg(test)]
+mod moved_copies_tests {
+    use super::*;
+
+    fn header(uid: u32, subject: &str, from: &str) -> imap::MessageHeader {
+        imap::MessageHeader {
+            uid,
+            subject: subject.to_string(),
+            from_name: from.to_string(),
+            thread_key: subject.to_lowercase(),
+            ..Default::default()
+        }
+    }
+
+    /// `(uid, subject, from)` of every cached message in `folder`, by UID.
+    fn cached(conn: &rusqlite::Connection, folder: &str) -> Vec<(u32, String, String)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT uid, subject, from_name FROM messages
+                 WHERE account = 'acct' AND folder = ?1 ORDER BY uid",
+            )
+            .unwrap();
+        stmt.query_map([folder], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn moved(batch: Option<Vec<imap::MessageHeader>>) -> MovedCopies {
+        MovedCopies {
+            batch: batch.map(|messages| imap::RecentBatch {
+                uidvalidity: 1,
+                uid_next: 10,
+                messages,
+            }),
+            uids: vec![9],
+            _snapshot_guard: None,
+        }
+    }
+
+    // UIDs are per folder: the moved message's old UID 3 names another message
+    // in the target. Relabeling the source row used to overwrite that one.
+    #[test]
+    fn settling_a_move_keeps_the_target_message_sharing_the_source_uid() {
+        let conn = store::open_at(":memory:").unwrap();
+        for folder in ["Work", "INBOX"] {
+            store::ensure_folder(&conn, "acct", folder).unwrap();
+        }
+        store::upsert_messages(&conn, "acct", "Work", &[header(3, "Lunch", "Noah")]).unwrap();
+        let q4 = header(3, "Q4 sync", "Sophia");
+        store::upsert_messages(&conn, "acct", "INBOX", std::slice::from_ref(&q4)).unwrap();
+
+        moved(Some(vec![q4, header(9, "Lunch", "Noah")]))
+            .settle(&conn, "acct", "Work", "INBOX", &[3])
+            .unwrap();
+
+        assert_eq!(cached(&conn, "Work"), vec![]);
+        assert_eq!(
+            cached(&conn, "INBOX"),
+            vec![
+                (3, "Q4 sync".to_string(), "Sophia".to_string()),
+                (9, "Lunch".to_string(), "Noah".to_string()),
+            ]
+        );
+    }
+
+    // Without a re-read the copy is left for the next sync to find, under the
+    // UID the server gave it; the source row must not stand in for it.
+    #[test]
+    fn settling_a_move_without_a_reread_leaves_the_target_alone() {
+        let conn = store::open_at(":memory:").unwrap();
+        for folder in ["Work", "INBOX"] {
+            store::ensure_folder(&conn, "acct", folder).unwrap();
+        }
+        store::upsert_messages(&conn, "acct", "Work", &[header(3, "Lunch", "Noah")]).unwrap();
+        store::upsert_messages(&conn, "acct", "INBOX", &[header(3, "Q4 sync", "Sophia")]).unwrap();
+
+        moved(None)
+            .settle(&conn, "acct", "Work", "INBOX", &[3])
+            .unwrap();
+
+        assert_eq!(cached(&conn, "Work"), vec![]);
+        assert_eq!(
+            cached(&conn, "INBOX"),
+            vec![(3, "Q4 sync".to_string(), "Sophia".to_string())]
+        );
     }
 }

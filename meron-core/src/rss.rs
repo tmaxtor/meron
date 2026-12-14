@@ -14,13 +14,22 @@
 
 use anyhow::{Result, anyhow};
 use base64::Engine as _;
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use rusqlite::{
+    Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 
+use crate::mail_model::ThreadCard;
 use crate::search_query::{SearchQuery, local_midnight};
 use crate::store::{self, RssItemExtra};
+use crate::thread_read::ThreadMessage;
+
+mod article;
+mod settings;
+pub use settings::{FeedSettings, account_retention_limit, feed_settings, set_account_retention};
+use settings::{read_metadata, retain_feed_items, skip_pruned_items, write_settings};
 
 mod fetch;
 #[cfg(test)]
@@ -37,6 +46,20 @@ use media::{cache_feed_icon, cache_feed_images, key_is_image, prune_feed_media};
 
 const RSS_FOLDER_ID: &str = "inbox";
 const DEFAULT_RSS_ACCOUNT_TITLE: &str = "RSS";
+/// The subscription id of an account's Inbox "All" thread: one timeline of the
+/// items of every feed of the account, in any folder, listed above those
+/// feeds. Real subscription ids are `feed-<hash>`, so this never names a feed.
+const ALL_FEEDS_SUB_ID: &str = "all";
+/// Which feeds an "All" thread holds: the enabled feeds of account `?1` in
+/// folder `?2`, or in any folder (the Inbox's) when `?2` is NULL. Over
+/// `messages m` joined to `subscriptions s`; the join leaves out any account
+/// that is not RSS.
+const ALL_FEEDS_SCOPE_SQL: &str =
+    "m.account = ?1 AND s.enabled = 1 AND (?2 IS NULL OR s.folder = ?2)";
+/// The rows of an "All" thread, bound as [`ALL_FEEDS_SCOPE_SQL`].
+const ALL_FEEDS_ITEMS_SQL: &str = "SELECT m.rowid FROM messages m
+     JOIN subscriptions s ON s.account = m.account AND s.id = m.folder
+    WHERE m.account = ?1 AND s.enabled = 1 AND (?2 IS NULL OR s.folder = ?2)";
 
 /// A subscription as needed for sync and presentation.
 struct Subscription {
@@ -84,7 +107,12 @@ pub struct NewItem {
 /// add it as the account's first feed. Returns the bridge `Account` JSON. Each
 /// call creates a *distinct* account — no name-based grouping — so users can have
 /// multiple RSS accounts (even same-named) and rename them later.
-pub fn add(db: &Mutex<Connection>, feed_url: &str, display_name: &str) -> Result<Value> {
+pub fn add(
+    db: &Mutex<Connection>,
+    feed_url: &str,
+    display_name: &str,
+    settings: Option<FeedSettings>,
+) -> Result<Value> {
     let account_title = {
         let t = display_name.trim();
         if t.is_empty() {
@@ -115,7 +143,7 @@ pub fn add(db: &Mutex<Connection>, feed_url: &str, display_name: &str) -> Result
         params![account_id, account_title, now],
     )?;
     if let Some(parsed) = parsed {
-        store_parsed_feed(&tx, &account_id, &parsed)?;
+        store_parsed_feed(&tx, &account_id, parsed, settings)?;
     }
     tx.commit()?;
     Ok(account_json(&account_id, &account_title))
@@ -124,7 +152,15 @@ pub fn add(db: &Mutex<Connection>, feed_url: &str, display_name: &str) -> Result
 /// Add a feed to an existing RSS account. Fetches + parses (with HTML discovery
 /// fallback) before writing the subscription and its items. Returns the resolved
 /// feed title.
-pub fn add_feed(db: &Mutex<Connection>, account: &str, feed_url: &str) -> Result<Value> {
+/// Subscribe `account` to `feed_url`, filed in `folder` when given (empty or
+/// "Inbox": in none); without one, a feed added again keeps its folder.
+pub fn add_feed(
+    db: &Mutex<Connection>,
+    account: &str,
+    feed_url: &str,
+    folder: Option<&str>,
+    settings: Option<FeedSettings>,
+) -> Result<Value> {
     {
         let conn = db.lock().unwrap();
         match store::account_engine(&conn, account)?.as_deref() {
@@ -139,7 +175,16 @@ pub fn add_feed(db: &Mutex<Connection>, account: &str, feed_url: &str) -> Result
     // and doesn't block/timeout.
     let conn = db.lock().unwrap();
     let tx = conn.unchecked_transaction()?;
-    store_parsed_feed(&tx, account, &parsed)?;
+    let sub_id = rss_subscription_id(&parsed.resolved_url);
+    store_parsed_feed(&tx, account, parsed, settings)?;
+    if let Some(folder) = folder {
+        let folder = filed_folder(&tx, account, folder)?;
+        tx.execute(
+            "UPDATE subscriptions SET folder = ?3 WHERE id = ?1 AND account = ?2",
+            params![sub_id, account, folder],
+        )?;
+        keep_feed_folder(&tx, account, &folder)?;
+    }
     tx.commit()?;
     Ok(json!({ "ok": true, "feed_title": feed_title }))
 }
@@ -148,8 +193,7 @@ pub fn add_feed(db: &Mutex<Connection>, account: &str, feed_url: &str) -> Result
 /// Takes the subscription's thread id ("<account>#rss#<sub>"), the same id the
 /// UI carries for the feed's thread row. The account itself is left in place.
 pub fn remove_feed(conn: &Connection, thread_id: &str) -> Result<Value> {
-    let (account, sub_id) =
-        parse_thread_id(thread_id).ok_or_else(|| anyhow!("invalid RSS thread id: {thread_id}"))?;
+    let (account, sub_id) = parse_feed_thread_id(thread_id)?;
     let tx = conn.unchecked_transaction()?;
     // RSS items are stored with the subscription id as their `folder`.
     tx.execute(
@@ -167,9 +211,15 @@ pub fn remove_feed(conn: &Connection, thread_id: &str) -> Result<Value> {
 /// Move a feed subscription and its cached items to another RSS account. This is
 /// a metadata reassignment, not a delete/re-add, so read/starred item state and
 /// sync metadata stay intact.
-pub fn move_feed(conn: &Connection, thread_id: &str, target_account: &str) -> Result<Value> {
-    let (source_account, sub_id) =
-        parse_thread_id(thread_id).ok_or_else(|| anyhow!("invalid RSS thread id: {thread_id}"))?;
+/// Move a feed to `target_account`, filed in `folder` there: the folder it is
+/// in is kept within the account and dropped in another, when `None`.
+pub fn move_feed(
+    conn: &Connection,
+    thread_id: &str,
+    target_account: &str,
+    folder: Option<&str>,
+) -> Result<Value> {
+    let (source_account, sub_id) = parse_feed_thread_id(thread_id)?;
     let target_account = target_account.trim();
     if target_account.is_empty() {
         return Err(anyhow!("target account required"));
@@ -196,8 +246,18 @@ pub fn move_feed(conn: &Connection, thread_id: &str, target_account: &str) -> Re
     if !exists {
         return Err(anyhow!("unknown feed: {thread_id}"));
     }
+    let folder = folder
+        .map(|folder| filed_folder(conn, target_account, folder))
+        .transpose()?;
 
     if source_account == target_account {
+        if let Some(folder) = &folder {
+            conn.execute(
+                "UPDATE subscriptions SET folder = ?3, updated_at = ?4 WHERE id = ?1 AND account = ?2",
+                params![sub_id, source_account, folder, now_unix()],
+            )?;
+            keep_feed_folder(conn, &source_account, folder)?;
+        }
         return Ok(json!({
             "ok": true,
             "moved": 0,
@@ -209,14 +269,26 @@ pub fn move_feed(conn: &Connection, thread_id: &str, target_account: &str) -> Re
 
     let tx = conn.unchecked_transaction()?;
     let now = now_unix();
+    // The folders of one account mean nothing in another: unless it is given
+    // one, the feed arrives in none. One write, so a move never lands half done.
     tx.execute(
-        "UPDATE subscriptions SET account = ?3, updated_at = ?4 WHERE id = ?1 AND account = ?2",
-        params![sub_id, source_account, target_account, now],
+        "UPDATE subscriptions SET account = ?3, folder = ?5, updated_at = ?4
+          WHERE id = ?1 AND account = ?2",
+        params![
+            sub_id,
+            source_account,
+            target_account,
+            now,
+            folder.clone().unwrap_or_default()
+        ],
     )?;
     let moved = tx.execute(
         "UPDATE messages SET account = ?3 WHERE account = ?1 AND folder = ?2",
         params![source_account, sub_id, target_account],
     )?;
+    if let Some(folder) = &folder {
+        keep_feed_folder(&tx, target_account, folder)?;
+    }
     tx.commit()?;
 
     Ok(json!({
@@ -232,8 +304,7 @@ pub fn move_feed(conn: &Connection, thread_id: &str, target_account: &str) -> Re
 /// name back to the feed's own. A sync only fills in a missing title, so the
 /// name set here stays until it is changed again.
 pub fn rename_feed(conn: &Connection, thread_id: &str, title: &str) -> Result<Value> {
-    let (account, sub_id) =
-        parse_thread_id(thread_id).ok_or_else(|| anyhow!("invalid RSS thread id: {thread_id}"))?;
+    let (account, sub_id) = parse_feed_thread_id(thread_id)?;
     // One line: the name is a list label, and a pasted line break would
     // otherwise end up in notifications and OPML exports.
     let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -325,7 +396,12 @@ fn fetch_parsed(feed_url: &str) -> Result<FetchedParsed> {
     })
 }
 
-fn store_parsed_feed(tx: &Connection, account: &str, parsed: &FetchedParsed) -> Result<()> {
+fn store_parsed_feed(
+    tx: &Connection,
+    account: &str,
+    mut parsed: FetchedParsed,
+    settings: Option<FeedSettings>,
+) -> Result<()> {
     let sub_id = rss_subscription_id(&parsed.resolved_url);
     let now = now_unix();
     tx.execute(
@@ -340,7 +416,7 @@ fn store_parsed_feed(tx: &Connection, account: &str, parsed: &FetchedParsed) -> 
                         THEN excluded.title ELSE subscriptions.title END,
            site_url = excluded.site_url,
            feed_title = excluded.feed_title,
-           json = excluded.json,
+           json = json_set(subscriptions.json, '$.icon_url', ?9),
            enabled = 1,
            updated_at = excluded.updated_at",
         params![
@@ -351,9 +427,26 @@ fn store_parsed_feed(tx: &Connection, account: &str, parsed: &FetchedParsed) -> 
             parsed.site_url,
             parsed.feed_title,
             subscription_json(&parsed.icon_url, ""),
-            now
+            now,
+            parsed.icon_url,
         ],
     )?;
+    let previous =
+        FeedSettings::from_metadata(&read_metadata(tx, account, &sub_id)?.unwrap_or_default());
+    let settings = settings.unwrap_or_else(|| previous.clone());
+    let account_default = account_retention_limit(tx, account)?;
+    let retention = settings.retention(account_default);
+    write_settings(
+        tx,
+        account,
+        &sub_id,
+        &settings,
+        &previous,
+        account_default,
+        None,
+    )?;
+    settings.filter(&mut parsed.items);
+    let keys = skip_pruned_items(tx, account, &sub_id, &mut parsed.items, retention)?;
     for item in &parsed.items {
         // Initial feed load: store items, but don't treat them as "new" arrivals.
         store::upsert_rss_item(
@@ -367,6 +460,7 @@ fn store_parsed_feed(tx: &Connection, account: &str, parsed: &FetchedParsed) -> 
             &item.extra,
         )?;
     }
+    retain_feed_items(tx, account, &sub_id, retention, keys.as_ref())?;
     Ok(())
 }
 
@@ -387,8 +481,8 @@ pub fn sync_account(db: &Mutex<Connection>, account: &str) -> Result<Vec<NewItem
             Err(e) => {
                 let conn = crate::log::timed_db_lock(db, "rss.sync.save_error");
                 let _ = conn.execute(
-                    "UPDATE subscriptions SET last_error = ?2, updated_at = ?3 WHERE id = ?1",
-                    params![sub.id, format!("{e:#}"), now_unix()],
+                    "UPDATE subscriptions SET last_error = ?2, updated_at = ?3 WHERE id = ?1 AND account = ?4",
+                    params![sub.id, format!("{e:#}"), now_unix(), sub.account],
                 );
             }
         }
@@ -408,6 +502,7 @@ pub fn new_items_detail(
     account: &str,
     account_name: &str,
     muted: bool,
+    quiet: bool,
     items: &[NewItem],
 ) -> Option<Value> {
     let latest = items.first()?;
@@ -434,6 +529,7 @@ pub fn new_items_detail(
         "folder": RSS_FOLDER_ID,
         "count": items.len(),
         "muted": muted,
+        "quiet": quiet,
         "from": latest.feed_title,
         "subject": latest.title,
         "preview": latest.preview,
@@ -463,10 +559,11 @@ fn sync_subscription(db: &Mutex<Connection>, sub: &Subscription) -> Result<Vec<N
     let now = now_unix();
     let fetched = fetch_feed(&sub.url, &sub.etag, &sub.last_modified)?;
     if fetched.not_modified {
+        article::cache_articles(db, &sub.account, &sub.id, &sub.url);
         let conn = crate::log::timed_db_lock(db, "rss.sync.not_modified");
         conn.execute(
-            "UPDATE subscriptions SET last_sync_at = ?2, last_error = '', updated_at = ?2 WHERE id = ?1",
-            params![sub.id, now],
+            "UPDATE subscriptions SET last_sync_at = ?2, last_error = '', updated_at = ?2 WHERE id = ?1 AND account = ?3",
+            params![sub.id, now, sub.account],
         )?;
         return Ok(Vec::new());
     }
@@ -474,6 +571,16 @@ fn sync_subscription(db: &Mutex<Connection>, sub: &Subscription) -> Result<Vec<N
         .feed
         .ok_or_else(|| anyhow!("feed returned no content"))?;
     let mut items = parse_items(&feed, now);
+    let (settings, retention) = {
+        let conn = db.lock().unwrap();
+        let Some(metadata) = read_metadata(&conn, &sub.account, &sub.id)? else {
+            return Ok(Vec::new());
+        };
+        let settings = FeedSettings::from_metadata(&metadata);
+        let retention = settings.retention(account_retention_limit(&conn, &sub.account)?);
+        (settings, retention)
+    };
+    settings.filter(&mut items);
     // Download inline images (off the DB lock) for image-enabled accounts so they
     // render from disk and never re-fetch from the origin on each open.
     if db_load_remote_images(db, &sub.account) {
@@ -496,7 +603,20 @@ fn sync_subscription(db: &Mutex<Connection>, sub: &Subscription) -> Result<Vec<N
     // not the third-party content the remote-images gate is meant to hold back.
     let icon_key = cache_feed_icon(&sub.account, &sub.id, &icon_url).unwrap_or_default();
     let conn = crate::log::timed_db_lock(db, "rss.sync.persist_items");
-    let tx = conn.unchecked_transaction()?;
+    let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+    // A concurrent settings edit clears validators. Leave them cleared and
+    // let the next sync apply the new settings to an unconditional response.
+    let Some(metadata) = read_metadata(&tx, &sub.account, &sub.id)? else {
+        return Ok(Vec::new());
+    };
+    // The account's default may have changed too, for a feed that follows it.
+    if FeedSettings::from_metadata(&metadata) != settings
+        || settings.retention(account_retention_limit(&tx, &sub.account)?) != retention
+    {
+        return Ok(Vec::new());
+    }
+    let backfill_at = serde_json::from_str::<Value>(&metadata)?["settings_backfill_at"].as_i64();
+    let keys = skip_pruned_items(&tx, &sub.account, &sub.id, &mut items, retention)?;
     // Only a missing title is filled in. The row's current title is kept as it
     // is, not the copy read before the fetch, so a rename made while this sync
     // was fetching is not written over.
@@ -504,19 +624,23 @@ fn sync_subscription(db: &Mutex<Connection>, sub: &Subscription) -> Result<Vec<N
         .query_row(
             "UPDATE subscriptions
          SET title = CASE WHEN title = '' THEN ?2 ELSE title END, url = ?3, site_url = ?4,
-             feed_title = ?2, json = ?5, etag = ?6, last_modified = ?7, last_sync_at = ?8,
+             feed_title = ?2, json = json_set(json_remove(json, '$.settings_backfill_at'),
+                                             '$.icon_url', ?5, '$.icon_key', ?9),
+             etag = ?6, last_modified = ?7, last_sync_at = ?8,
              last_error = '', updated_at = ?8
-         WHERE id = ?1
+         WHERE id = ?1 AND account = ?10
          RETURNING title",
             params![
                 sub.id,
                 feed_title,
                 fetched.resolved_url,
                 site_url,
-                subscription_json(&icon_url, &icon_key),
+                icon_url,
                 fetched.etag,
                 fetched.last_modified,
-                now
+                now,
+                icon_key,
+                sub.account,
             ],
             |row| row.get(0),
         )
@@ -527,16 +651,23 @@ fn sync_subscription(db: &Mutex<Connection>, sub: &Subscription) -> Result<Vec<N
     };
     let mut new_items = Vec::new();
     for item in &items {
+        // A settings change can expose older entries still in the feed. Treat
+        // those as backfill, while reporting items dated after the edit normally.
+        let unread = item.unread
+            && backfill_at.is_none_or(|cutoff| {
+                store::item_date_epoch(item.extra.published_at, item.extra.updated_at, 0) > cutoff
+            });
         if store::upsert_rss_item(
             &tx,
             &sub.account,
             &sub.id,
             &item.item_key,
             &item.title,
-            item.unread,
+            unread,
             item.content_html.as_deref(),
             &item.extra,
-        )? {
+        )? && unread
+        {
             new_items.push(NewItem {
                 subscription_id: sub.id.clone(),
                 item_key: item.item_key.clone(),
@@ -553,7 +684,11 @@ fn sync_subscription(db: &Mutex<Connection>, sub: &Subscription) -> Result<Vec<N
             });
         }
     }
+    let pruned = retain_feed_items(&tx, &sub.account, &sub.id, retention, keys.as_ref())?;
+    new_items.retain(|item| !pruned.contains(&item.item_key));
     tx.commit()?;
+    drop(conn);
+    article::cache_articles(db, &sub.account, &sub.id, &fetched.resolved_url);
     Ok(new_items)
 }
 
@@ -567,11 +702,22 @@ fn sync_subscription(db: &Mutex<Connection>, sub: &Subscription) -> Result<Vec<N
 pub fn recent(
     conn: &Connection,
     account: &str,
+    folder: &str,
     query: &str,
     filter: &str,
     limit: i64,
-) -> Result<Vec<Value>> {
+) -> Result<Vec<ThreadCard>> {
     let limit = if limit <= 0 { 50 } else { limit };
+    // A folder lists the feeds filed in it; the Inbox ("All feeds"), every
+    // feed of the account.
+    let folder = feed_folder_of_list(folder);
+    // The "All" card leads the list, but not search results: those are the
+    // feeds that match.
+    let all_feeds = if query.trim().is_empty() {
+        all_feeds_thread(conn, account, folder, filter)?
+    } else {
+        None
+    };
     let query = SearchQuery::parse(query);
     let mut sql = String::from(
         "SELECT s.id, s.account, s.url, s.title,
@@ -590,12 +736,16 @@ pub fn recent(
               ORDER BY COALESCE(NULLIF(json_extract(lm.json,'$.published_at'),0),
                                 NULLIF(json_extract(lm.json,'$.updated_at'),0),
                                 json_extract(lm.json,'$.fetched_at')) DESC LIMIT 1), '') AS latest_summary,
-           s.json AS sub_json
+           s.json AS sub_json, s.folder AS sub_folder
          FROM subscriptions s
          LEFT JOIN messages m ON m.account = s.account AND m.folder = s.id
          WHERE s.account = ?1 AND s.enabled = 1",
     );
     let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(account.to_string())];
+    if let Some(folder) = folder {
+        sql.push_str(" AND s.folder = ?");
+        args.push(Box::new(folder.to_string()));
+    }
     // Each text condition: any of `columns` holds any of `values`.
     let mut like = |columns: &[&str], values: &[String]| {
         let mut clauses = Vec::new();
@@ -657,8 +807,15 @@ pub fn recent(
         "starred" => sql.push_str(" HAVING has_starred_items"),
         _ => {}
     }
+    // The "All" card is one of the `limit` rows, so a page that fills up still
+    // reads as one that may have more.
+    let feed_limit = if all_feeds.is_some() {
+        limit - 1
+    } else {
+        limit
+    };
     sql.push_str(" ORDER BY latest_at DESC, s.title COLLATE NOCASE LIMIT ");
-    sql.push_str(&limit.to_string());
+    sql.push_str(&feed_limit.to_string());
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(args.iter().map(|b| b.as_ref())), |row| {
@@ -673,10 +830,11 @@ pub fn recent(
             row.get::<_, String>(7)?,                             // latest_title
             row.get::<_, Option<String>>(8)?.unwrap_or_default(), // latest_summary
             row.get::<_, Option<String>>(9)?.unwrap_or_default(), // sub json extras
+            row.get::<_, String>(10)?,                            // folder
         ))
     })?;
 
-    let mut out = Vec::new();
+    let mut out: Vec<ThreadCard> = all_feeds.into_iter().collect();
     for row in rows {
         let (
             sub_id,
@@ -689,12 +847,13 @@ pub fn recent(
             latest_title,
             latest_summary,
             sub_json,
+            sub_folder,
         ) = row?;
         let icon_key = serde_json::from_str::<Value>(&sub_json)
             .ok()
             .and_then(|v| v["icon_key"].as_str().map(str::to_string))
             .unwrap_or_default();
-        out.push(thread_message(
+        let mut thread = feed_card(
             &acct,
             &sub_id,
             &title,
@@ -705,9 +864,93 @@ pub fn recent(
             &latest_title,
             &latest_summary,
             &icon_key,
-        ));
+        );
+        // Where the feed is filed, so moving its card says where from.
+        if !sub_folder.is_empty() {
+            thread.folder_id = sub_folder;
+        }
+        out.push(thread);
     }
     Ok(out)
+}
+
+/// The "All" card of the Inbox, every feed of the account, or with `folder`
+/// of that folder: its feeds' items as one thread, listed only when there is more than one feed
+/// (with one, it would repeat that feed's card). `filter` drops it like a
+/// feed: "unread" without an unread item, "starred" without a starred one.
+fn all_feeds_thread(
+    conn: &Connection,
+    account: &str,
+    folder: Option<&str>,
+    filter: &str,
+) -> Result<Option<ThreadCard>> {
+    let feeds: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM subscriptions
+          WHERE account = ?1 AND enabled = 1 AND (?2 IS NULL OR folder = ?2)",
+        params![account, folder],
+        |r| r.get(0),
+    )?;
+    if feeds < 2 {
+        return Ok(None);
+    }
+    let (unread, has_starred): (i64, bool) = conn.query_row(
+        &format!(
+            "SELECT COALESCE(SUM(m.seen = 0), 0), COALESCE(MAX(m.starred <> 0), 0)
+               FROM messages m
+               JOIN subscriptions s ON s.account = m.account AND s.id = m.folder
+              WHERE {ALL_FEEDS_SCOPE_SQL}"
+        ),
+        params![account, folder],
+        |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
+    )?;
+    match filter {
+        "unread" if unread == 0 => return Ok(None),
+        "starred" if !has_starred => return Ok(None),
+        _ => {}
+    }
+    let (latest_at, latest_title, latest_summary) = conn
+        .query_row(
+            &format!(
+                "SELECT COALESCE(NULLIF(json_extract(m.json,'$.published_at'),0),
+                                 NULLIF(json_extract(m.json,'$.updated_at'),0),
+                                 json_extract(m.json,'$.fetched_at'), 0) AS sort_ts,
+                        m.subject, COALESCE(json_extract(m.json,'$.summary'), '')
+                   FROM messages m
+                   JOIN subscriptions s ON s.account = m.account AND s.id = m.folder
+                  WHERE {ALL_FEEDS_SCOPE_SQL}
+                  ORDER BY sort_ts DESC, m.folder DESC, m.msg_id DESC
+                  LIMIT 1"
+            ),
+            params![account, folder],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?
+        .unwrap_or_default();
+    let mut thread = feed_card(
+        account,
+        &all_feeds_sub_id(folder),
+        "All",
+        "",
+        latest_at,
+        unread,
+        has_starred,
+        &latest_title,
+        &latest_summary,
+        "",
+    );
+    // Clients show their own localized name for it, and keep feed-only actions
+    // (edit, rename, move, delete) off it.
+    thread.all_feeds = true;
+    if let Some(folder) = folder {
+        thread.folder_id = folder.to_string();
+    }
+    Ok(Some(thread))
 }
 
 /// Paginated newest-first slice of an RSS thread, returned ascending by
@@ -719,55 +962,49 @@ pub fn read_thread_page(
     thread_id: &str,
     before_cursor: Option<(i64, String)>,
     limit: Option<u32>,
-) -> Result<(Vec<Value>, Option<String>)> {
+) -> Result<(Vec<ThreadMessage>, Option<String>)> {
     let (account, sub_id) =
         parse_thread_id(thread_id).ok_or_else(|| anyhow!("invalid RSS thread id: {thread_id}"))?;
-    let sub_title: String = conn
-        .query_row(
-            "SELECT title FROM subscriptions WHERE id = ?1 AND account = ?2",
-            params![sub_id, account],
-            |r| r.get(0),
-        )
-        .optional()?
-        .unwrap_or_default();
-
     let load_remote_images = store::load_remote_images(conn, &account).unwrap_or(false);
 
-    // Newest-first when paginating so the cursor walks backwards in time;
-    // unpaginated callers still want oldest-first to preserve old behavior.
-    let (sql, ascending) = match limit {
-        Some(_) => (
-            "SELECT msg_id, subject, seen, json,
-                    COALESCE(NULLIF(json_extract(json,'$.published_at'),0),
-                             NULLIF(json_extract(json,'$.updated_at'),0),
-                             json_extract(json,'$.fetched_at')) AS sort_ts,
-                    starred
-               FROM messages
-              WHERE account = ?1 AND folder = ?2
-                AND (?3 IS NULL
-                     OR sort_ts < ?3
-                     OR (sort_ts = ?3 AND msg_id < ?4))
-              ORDER BY sort_ts DESC, msg_id DESC
-              LIMIT ?5",
-            false,
+    // The "All" thread reads every enabled feed of the account or folder. Item
+    // keys are only unique within a feed, so its cursor key carries the feed id
+    // too. `?2` is the folder there, and the feed elsewhere.
+    let all_scope = all_feeds_scope(&sub_id);
+    let (scope, cursor_key_sql, second) = match &all_scope {
+        Some(folder) => (
+            ALL_FEEDS_SCOPE_SQL,
+            "m.folder || '#' || m.msg_id",
+            folder.clone(),
         ),
         None => (
-            "SELECT msg_id, subject, seen, json,
-                    COALESCE(NULLIF(json_extract(json,'$.published_at'),0),
-                             NULLIF(json_extract(json,'$.updated_at'),0),
-                             json_extract(json,'$.fetched_at')) AS sort_ts,
-                    starred
-               FROM messages
-              WHERE account = ?1 AND folder = ?2
-                AND (?3 IS NULL
-                     OR sort_ts < ?3
-                     OR (sort_ts = ?3 AND msg_id < ?4))
-              ORDER BY sort_ts ASC, msg_id ASC",
-            true,
+            "m.account = ?1 AND m.folder = ?2",
+            "m.msg_id",
+            Some(sub_id.clone()),
         ),
     };
+    // Newest-first when paginating so the cursor walks backwards in time;
+    // unpaginated callers still want oldest-first to preserve old behavior.
+    let (order, ascending) = match limit {
+        Some(_) => ("DESC LIMIT ?5", false),
+        None => ("ASC", true),
+    };
+    let sql = format!(
+        "SELECT * FROM (
+           SELECT m.msg_id, m.subject, m.seen, m.json,
+                  COALESCE(NULLIF(json_extract(m.json,'$.published_at'),0),
+                           NULLIF(json_extract(m.json,'$.updated_at'),0),
+                           json_extract(m.json,'$.fetched_at')) AS sort_ts,
+                  m.starred, m.folder, COALESCE(s.title, ''), {cursor_key_sql} AS cursor_key
+             FROM messages m
+             LEFT JOIN subscriptions s ON s.account = m.account AND s.id = m.folder
+            WHERE {scope})
+          WHERE ?3 IS NULL OR sort_ts < ?3 OR (sort_ts = ?3 AND cursor_key < ?4)
+          ORDER BY sort_ts {dir}, cursor_key {order}",
+        dir = if ascending { "ASC" } else { "DESC" },
+    );
 
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare(&sql)?;
     let cursor_ts = before_cursor.as_ref().map(|(t, _)| *t);
     let cursor_key = before_cursor
         .as_ref()
@@ -778,22 +1015,25 @@ pub fn read_thread_page(
         .unwrap_or(i64::MAX);
 
     let mut map_row = |row: &rusqlite::Row<'_>| {
-        Ok((
-            row.get::<_, String>(0)?,                   // item key
-            row.get::<_, String>(1)?,                   // subject
-            row.get::<_, i64>(2)?,                      // seen
-            row.get::<_, String>(3)?,                   // json
-            row.get::<_, Option<i64>>(4)?.unwrap_or(0), // sort_ts
-            row.get::<_, i64>(5)? != 0,                 // starred
-        ))
+        Ok(ThreadRow {
+            item_key: row.get(0)?,
+            subject: row.get(1)?,
+            seen: row.get::<_, i64>(2)? != 0,
+            json: row.get(3)?,
+            sort_ts: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
+            starred: row.get::<_, i64>(5)? != 0,
+            sub_id: row.get(6)?,
+            sub_title: row.get(7)?,
+            cursor_key: row.get(8)?,
+        })
     };
     let rows = match limit {
         Some(_) => stmt.query_map(
-            params![account, sub_id, cursor_ts, cursor_key, probe_limit],
+            params![account, second, cursor_ts, cursor_key, probe_limit],
             &mut map_row,
         )?,
         None => stmt.query_map(
-            params![account, sub_id, cursor_ts, cursor_key],
+            params![account, second, cursor_ts, cursor_key],
             &mut map_row,
         )?,
     };
@@ -811,7 +1051,7 @@ pub fn read_thread_page(
     // cursor for the next (older) page.
     let next_cursor = if has_more {
         rows.last()
-            .map(|(item_key, _, _, _, ts, _)| format!("ts:{}:{}", ts, item_key))
+            .map(|row| format!("ts:{}:{}", row.sort_ts, row.cursor_key))
     } else {
         None
     };
@@ -821,19 +1061,20 @@ pub fn read_thread_page(
     }
 
     let mut out = Vec::with_capacity(rows.len());
-    for (item_key, subject, seen, json, _ts, starred) in rows {
-        let body_html = serde_json::from_str::<Value>(&json)
+    for row in rows {
+        let body_html = serde_json::from_str::<Value>(&row.json)
             .ok()
             .and_then(|value| value["body_html"].as_str().map(str::to_string));
         out.push(item_message(
             &account,
             &sub_id,
-            &sub_title,
-            &item_key,
-            &subject,
-            seen == 0,
-            starred,
-            &json,
+            &row.sub_id,
+            &row.sub_title,
+            &row.item_key,
+            &row.subject,
+            !row.seen,
+            row.starred,
+            &row.json,
             body_html.as_deref(),
             load_remote_images,
         ));
@@ -841,10 +1082,23 @@ pub fn read_thread_page(
     Ok((out, next_cursor))
 }
 
+/// One item row of [`read_thread_page`].
+struct ThreadRow {
+    item_key: String,
+    subject: String,
+    seen: bool,
+    json: String,
+    sort_ts: i64,
+    starred: bool,
+    sub_id: String,
+    sub_title: String,
+    cursor_key: String,
+}
+
 /// Final bridge-shaped `Message` for every starred RSS item across all
 /// accounts/subscriptions, newest first (same sort_ts ordering as
 /// `read_thread_page`).
-pub fn starred_items(conn: &Connection, limit: i64) -> Result<Vec<Value>> {
+pub fn starred_items(conn: &Connection, limit: i64) -> Result<Vec<ThreadMessage>> {
     let limit = if limit <= 0 { 200 } else { limit };
     let mut stmt = conn.prepare(
         "SELECT m.account, m.folder, s.title, m.msg_id, m.subject, m.seen, m.json
@@ -881,6 +1135,7 @@ pub fn starred_items(conn: &Connection, limit: i64) -> Result<Vec<Value>> {
         out.push(item_message(
             &account,
             &sub_id,
+            &sub_id,
             &sub_title,
             &item_key,
             &subject,
@@ -897,6 +1152,25 @@ pub fn starred_items(conn: &Connection, limit: i64) -> Result<Vec<Value>> {
 pub fn mark_thread_read(conn: &Connection, thread_id: &str, seen: bool) -> Result<()> {
     let (account, sub_id) =
         parse_thread_id(thread_id).ok_or_else(|| anyhow!("invalid RSS thread id: {thread_id}"))?;
+    if let Some(folder) = all_feeds_scope(&sub_id) {
+        let sql = if seen {
+            format!("UPDATE messages SET seen = 1 WHERE rowid IN ({ALL_FEEDS_ITEMS_SQL})")
+        } else {
+            // As for a feed: bring back the newest item, of any feed, the one
+            // the timeline shows last.
+            format!(
+                "UPDATE messages SET seen = 0 WHERE rowid = (
+                   {ALL_FEEDS_ITEMS_SQL}
+                   ORDER BY COALESCE(NULLIF(json_extract(m.json,'$.published_at'),0),
+                                     NULLIF(json_extract(m.json,'$.updated_at'),0),
+                                     json_extract(m.json,'$.fetched_at')) DESC,
+                            m.folder || '#' || m.msg_id DESC
+                   LIMIT 1)"
+            )
+        };
+        conn.execute(&sql, params![account, folder])?;
+        return Ok(());
+    }
     if !seen {
         // Marking a feed unread flags its newest item only — see
         // store::update_rss_newest_item_seen.
@@ -911,10 +1185,8 @@ pub fn mark_items_read(
     item_keys: &[String],
     seen: bool,
 ) -> Result<()> {
-    let (account, sub_id) =
-        parse_thread_id(thread_id).ok_or_else(|| anyhow!("invalid RSS thread id: {thread_id}"))?;
-    for item_key in item_keys {
-        store::update_rss_item_seen(conn, &account, &sub_id, item_key, seen)?;
+    for (account, sub_id, item_key) in resolve_item_keys(conn, thread_id, item_keys)? {
+        store::update_rss_item_seen(conn, &account, &sub_id, &item_key, seen)?;
     }
     Ok(())
 }
@@ -932,6 +1204,11 @@ pub fn mark_account_read(conn: &Connection, account: &str) -> Result<usize> {
 pub fn mark_thread_starred(conn: &Connection, thread_id: &str, starred: bool) -> Result<()> {
     let (account, sub_id) =
         parse_thread_id(thread_id).ok_or_else(|| anyhow!("invalid RSS thread id: {thread_id}"))?;
+    if all_feeds_scope(&sub_id).is_some() {
+        // Starring every item of every feed at once is no gesture anyone makes,
+        // and its undo could not tell the stars it set from those already there.
+        return Err(anyhow!("not a feed: {thread_id}"));
+    }
     store::update_rss_thread_starred(conn, &account, &sub_id, starred)
 }
 
@@ -941,24 +1218,286 @@ pub fn mark_items_starred(
     item_keys: &[String],
     starred: bool,
 ) -> Result<()> {
-    let (account, sub_id) =
-        parse_thread_id(thread_id).ok_or_else(|| anyhow!("invalid RSS thread id: {thread_id}"))?;
-    for item_key in item_keys {
-        store::update_rss_item_starred(conn, &account, &sub_id, item_key, starred)?;
+    for (account, sub_id, item_key) in resolve_item_keys(conn, thread_id, item_keys)? {
+        store::update_rss_item_starred(conn, &account, &sub_id, &item_key, starred)?;
     }
     Ok(())
 }
 
-/// The single synthetic Inbox folder for an RSS account, with its unread count.
+/// The (account, subscription, item key) each of `item_keys` names within
+/// `thread_id`: an item key of the thread's feed, or in the "All" thread, which
+/// holds every feed's items, `<sub>#<item>`, of one of the account's enabled
+/// feeds as the timeline lists them. A key that names no item of the thread is
+/// skipped.
+fn resolve_item_keys(
+    conn: &Connection,
+    thread_id: &str,
+    item_keys: &[String],
+) -> Result<Vec<(String, String, String)>> {
+    let (account, sub_id) =
+        parse_thread_id(thread_id).ok_or_else(|| anyhow!("invalid RSS thread id: {thread_id}"))?;
+    // An item read in a folder's "All" thread stays its own even if its feed
+    // has since been filed elsewhere, so only the account is checked.
+    let all_feeds = all_feeds_scope(&sub_id).is_some();
+    let mut out = Vec::with_capacity(item_keys.len());
+    for key in item_keys {
+        let (item_sub, item) = if all_feeds {
+            match key.split_once('#') {
+                Some((sub, item)) => (sub, item),
+                None => continue,
+            }
+        } else {
+            (sub_id.as_str(), key.as_str())
+        };
+        if item_sub.is_empty() || all_feeds_scope(item_sub).is_some() || item.is_empty() {
+            continue;
+        }
+        if all_feeds {
+            let listed = conn
+                .query_row(
+                    "SELECT 1 FROM subscriptions WHERE account = ?1 AND id = ?2 AND enabled = 1",
+                    params![account, item_sub],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !listed {
+                continue;
+            }
+        }
+        out.push((account.clone(), item_sub.to_string(), item.to_string()));
+    }
+    Ok(out)
+}
+
+/// What an RSS account's Inbox is called. It lists every feed of the account,
+/// so it cannot be renamed; clients show it in their own language.
+const FEED_INBOX_NAME: &str = "All feeds";
+
+/// An RSS account's folders: the Inbox ("All feeds"), which lists every feed
+/// of the account, then each folder by name. A folder lasts
+/// until it is deleted, with or without feeds in it. Its id is its name.
 pub fn folders(conn: &Connection, account: &str) -> Result<Vec<Value>> {
-    let unread = unread_count(conn, account)?;
-    Ok(vec![json!({
+    let mut out = vec![json!({
         "id": RSS_FOLDER_ID,
         "account_id": account,
-        "name": "Inbox",
+        "name": FEED_INBOX_NAME,
         "role": "inbox",
-        "unread": unread,
-    })])
+        "unread": list_unread_count(conn, account, RSS_FOLDER_ID)?,
+    })];
+    for folder in feed_folder_names(conn, account)? {
+        out.push(json!({
+            "id": folder,
+            "account_id": account,
+            "name": folder,
+            "role": "folder",
+            "unread": list_unread_count(conn, account, &folder)?,
+        }));
+    }
+    Ok(out)
+}
+
+/// The folders kept in an RSS account's prefs: every folder made or filed in,
+/// until it is deleted.
+fn kept_feed_folders(conn: &Connection, account: &str) -> Result<Vec<String>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(prefs, '$.feed_folders') FROM accounts WHERE id = ?1",
+            params![account],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(raw
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default())
+}
+
+fn set_kept_feed_folders(conn: &Connection, account: &str, folders: &[String]) -> Result<()> {
+    store::set_account_pref_json(conn, account, "feed_folders", Some(json!(folders)))
+}
+
+/// Every folder of an RSS account, in name order: those kept, and any a feed
+/// is filed in (one filed before folders were kept), each once in any case.
+fn feed_folder_names(conn: &Connection, account: &str) -> Result<Vec<String>> {
+    let mut stmt = conn
+        .prepare("SELECT DISTINCT folder FROM subscriptions WHERE account = ?1 AND folder <> ''")?;
+    let filed = stmt
+        .query_map(params![account], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out: Vec<String> = Vec::new();
+    for folder in kept_feed_folders(conn, account)?.into_iter().chain(filed) {
+        let folder = feed_folder_name(&folder);
+        if !folder.is_empty()
+            && !out
+                .iter()
+                .any(|seen| seen.to_lowercase() == folder.to_lowercase())
+        {
+            out.push(folder);
+        }
+    }
+    out.sort_by(|a, b| {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    Ok(out)
+}
+
+/// Whether another folder of `account` than `except` has `name` in any case,
+/// the Inbox's "All feeds" included: two folders listed under one name could
+/// not be told apart.
+fn feed_folder_taken(
+    conn: &Connection,
+    account: &str,
+    name: &str,
+    except: Option<&str>,
+) -> Result<bool> {
+    let lower = name.to_lowercase();
+    if FEED_INBOX_NAME.to_lowercase() == lower {
+        return Ok(true);
+    }
+    Ok(feed_folder_names(conn, account)?
+        .iter()
+        .any(|other| Some(other.as_str()) != except && other.to_lowercase() == lower))
+}
+
+/// Keep `folder` among the account's folders, so it outlasts its feeds.
+pub(crate) fn keep_feed_folder(conn: &Connection, account: &str, folder: &str) -> Result<()> {
+    if folder.is_empty() {
+        return Ok(());
+    }
+    let mut kept = kept_feed_folders(conn, account)?;
+    if kept.iter().any(|other| other == folder) {
+        return Ok(());
+    }
+    kept.retain(|other| other.to_lowercase() != folder.to_lowercase());
+    kept.push(folder.to_string());
+    set_kept_feed_folders(conn, account, &kept)
+}
+
+/// The folder a feed is filed under for `name`: on one line, and none (the
+/// empty name) for a blank one or one that would stand for the Inbox.
+pub(crate) fn feed_folder_name(name: &str) -> String {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.eq_ignore_ascii_case(RSS_FOLDER_ID) {
+        return String::new();
+    }
+    name
+}
+
+/// The folder of `account` that `name` (as [`feed_folder_name`] reads it)
+/// files a feed in: one of the account's own when it has one of that name in
+/// any case, so "news" joins "News" instead of starting a second folder.
+/// Nothing is kept: the caller keeps it ([`keep_feed_folder`]) once a feed is
+/// filed in it.
+pub(crate) fn filed_folder(conn: &Connection, account: &str, name: &str) -> Result<String> {
+    let name = feed_folder_name(name);
+    if name.is_empty() {
+        return Ok(name);
+    }
+    let lower = name.to_lowercase();
+    if let Some(folder) = feed_folder_names(conn, account)?
+        .into_iter()
+        .find(|folder| folder.to_lowercase() == lower)
+    {
+        return Ok(folder);
+    }
+    // The name the Inbox is shown under files a feed in no folder: no folder
+    // may be listed under it too.
+    if FEED_INBOX_NAME.to_lowercase() == lower {
+        return Ok(String::new());
+    }
+    Ok(name)
+}
+
+/// Make an empty folder in an RSS account, named `name`, which no other folder
+/// may have in any case. Returns it as [`folders`] lists it.
+pub fn create_feed_folder(conn: &Connection, account: &str, name: &str) -> Result<Value> {
+    let name = feed_folder_name(name);
+    if name.is_empty() {
+        return Err(anyhow!("Folder name is required"));
+    }
+    if feed_folder_taken(conn, account, &name, None)? {
+        return Err(anyhow!("A folder named {name} already exists"));
+    }
+    keep_feed_folder(conn, account, &name)?;
+    Ok(json!({
+        "id": name,
+        "account_id": account,
+        "name": name,
+        "role": "folder",
+        "unread": 0,
+    }))
+}
+
+/// File the feed `thread_id` under the folder `folder`, or with an empty one
+/// (or "Inbox") in none. Returns the folder it is in now.
+pub fn set_feed_folder(conn: &Connection, thread_id: &str, folder: &str) -> Result<Value> {
+    let (account, sub_id) = parse_feed_thread_id(thread_id)?;
+    let folder = filed_folder(conn, &account, folder)?;
+    let changed = conn.execute(
+        "UPDATE subscriptions SET folder = ?3, updated_at = ?4 WHERE id = ?1 AND account = ?2",
+        params![sub_id, account, folder, now_unix()],
+    )?;
+    if changed == 0 {
+        return Err(anyhow!("unknown feed: {thread_id}"));
+    }
+    keep_feed_folder(conn, &account, &folder)?;
+    Ok(json!({ "ok": true, "folder": folder }))
+}
+
+/// Rename an RSS account's folder to `name`, which no other folder may have,
+/// moving its feeds along. The Inbox ("All feeds") keeps its name. Returns the
+/// new name, and the move as `renamed` (`[old, new]` pairs, as for a mail
+/// folder).
+pub fn rename_feed_folder(
+    conn: &Connection,
+    account: &str,
+    folder: &str,
+    name: &str,
+) -> Result<Value> {
+    let Some(folder) = feed_folder_of_list(folder) else {
+        return Err(anyhow!("{FEED_INBOX_NAME} cannot be renamed"));
+    };
+    let name = feed_folder_name(name);
+    if name.is_empty() {
+        return Err(anyhow!("Folder name is required"));
+    }
+    if name == folder {
+        return Ok(json!({ "ok": true, "folder": name, "renamed": [] }));
+    }
+    let names = feed_folder_names(conn, account)?;
+    if !names.iter().any(|other| other == folder) {
+        return Err(anyhow!("unknown folder: {folder}"));
+    }
+    // Another folder of that name in any case would be the same folder; this
+    // one may change its own case.
+    if feed_folder_taken(conn, account, &name, Some(folder))? {
+        return Err(anyhow!("A folder named {name} already exists"));
+    }
+    conn.execute(
+        "UPDATE subscriptions SET folder = ?3, updated_at = ?4 WHERE account = ?1 AND folder = ?2",
+        params![account, folder, name, now_unix()],
+    )?;
+    let mut kept = kept_feed_folders(conn, account)?;
+    kept.retain(|other| other != folder);
+    kept.push(name.clone());
+    set_kept_feed_folders(conn, account, &kept)?;
+    Ok(json!({ "ok": true, "folder": name, "renamed": [[folder, name]] }))
+}
+
+/// Remove an RSS account's folder. Its feeds stay, in no folder.
+pub fn delete_feed_folder(conn: &Connection, account: &str, folder: &str) -> Result<Value> {
+    let folder = feed_folder_of_list(folder).ok_or_else(|| anyhow!("not a folder: {folder}"))?;
+    let moved = conn.execute(
+        "UPDATE subscriptions SET folder = '', updated_at = ?3 WHERE account = ?1 AND folder = ?2",
+        params![account, folder, now_unix()],
+    )?;
+    let mut kept = kept_feed_folders(conn, account)?;
+    kept.retain(|other| other != folder);
+    set_kept_feed_folders(conn, account, &kept)?;
+    Ok(json!({ "ok": true, "feeds": moved }))
 }
 
 pub fn unread_count(conn: &Connection, account: &str) -> Result<i64> {
@@ -970,6 +1509,20 @@ pub fn unread_count(conn: &Connection, account: &str) -> Result<i64> {
         )
         .optional()?
         .unwrap_or(0))
+}
+
+/// The unread items of the feeds the list of `folder` shows: those of the
+/// folder's enabled feeds, or in the Inbox of every enabled feed.
+pub fn list_unread_count(conn: &Connection, account: &str, folder: &str) -> Result<i64> {
+    let folder = feed_folder_of_list(folder);
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM messages m
+           JOIN subscriptions s ON s.account = m.account AND s.id = m.folder
+          WHERE m.account = ?1 AND m.seen = 0 AND s.enabled = 1
+            AND (?2 IS NULL OR s.folder = ?2)",
+        params![account, folder],
+        |r| r.get(0),
+    )?)
 }
 
 /// Bridge `Account` JSON for an RSS account.
@@ -1009,8 +1562,9 @@ fn load_subscriptions(conn: &Connection, account: &str) -> Result<Vec<Subscripti
 
 // ---- Presentation (final bridge JSON) ---------------------------------------
 
+/// A feed's card in its account's thread list.
 #[allow(clippy::too_many_arguments)]
-fn thread_message(
+fn feed_card(
     account: &str,
     sub_id: &str,
     title: &str,
@@ -1021,7 +1575,7 @@ fn thread_message(
     latest_title: &str,
     latest_summary: &str,
     icon_key: &str,
-) -> Value {
+) -> ThreadCard {
     let mut preview = latest_title.trim().to_string();
     if !latest_summary.is_empty() {
         if !preview.is_empty() {
@@ -1030,27 +1584,31 @@ fn thread_message(
         preview.push_str(&first_line(latest_summary));
     }
     let thread_id = format_thread_id(account, sub_id);
-    json!({
-        "id": thread_id,
-        "account_id": account,
-        "folder_id": RSS_FOLDER_ID,
-        "thread_id": thread_id,
-        "from_name": title,
-        "from_addr": feed_host_label(url),
-        "feed_url": url,
-        "feed_icon": icon_key,
-        "subject": title,
-        "preview": preview,
-        "date": latest_at,
-        "unread": unread > 0,
-        "unread_count": unread,
-        // A feed is not itself starred; this only describes its contained items.
-        "has_starred_items": has_starred_items,
-    })
+    ThreadCard {
+        id: thread_id.clone(),
+        account_id: account.to_string(),
+        folder_id: RSS_FOLDER_ID.to_string(),
+        thread_id,
+        from_name: title.to_string(),
+        from_addr: feed_host_label(url),
+        feed_url: Some(url.to_string()),
+        feed_icon: Some(icon_key.to_string()),
+        subject: title.to_string(),
+        preview,
+        date: latest_at,
+        unread: unread > 0,
+        unread_count: u32::try_from(unread).unwrap_or(0),
+        has_starred_items,
+        ..Default::default()
+    }
 }
 
+/// An item as a bridge `Message` of the thread `thread_sub_id` names: its own
+/// feed's, or the account's "All" thread, which holds every feed's items.
+#[allow(clippy::too_many_arguments)]
 fn item_message(
     account: &str,
+    thread_sub_id: &str,
     sub_id: &str,
     sub_title: &str,
     item_key: &str,
@@ -1060,7 +1618,7 @@ fn item_message(
     extra_json: &str,
     body_html: Option<&str>,
     load_remote_images: bool,
-) -> Value {
+) -> ThreadMessage {
     let json: Value = serde_json::from_str(extra_json).unwrap_or_else(|_| json!({}));
     let summary = json["summary"].as_str().unwrap_or_default();
     let content = json["content"].as_str().unwrap_or_default();
@@ -1068,7 +1626,7 @@ fn item_message(
     // Inline images as attachments. A cached image carries a media `key` (served
     // from disk, no third-party fetch); an uncached one carries only its `url`,
     // which the UI gates on the account's "load remote images" preference.
-    let mut attachments: Vec<Value> = json["images"]
+    let mut attachments: Vec<crate::parse::Attachment> = json["images"]
         .as_array()
         .map(|arr| {
             let root = crate::parse::media_root();
@@ -1080,13 +1638,14 @@ fn item_message(
                     // image validation can point at poison (".plain" error bodies
                     // from expired signed URLs), which would render as broken images.
                     let key = img["key"].as_str().filter(|k| key_is_image(&root, k));
-                    Some(json!({
-                        "filename": image_filename(url),
-                        "mime": image_mime(url),
-                        "size": 0,
-                        "key": key,
-                        "url": url,
-                    }))
+                    Some(crate::parse::Attachment {
+                        filename: image_filename(url),
+                        mime: image_mime(url).to_string(),
+                        size: 0,
+                        key: key.map(str::to_string),
+                        oversized: false,
+                        url: Some(url.to_string()),
+                    })
                 })
                 .collect()
         })
@@ -1098,23 +1657,23 @@ fn item_message(
             let Some(url) = vid["url"].as_str() else {
                 continue;
             };
-            attachments.push(json!({
-                "filename": image_filename(url),
-                "mime": video_mime(url),
-                "size": 0,
-                "key": Value::Null,
-                "url": url,
-            }));
+            attachments.push(crate::parse::Attachment {
+                filename: image_filename(url),
+                mime: video_mime(url).to_string(),
+                size: 0,
+                key: None,
+                oversized: false,
+                url: Some(url.to_string()),
+            });
         }
     }
     let published = json["published_at"].as_i64().unwrap_or(0);
     let updated = json["updated_at"].as_i64().unwrap_or(0);
     let fetched = json["fetched_at"].as_i64().unwrap_or(0);
 
-    let mut body = String::new();
-    if let Some(html) = body_html {
-        body = crate::parse::html_to_text(html);
-    }
+    let mut body = body_html
+        .map(crate::parse::html_to_text)
+        .unwrap_or_default();
     if body.trim().is_empty() {
         body = summary.trim().to_string();
         if !content.trim().is_empty() {
@@ -1128,33 +1687,63 @@ fn item_message(
     } else {
         fetched
     };
-    // Iframe-ready original HTML for the reader's HTML mode (remote images gated on
-    // the account setting, like mail). Omitted when the feed gave no HTML.
-    let body_html = body_html
-        .filter(|html| !html.trim().is_empty())
-        .map(|html| crate::parse::prepare_html(html, load_remote_images));
+    // Both reader modes show the cached article when it adds content.
+    // Extraction produces text, so escape it before placing it in HTML.
+    let article = json["offline_article"].as_str().filter(|article| {
+        let feed_length = body.chars().count();
+        // Keep the richer feed HTML when the page adds only a byline,
+        // caption or other small amount of text to an already long post.
+        let extra = if body_html.is_some() {
+            feed_length / 4
+        } else {
+            0
+        };
+        article.chars().count() > feed_length + extra
+    });
+    let body_html = if let Some(article) = article {
+        body = article.to_string();
+        let escaped = article
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let html =
+            format!(r#"<div style="white-space:pre-wrap;overflow-wrap:anywhere">{escaped}</div>"#);
+        Some(crate::parse::prepare_html(&html, load_remote_images))
+    } else {
+        body_html
+            .filter(|html| !html.trim().is_empty())
+            .map(|html| crate::parse::prepare_html(html, load_remote_images))
+    };
 
-    let thread_id = format_thread_id(account, sub_id);
-    json!({
-        "id": format!("{thread_id}#{item_key}"),
-        "account_id": account,
-        "folder_id": RSS_FOLDER_ID,
-        "thread_id": thread_id,
-        "from_name": sub_title,
-        "from_addr": feed_host_label(link),
-        // The item's original page; the reader offers to open or copy it.
-        "link": link,
-        "subject": subject,
-        "preview": first_line(summary),
-        "body_links": crate::linkify::plain_body_links(&body),
-        "body": body,
-        "body_html": body_html,
-        "date": ts,
-        "unread": unread,
-        "starred": starred,
-        "has_attachments": !attachments.is_empty(),
-        "attachments": attachments,
-    })
+    // An item's key within its thread: in the "All" thread, item keys of two
+    // feeds can be the same, so it is `<sub>#<item>` there.
+    let thread_id = format_thread_id(account, thread_sub_id);
+    let key = if thread_sub_id == sub_id {
+        item_key.to_string()
+    } else {
+        format!("{sub_id}#{item_key}")
+    };
+    ThreadMessage {
+        id: format!("{thread_id}#{key}"),
+        account_id: account.to_string(),
+        folder_id: RSS_FOLDER_ID.to_string(),
+        feed_thread_id: Some(format_thread_id(account, sub_id)),
+        thread_id,
+        from_name: sub_title.to_string(),
+        from_addr: feed_host_label(link),
+        link: Some(link.to_string()),
+        subject: subject.to_string(),
+        preview: first_line(summary),
+        body_links: crate::linkify::plain_body_links(&body),
+        body,
+        body_html: body_html.unwrap_or_default(),
+        date: ts,
+        unread,
+        starred,
+        has_attachments: !attachments.is_empty(),
+        attachments,
+        ..Default::default()
+    }
 }
 
 // ---- URL + text helpers (match Go RSSStore) ---------------------------------
@@ -1205,6 +1794,52 @@ fn parse_thread_id(thread_id: &str) -> Option<(String, String)> {
         return None;
     }
     Some((account.to_string(), sub_id.to_string()))
+}
+
+/// A feed's own thread id: one that names a subscription, not the account's
+/// "All" thread, which edit, rename, move and delete do not apply to.
+fn parse_feed_thread_id(thread_id: &str) -> Result<(String, String)> {
+    match parse_thread_id(thread_id) {
+        Some((_, sub_id)) if all_feeds_scope(&sub_id).is_some() => {
+            Err(anyhow!("not a feed: {thread_id}"))
+        }
+        Some(ids) => Ok(ids),
+        None => Err(anyhow!("invalid RSS thread id: {thread_id}")),
+    }
+}
+
+/// The subscription id of an "All" thread: the Inbox's (`all`), or one
+/// folder's (`all.<base64url folder name>`, which no `#` can break up).
+fn all_feeds_sub_id(folder: Option<&str>) -> String {
+    match folder {
+        None => ALL_FEEDS_SUB_ID.to_string(),
+        Some(folder) => format!(
+            "{ALL_FEEDS_SUB_ID}.{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(folder)
+        ),
+    }
+}
+
+/// Which feeds the subscription id `sub_id` names if it is an "All" thread's:
+/// `Some(None)` for the Inbox's, `Some(Some(folder))` for a folder's, and
+/// `None` for a feed.
+fn all_feeds_scope(sub_id: &str) -> Option<Option<String>> {
+    if sub_id == ALL_FEEDS_SUB_ID {
+        return Some(None);
+    }
+    let encoded = sub_id.strip_prefix(ALL_FEEDS_SUB_ID)?.strip_prefix('.')?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .ok()?;
+    let folder = String::from_utf8(bytes).ok()?;
+    (!folder.is_empty()).then_some(Some(folder))
+}
+
+/// The feed folder a thread list shows: `None` for the Inbox, which lists
+/// every feed (as does a list that names no folder).
+fn feed_folder_of_list(folder: &str) -> Option<&str> {
+    let folder = folder.trim();
+    (!folder.is_empty() && !folder.eq_ignore_ascii_case(RSS_FOLDER_ID)).then_some(folder)
 }
 
 fn stable_hash(value: &str) -> String {

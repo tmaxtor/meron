@@ -812,55 +812,159 @@ pub fn event_payload(conn: &Connection, id: &str) -> Result<Value> {
     Ok(json!({ "event": store::event(conn, id)?.as_ref().map(event_json) }))
 }
 
+/// Where a calendar item comes from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ItemSource {
+    /// An event made in a calendar.
+    #[default]
+    Event,
+    /// An invitation the user filed from a message.
+    Invite,
+    /// A task, placed on its due date.
+    Task,
+}
+
+/// An event, one occurrence of one, or a task due, as the calendar shows it.
+/// Times are epoch seconds; an all-day item's are UTC midnights, with `end`
+/// exclusive.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CalendarItem {
+    /// The event's id, or the task's.
+    pub id: String,
+    /// Unique within one answer: a repeating event has one item per
+    /// occurrence. Empty on a single event's answer.
+    pub key: String,
+    pub source: ItemSource,
+    pub title: String,
+    pub notes: String,
+    pub location: String,
+    pub start: i64,
+    pub end: i64,
+    pub all_day: bool,
+    pub recurring: bool,
+    /// The repeat rule, empty for none.
+    pub repeat: String,
+    /// A task's list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list_id: Option<String>,
+    pub account: String,
+    pub thread_id: String,
+    pub message_id: String,
+    /// An invitation's answer: `accepted` or `tentative`.
+    pub response: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reminder_after: Option<i64>,
+    /// The event's own alerts, minutes (or, see `alerts_all_day`, days)
+    /// before it starts: null follows the default, an empty list means none.
+    pub alerts: Option<Vec<i64>>,
+    /// Whether `alerts` count all-day days rather than minutes: the series'
+    /// kind, which one occurrence can differ from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alerts_all_day: Option<bool>,
+    /// One date of an invitation's series, filed on its own: it stays in
+    /// this device's calendar.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invite_occurrence: Option<bool>,
+    /// The synced calendar it belongs to; empty for one on this device.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calendar: Option<String>,
+    /// A series' first date (`YYYY-MM-DD`), in the zone its repeat's dates are
+    /// counted in: what a custom repeat is made from, whichever occurrence is
+    /// open. Empty for one that does not repeat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series_date: Option<String>,
+    /// The zone `series_date` is in, for an editor to place an edited start
+    /// in: an IANA name, `UTC`, or empty for this device's own (a floating
+    /// series) or for whole days.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series_zone: Option<String>,
+    /// A repeating event's occurrence: when its rule puts it, before any
+    /// change made to it alone. What changing or removing it alone names it
+    /// by.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<i64>,
+    /// This occurrence alone has been moved or resized away from its series.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occurrence_changed: Option<bool>,
+}
+
+/// The items of a calendar range, soonest first.
+#[derive(Debug, Default, serde::Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CalendarItems {
+    pub events: Vec<CalendarItem>,
+}
+
 pub fn event_json(event: &CalendarEvent) -> Value {
-    json!({
-        "id": event.id,
-        "title": event.title,
-        "notes": event.notes,
-        "location": event.location,
-        "start": event.start_at,
-        "end": event.end_at,
-        "all_day": event.all_day,
-        "recurring": event.recurring,
-        "repeat": event.rrule,
-        "account": event.account,
-        "thread_id": event.thread_id,
-        "message_id": event.message_id,
-        "response": event.response,
-        "created_at": event.created_at,
-        "reminder_after": event.reminder_after,
-        "alerts": event.alerts,
+    serde_json::to_value(event_item(event)).unwrap_or(Value::Null)
+}
+
+pub fn event_item(event: &CalendarEvent) -> CalendarItem {
+    CalendarItem {
+        id: event.id.clone(),
+        key: String::new(),
+        source: if event.invite_uid.is_empty() {
+            ItemSource::Event
+        } else {
+            ItemSource::Invite
+        },
+        title: event.title.clone(),
+        notes: event.notes.clone(),
+        location: event.location.clone(),
+        start: event.start_at,
+        end: event.end_at,
+        all_day: event.all_day,
+        recurring: event.recurring,
+        repeat: event.rrule.clone(),
+        list_id: None,
+        account: event.account.clone(),
+        thread_id: event.thread_id.clone(),
+        message_id: event.message_id.clone(),
+        response: event.response.clone(),
+        created_at: Some(event.created_at),
+        reminder_after: Some(event.reminder_after),
+        alerts: event.alerts.clone(),
         // The kind `alerts` counts in; an occurrence can differ (see
         // `events_payload`).
-        "alerts_all_day": event.all_day,
-        "source": if event.invite_uid.is_empty() { "event" } else { "invite" },
-        // One date of an invitation's series, filed on its own: it stays in
-        // this device's calendar.
-        "invite_occurrence": !event.invite_uid.is_empty() && event.recurrence_id != 0,
-        // The synced calendar it belongs to; empty for one on this device.
-        "calendar": event.calendar,
-        // A series' first date, in the zone its repeat's dates are counted in:
-        // what a custom repeat is made from, whichever occurrence is open.
-        "series_date": if event.recurring {
+        alerts_all_day: Some(event.all_day),
+        invite_occurrence: Some(!event.invite_uid.is_empty() && event.recurrence_id != 0),
+        calendar: Some(event.calendar.clone()),
+        series_date: Some(if event.recurring {
             first_day(event).format("%Y-%m-%d").to_string()
         } else {
             String::new()
-        },
-        // The zone those dates are in, for an editor to place an edited start
-        // in: an IANA name, `UTC`, or empty for this device's own (a floating
-        // series) or for whole days.
-        "series_zone": series_zone(event),
-    })
+        }),
+        series_zone: Some(series_zone(event)),
+        occurrence: None,
+        occurrence_changed: None,
+    }
 }
 
 /// Everything in `[from, to)` for a calendar view: each event's occurrences
 /// there and, with `include_tasks`, the open tasks due in it, soonest first.
 /// Each item has a `key` unique within the answer, for list identity.
 pub fn events_payload(conn: &Connection, from: i64, to: i64, include_tasks: bool) -> Result<Value> {
+    events_view_payload(conn, from, to, include_tasks, &[])
+}
+
+/// Calendar feed with the view's calendar selection applied before hiding
+/// duplicate invitations. An empty calendar ID names this device's calendar.
+pub fn events_view_payload(
+    conn: &Connection,
+    from: i64,
+    to: i64,
+    include_tasks: bool,
+    hidden_calendars: &[&str],
+) -> Result<Value> {
     if to <= from {
-        return Ok(json!({ "events": [] }));
+        return Ok(json!(CalendarItems::default()));
     }
-    let mut items: Vec<(i64, Value)> = Vec::new();
+    let mut items: Vec<(i64, CalendarItem)> = Vec::new();
     let mut keys = std::collections::HashSet::new();
     // A synced calendar keeps events the user declined (Google shows them
     // only with "Show declined events" on); they are left out here, as a
@@ -871,18 +975,41 @@ pub fn events_payload(conn: &Connection, from: i64, to: i64, include_tasks: bool
     // copy of too (Google puts invitations in the primary calendar itself) is
     // shown once, as the invitation, and alerts once. The other copy is left
     // alone on its server.
-    let filed = store::filed_invite_uids(conn)?;
+    let filed = store::filed_invite_uids(conn, hidden_calendars)?;
     for event in store::events_between(conn, from, to)? {
-        // A copy as new as the invitation filed, that is; a newer revision
-        // the server had before its mail came shows.
+        if hidden_calendars.contains(&event.calendar.as_str()) {
+            continue;
+        }
+        let mine = if event.invite_uid.is_empty() {
+            own.get(&event.calendar).unwrap_or(&nobody)
+        } else {
+            &nobody
+        };
+        let mut hidden_invite = None;
         if event.invite_uid.is_empty()
             && !event.calendar.is_empty()
             && !filed.is_empty()
-            && caldav::ics::uid_of(&event.ics)
-                .and_then(|uid| filed.get(&uid))
-                .is_some_and(|&revision| invite_revision(&event.ics) <= revision)
+            && let Some(copies) = caldav::ics::uid_of(&event.ics).and_then(|uid| filed.get(&uid))
         {
-            continue;
+            let revision = invite_revision(&event.ics);
+            // A newer revision on the server still shows and asks for its
+            // own answer.
+            if copies
+                .suppress_through
+                .is_some_and(|filed| revision <= filed)
+            {
+                continue;
+            }
+            if !mine.is_empty()
+                && let Some(filed) = copies
+                    .hidden
+                    .iter()
+                    .filter(|filed| revision <= filed.revision)
+                    .filter(|filed| !store::self_addrs(conn, &filed.account).is_disjoint(mine))
+                    .max_by_key(|filed| filed.revision)
+            {
+                hidden_invite = store::event(conn, &filed.id)?;
+            }
         }
         // Declined since, on another of the user's calendar apps.
         if !event.invite_uid.is_empty() && event.response == super::Response::Declined.as_str() {
@@ -891,15 +1018,35 @@ pub fn events_payload(conn: &Connection, from: i64, to: i64, include_tasks: bool
         // A filed invitation shows as answered here, whatever its attendee
         // lines say (a re-invitation can still carry an earlier decline);
         // dates declined on their own are already out of it.
-        let mine = if event.invite_uid.is_empty() {
-            own.get(&event.calendar).unwrap_or(&nobody)
-        } else {
-            &nobody
-        };
+        let fallback = hidden_invite.as_ref().and_then(|filed| {
+            let ical = super::parse_ical(&event.ics)?;
+            let answers: std::collections::HashMap<_, _> = occurrences(filed, from, to, &nobody)
+                .into_iter()
+                .map(|occurrence| (occurrence.recurrence_id, occurrence.response))
+                .collect();
+            Some((filed, ical, answers))
+        });
         // The same for every occurrence: worked out once, the series' first
         // date included, which may mean reading its whole object.
-        let series = event_json(&event);
+        let series = event_item(&event);
         for occurrence in occurrences(&event, from, to, mine) {
+            let mut response = occurrence.response.as_deref();
+            if let Some((filed, ical, answers)) = &fallback {
+                let original = occurrence.recurrence_id;
+                let local = answers.get(&original);
+                if local.is_none() && filed.recurring && excludes_occurrence(filed, original) {
+                    continue;
+                }
+                let remote = occurrence.attendee_answer(ical, mine);
+                if remote == Some(super::Response::Declined) {
+                    continue;
+                }
+                response = remote
+                    .map(super::Response::as_str)
+                    .or(response)
+                    .or_else(|| local.and_then(Option::as_deref))
+                    .or(Some(filed.response.as_str()));
+            }
             let start = occurrence.start;
             let mut item = series.clone();
             // Two occurrences can start together (one moved onto another), and
@@ -916,29 +1063,29 @@ pub fn events_payload(conn: &Connection, from: i64, to: i64, include_tasks: bool
                 .find(|key| !keys.contains(key))
                 .unwrap_or(base);
             keys.insert(key.clone());
-            item["key"] = json!(key);
-            item["start"] = json!(start);
-            item["end"] = json!(occurrence.end);
+            item.key = key;
+            item.start = start;
+            item.end = occurrence.end;
             if let Some(all_day) = occurrence.all_day {
-                item["all_day"] = json!(all_day);
+                item.all_day = all_day;
             }
             if let Some(title) = occurrence.title {
-                item["title"] = json!(title);
+                item.title = title;
             }
             if let Some(location) = occurrence.location {
-                item["location"] = json!(location);
+                item.location = location;
             }
             if let Some(notes) = occurrence.notes {
-                item["notes"] = json!(notes);
+                item.notes = notes;
             }
             if event.recurring {
                 // What changing or removing this occurrence alone names it by.
-                item["occurrence"] = json!(occurrence.recurrence_id);
+                item.occurrence = Some(occurrence.recurrence_id);
                 // Changed on its own, as a later change to it must know.
-                item["occurrence_changed"] = json!(occurrence.overridden);
+                item.occurrence_changed = Some(occurrence.overridden);
             }
-            if let Some(response) = occurrence.response {
-                item["response"] = json!(response);
+            if let Some(response) = response {
+                item.response = response.to_string();
             }
             items.push((start, item));
         }
@@ -950,40 +1097,43 @@ pub fn events_payload(conn: &Connection, from: i64, to: i64, include_tasks: bool
             let day = local_day_as_utc(task.due_at);
             if task.due_has_time {
                 if task.due_at >= from && task.due_at < to {
-                    items.push((task.due_at, task_json(&task, day)));
+                    items.push((task.due_at, task_item(&task, day)));
                 }
             } else if day < to && day + DAY > from {
-                items.push((day, task_json(&task, day)));
+                items.push((day, task_item(&task, day)));
             }
         }
     }
     items.sort_by(|(a, left), (b, right)| {
         a.cmp(b)
-            .then_with(|| right["all_day"].as_bool().cmp(&left["all_day"].as_bool()))
-            .then_with(|| left["key"].as_str().cmp(&right["key"].as_str()))
+            .then_with(|| right.all_day.cmp(&left.all_day))
+            .then_with(|| left.key.cmp(&right.key))
     });
-    Ok(json!({ "events": items.into_iter().map(|(_, item)| item).collect::<Vec<_>>() }))
+    Ok(json!(CalendarItems {
+        events: items.into_iter().map(|(_, item)| item).collect(),
+    }))
 }
 
-fn task_json(task: &Task, day: i64) -> Value {
-    json!({
-        "id": task.id,
-        "key": format!("task:{}", task.id),
-        "source": "task",
-        "title": task.title,
-        "notes": task.notes,
-        "location": "",
-        "start": if task.due_has_time { task.due_at } else { day },
-        "end": if task.due_has_time { task.due_at } else { day + DAY },
-        "all_day": !task.due_has_time,
-        "recurring": false,
-        "repeat": "",
-        "list_id": task.list_id,
-        "account": task.account,
-        "thread_id": task.thread_id,
-        "message_id": task.message_id,
-        "response": "",
-    })
+fn task_item(task: &Task, day: i64) -> CalendarItem {
+    CalendarItem {
+        id: task.id.clone(),
+        key: format!("task:{}", task.id),
+        source: ItemSource::Task,
+        title: task.title.clone(),
+        notes: task.notes.clone(),
+        start: if task.due_has_time { task.due_at } else { day },
+        end: if task.due_has_time {
+            task.due_at
+        } else {
+            day + DAY
+        },
+        all_day: !task.due_has_time,
+        list_id: Some(task.list_id.clone()),
+        account: task.account.clone(),
+        thread_id: task.thread_id.clone(),
+        message_id: task.message_id.clone(),
+        ..Default::default()
+    }
 }
 
 /// The local calendar day `at` falls on, as that date's UTC midnight — how

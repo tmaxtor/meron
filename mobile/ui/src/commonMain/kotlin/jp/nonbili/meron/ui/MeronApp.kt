@@ -6,6 +6,7 @@ import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -287,6 +288,7 @@ private fun MeronMobileScreenContent(
         androidx.compose.runtime.CompositionLocalProvider(
             LocalCryptoState provides state,
             LocalShowMessageSource provides ::showMessageSource,
+            LocalAppConstants provides appConstants,
             LocalOpenContact provides { contact: ContactSuggestion ->
                 contactToOpen = contact
                 flushQuickReplyAutosave()
@@ -396,19 +398,19 @@ private fun MeronMobileScreenContent(
                 } else {
                     selectedAccount?.email?.ifBlank { selectedAccount.displayName }.orEmpty()
                 }
+            // On the board a selection lives in one column (kanbanSelectionColumnKey);
+            // the same thread shown in another column isn't part of it.
+            val kanbanSelectionThreads = kanbanColumns[kanbanSelectionColumnKey]?.threads.orEmpty()
             val selectedMailThreads =
-                (coreThreads + kanbanColumns.values.flatMap { it.threads })
+                (if (screen == Screen.Kanban) kanbanSelectionThreads else coreThreads)
                     .distinctBy { it.id }
                     .filter { it.id in selectedMailThreadIds }
             val mailSelectionActive = selectedMailThreadIds.isNotEmpty()
 
-            LaunchedEffect(screen, coreThreads, kanbanColumns) {
+            LaunchedEffect(screen, coreThreads, kanbanColumns, kanbanSelectionColumnKey) {
                 val visibleThreadIds =
                     if (screen == Screen.Kanban) {
-                        kanbanColumns.values
-                            .flatMap { it.threads }
-                            .map { it.id }
-                            .toSet()
+                        kanbanSelectionThreads.map { it.id }.toSet()
                     } else {
                         coreThreads.map { it.id }.toSet()
                     }
@@ -453,7 +455,16 @@ private fun MeronMobileScreenContent(
                 derivedStateOf { threadVisibility.isIdle && threadVisibility.currentState && pull.distancePx == 0f }
             }
 
-            Box(Modifier.fillMaxSize()) {
+            // Under Scheduled, which is drawn over the app rather than in a
+            // window of its own, neither focus nor a screen reader reaches in.
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .focusProperties { onEnter = { if (showScheduledMail) cancelFocusChange() } }
+                    // A group of its own, so the guard above has an entry to stop.
+                    .focusGroup()
+                    .then(if (showScheduledMail) Modifier.clearAndSetSemantics {} else Modifier),
+            ) {
                 NavHost(
                     navController = navController,
                     startDestination = startRoute,

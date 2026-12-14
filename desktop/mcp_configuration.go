@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/microcosm-cc/bluemonday"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -38,6 +39,8 @@ var mcpAppSettings = map[string]mcpSettingSpec{
 // silently losing migration data (such as inline CSS or embedded logos).
 var mcpSignaturePolicy = func() *bluemonday.Policy {
 	p := bluemonday.UGCPolicy()
+	// Match the mail reader and composer, which already support phone links.
+	p.AllowURLSchemes("tel")
 	p.RequireNoFollowOnLinks(false)
 	return p
 }()
@@ -54,30 +57,102 @@ func mcpSanitizeSetting(key string, value any) any {
 		if html, ok := signature["html"].(string); ok {
 			out["html"] = mcpSignaturePolicy.Sanitize(html)
 		}
+		if list, ok := signature["signatures"].([]any); ok {
+			named := make([]any, 0, len(list))
+			for _, item := range list {
+				entry, _ := item.(map[string]any)
+				clean := map[string]any{"id": entry["id"], "name": entry["name"]}
+				if html, ok := entry["html"].(string); ok {
+					clean["html"] = mcpSignaturePolicy.Sanitize(html)
+				}
+				named = append(named, clean)
+			}
+			out["signatures"] = named
+		}
+		if defaultID, ok := signature["defaultId"].(string); ok {
+			out["defaultId"] = defaultID
+		}
 		return out
 	}
 	return value
+}
+
+// mcpSignatureHTMLs is every signature HTML a signature setting carries: the
+// app-wide string, or an account's html and each of its named signatures.
+func mcpSignatureHTMLs(value any) []string {
+	if html, ok := value.(string); ok {
+		return []string{html}
+	}
+	object, ok := value.(map[string]any)
+	if !ok {
+		return nil
+	}
+	var out []string
+	if html, ok := object["html"].(string); ok {
+		out = append(out, html)
+	}
+	list, _ := object["signatures"].([]any)
+	for _, item := range list {
+		if entry, ok := item.(map[string]any); ok {
+			if html, ok := entry["html"].(string); ok {
+				out = append(out, html)
+			}
+		}
+	}
+	return out
 }
 
 func mcpValidateSignatureHTML(key string, value any) error {
 	if key != "signature" {
 		return nil
 	}
-	html, ok := value.(string)
-	if object, isObject := value.(map[string]any); isObject {
-		html, ok = object["html"].(string)
-	}
-	if ok && mcpSignaturePolicy.Sanitize(html) != html {
-		return errors.New("Signature HTML would be changed by Meron's MCP allowlist; nothing was saved. Inline styles, embedded data: images, active content, unsupported attributes and unsafe URLs are not supported. Submit simplified HTML with HTTPS image URLs, or recreate the signature in Meron's editor. HTML must also use normalized markup (double-quoted attributes and escaped entities)")
+	for _, html := range mcpSignatureHTMLs(value) {
+		if mcpSignaturePolicy.Sanitize(html) != html {
+			return errors.New("signature HTML would be changed by Meron's MCP allowlist; nothing was saved. Inline styles, embedded data: images, active content, unsupported attributes and unsafe URLs are not supported. Submit simplified HTML with HTTPS image URLs, or recreate the signature in Meron's editor. HTML must also use normalized markup (double-quoted attributes and escaped entities)")
+		}
 	}
 	return nil
+}
+
+// mcpValidNamedSignatures reports whether a signature setting's optional
+// `signatures` list and `defaultId` are well formed. The core checks the rest
+// (unique ids, name and count limits) and refuses the write as a whole.
+func mcpValidNamedSignatures(object map[string]any) bool {
+	if raw, exists := object["signatures"]; exists {
+		list, ok := raw.([]any)
+		if !ok {
+			return false
+		}
+		for _, item := range list {
+			entry, ok := item.(map[string]any)
+			if !ok {
+				return false
+			}
+			if id, ok := entry["id"].(string); !ok || id == "" {
+				return false
+			}
+			for _, field := range []string{"name", "html"} {
+				if v, exists := entry[field]; exists {
+					if _, ok := v.(string); !ok {
+						return false
+					}
+				}
+			}
+		}
+	}
+	if raw, exists := object["defaultId"]; exists {
+		if _, ok := raw.(string); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 var mcpAccountSettings = map[string]mcpSettingSpec{
 	"display_name":        {Type: "string", Description: "Account label"},
 	"sender_name":         {Type: "string", Description: "Default From display name"},
-	"aliases":             {Type: "aliases", Description: "Complete send-as identity list: [{email, name}]; empty clears"},
-	"signature":           {Type: "signature", Description: "{mode: custom, html: ...} or {mode: none}; null follows app signature"},
+	"aliases":             {Type: "aliases", Description: "Complete send-as identity list: [{email, name, send_via}]; empty clears. send_via, optional, is the id of another account (from list_accounts) whose SMTP server sends mail from that alias, for an address forwarded into this mailbox; replies from it stay in this account's conversation and Sent folder. An alias's own SMTP server (smtp) is set in Meron's settings only; a list saved here keeps each alias's server as it is"},
+	"signature":           {Type: "signature", Description: "{mode: custom, html: ...} or {mode: none}; null follows app signature. To keep several signatures, pass the complete list as signatures: [{id, name, html}] with defaultId, the one new messages and replies start with when mode is custom; mode none or global starts them without one or with the app signature, and every signature stays selectable in the composer. Omitting signatures keeps the stored list, and html then edits the default signature"},
 	"load_remote_images":  {Type: "boolean", Description: "Automatically load remote images"},
 	"conversation_html":   {Type: "boolean", Description: "Display HTML in conversations"},
 	"included_in_unified": {Type: "boolean", Description: "Include in unified inbox"},
@@ -141,12 +216,10 @@ type mcpSetAccountSettingArgs struct {
 func mcpValidateSetting(specs map[string]mcpSettingSpec, key string, value any) error {
 	// Match the core's MAX_SIGNATURE_HTML byte limit for both signature paths.
 	if key == "signature" {
-		html, _ := value.(string)
-		if object, ok := value.(map[string]any); ok {
-			html, _ = object["html"].(string)
-		}
-		if len(html) > 256*1024 {
-			return errors.New("Signature HTML must not exceed 256 KiB")
+		for _, html := range mcpSignatureHTMLs(value) {
+			if len(html) > 256*1024 {
+				return errors.New("signature HTML must not exceed 256 KiB")
+			}
 		}
 	}
 	if err := mcpValidateSignatureHTML(key, value); err != nil {
@@ -180,7 +253,10 @@ func mcpValidateSetting(specs map[string]mcpSettingSpec, key string, value any) 
 		} else if v, ok := value.(map[string]any); ok {
 			mode, _ := v["mode"].(string)
 			_, html := v["html"].(string)
-			valid = (mode == "custom" && html) || mode == "none"
+			list, hasList := v["signatures"].([]any)
+			named := len(list) > 0
+			valid = mcpValidNamedSignatures(v) &&
+				((mode == "custom" && (html || named)) || mode == "none" || (mode == "global" && hasList))
 		}
 	case "aliases":
 		if list, ok := value.([]any); ok {
@@ -196,9 +272,11 @@ func mcpValidateSetting(specs map[string]mcpSettingSpec, key string, value any) 
 					valid = false
 					break
 				}
-				if name, exists := v["name"]; exists {
-					if _, ok := name.(string); !ok {
-						valid = false
+				for _, field := range []string{"name", "send_via"} {
+					if value, exists := v[field]; exists {
+						if _, ok := value.(string); !ok {
+							valid = false
+						}
 					}
 				}
 			}
@@ -220,9 +298,6 @@ func (s *mcpService) configurationAccounts() ([]Account, error) {
 	}
 	accounts := res.(map[string]any)["accounts"].([]Account)
 	for i := range accounts {
-		accounts[i].AccessToken = ""
-		accounts[i].RefreshToken = ""
-		accounts[i].TokenExpiresAt = 0
 		// Proxy configuration may contain a password.
 		accounts[i].Proxy = nil
 	}
@@ -282,7 +357,7 @@ func (s *mcpService) registerConfigurationTools(server *mcp.Server, c mcpClient)
 			}
 			return result, err
 		})
-		mcpRegister(s, server, c, "set_account_setting", "Set one preference on any existing account. Discover keys and value types with configuration_capabilities. Aliases replace the entire list. Disabling a signature preserves its saved HTML when html is omitted. Does not change server credentials or mail permissions.", mcpManageAccounts, func(a mcpSetAccountSettingArgs) string { return a.AccountID }, func(args mcpSetAccountSettingArgs, _ mcpClient) (any, error) {
+		mcpRegister(s, server, c, "set_account_setting", "Set one preference on any existing account. Discover keys and value types with configuration_capabilities. Aliases replace the entire list. Disabling a signature preserves its saved HTML when html is omitted. Does not change server credentials or mail permissions.", mcpManageAccounts, func(a mcpSetAccountSettingArgs) string { return a.AccountID }, func(args mcpSetAccountSettingArgs, client mcpClient) (any, error) {
 			if err := mcpValidateSetting(mcpAccountSettings, args.Key, args.Value); err != nil {
 				return nil, err
 			}
@@ -295,11 +370,16 @@ func (s *mcpService) registerConfigurationTools(server *mcp.Server, c mcpClient)
 			for _, account := range accounts {
 				if account.ID == args.AccountID {
 					found = true
+					if args.Key == "aliases" {
+						if err := mcpCheckAliasLinks(client, account, args.Value); err != nil {
+							return nil, err
+						}
+					}
 					if args.Key == "signature" {
 						if incoming, ok := args.Value.(map[string]any); ok && incoming["mode"] != "custom" {
 							if _, supplied := incoming["html"]; !supplied {
-								if previous, ok := account.Signature.(map[string]any); ok {
-									incoming["html"] = previous["html"]
+								if previous := account.Signature; previous != nil {
+									incoming["html"] = previous.HTML
 								}
 							}
 						}
@@ -365,4 +445,30 @@ func (s *mcpService) registerConfigurationTools(server *mcp.Server, c mcpClient)
 			return result, err
 		})
 	}
+}
+
+// mcpCheckAliasLinks refuses an alias list that links an alias to an account
+// the client has no mail access to: mail from such an alias goes out with that
+// account's SMTP login, which managing this account's settings doesn't grant.
+// A link the alias already had is kept as it is, so a client can still edit
+// the list around a link the user made.
+func mcpCheckAliasLinks(client mcpClient, account Account, value any) error {
+	existing := map[string]string{}
+	for _, alias := range account.Aliases {
+		existing[strings.ToLower(strings.TrimSpace(alias.Email))] = strings.TrimSpace(deref(alias.SendVia))
+	}
+	list, _ := value.([]any)
+	for _, item := range list {
+		entry, _ := item.(map[string]any)
+		via, _ := entry["send_via"].(string)
+		via = strings.TrimSpace(via)
+		email, _ := entry["email"].(string)
+		if via == "" || via == account.ID || existing[strings.ToLower(strings.TrimSpace(email))] == via {
+			continue
+		}
+		if !mcpAllows(client, via) {
+			return fmt.Errorf("can't link %s to an account this client has no access to", strings.TrimSpace(email))
+		}
+	}
+	return nil
 }

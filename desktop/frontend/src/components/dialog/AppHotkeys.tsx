@@ -21,6 +21,7 @@ import {
   openMailAccount,
   kanbanPaneThreadId,
   kanbanKeyboardThreadId,
+  kanbanThreadTabOnScreen,
   type KanbanCardRef,
 } from '../../states/kanban'
 import { closeConversationToCard } from '../kanban/closeConversationToCard'
@@ -74,10 +75,10 @@ function threadSearchVisible(): boolean {
   return !kanban$.activeBoardId.peek() || !!kanbanPaneThreadId()
 }
 
-// The full calendar replaces mail; the event editor (from either calendar,
+// The full calendar and Scheduled replace mail; the event editor (from either calendar,
 // the panel included) is a modal over it.
 function mailCovered(): boolean {
-  return ui$.calendarOpen.peek() || !!calendar$.editor.peek()
+  return ui$.calendarOpen.peek() || ui$.scheduledOpen.peek() || !!calendar$.editor.peek()
 }
 
 // Bare shortcuts are thread-list/conversation actions. They apply in the kanban
@@ -325,8 +326,9 @@ export function AppHotkeys() {
         event.key === 'Escape' &&
         !isTyping(event.target) &&
         !modalOpen() &&
+        !mailCovered() &&
         kanban$.activeBoardId.peek() &&
-        kanban$.paneThreadId.peek()
+        (kanban$.paneThreadId.peek() || kanbanThreadTabOnScreen())
       ) {
         event.preventDefault()
         closeConversationToCard()
@@ -570,7 +572,8 @@ export function AppHotkeys() {
           return
         }
         if (modalOpen() || mailCovered()) return
-        if (kanban$.activeBoardId.peek() && kanban$.paneThreadId.peek()) closeConversationToCard()
+        if (kanban$.activeBoardId.peek() && (kanban$.paneThreadId.peek() || kanbanThreadTabOnScreen()))
+          closeConversationToCard()
         else if (!focusActiveThreadRow()) return
         event.preventDefault()
         return

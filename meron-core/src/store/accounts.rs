@@ -8,7 +8,9 @@ use crate::imap::{Creds, MessageHeader};
 use super::DEFAULT_RSS_SYNC_INTERVAL_MINUTES;
 use super::db::now_unix;
 
+/// An account's conversation background.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind")]
 pub enum ChatWallpaper {
     #[serde(rename = "preset")]
@@ -21,15 +23,39 @@ pub enum ChatWallpaper {
 }
 /// How an account picks the signature appended to its outgoing mail: follow the
 /// app-wide signature (the default when the pref is absent), send nothing, or
-/// use this account's own `html`.
+/// use one of this account's own signatures.
+///
+/// An account can keep several named `signatures`, one of them the default
+/// (`defaultId`) that a new message or reply starts with; the composer offers
+/// the rest. `html` mirrors the default's HTML, so a build that only knows a
+/// single signature (an older desktop, the mobile app, a synced device) still
+/// sends the right one, and its edits land on the default (see
+/// [`AccountSignature::merged`]).
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AccountSignature {
     pub mode: SignatureMode,
+    #[serde(default)]
+    pub html: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signatures: Vec<NamedSignature>,
+    #[serde(default, rename = "defaultId", skip_serializing_if = "Option::is_none")]
+    pub default_id: Option<String>,
+}
+
+/// One of an account's signatures.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct NamedSignature {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
     #[serde(default)]
     pub html: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum SignatureMode {
     #[default]
@@ -54,6 +80,12 @@ impl SignatureMode {
 /// Upper bound on stored signature HTML. Generous enough for a rich signature
 /// with a logo, small enough that a runaway paste can't bloat the prefs column.
 pub const MAX_SIGNATURE_HTML: usize = 256 * 1024;
+/// Upper bound on one account's named signatures.
+pub const MAX_SIGNATURES: usize = 50;
+/// Upper bound on a signature's name, in characters.
+pub const MAX_SIGNATURE_NAME: usize = 200;
+/// Upper bound on a signature's id, in bytes.
+const MAX_SIGNATURE_ID: usize = 64;
 
 impl AccountSignature {
     /// Validate a bridge `signature` param. `None`/null clears the override so
@@ -61,8 +93,24 @@ impl AccountSignature {
     /// as-is (the `html` is kept even in `global`/`none` mode, so toggling the
     /// mode back doesn't lose what the user wrote).
     pub fn from_param(value: Option<&Value>) -> Result<Option<Self>, String> {
+        Self::merged(value, None)
+    }
+
+    /// Validate a bridge `signature` param against the account's stored one.
+    ///
+    /// A param carrying `signatures` replaces the list. One without it comes
+    /// from a writer that knows a single signature: its `html` is the default
+    /// signature's, and every other signature is kept. Clearing the override
+    /// (null) only resets the mode while there are signatures to keep.
+    pub fn merged(value: Option<&Value>, existing: Option<&Self>) -> Result<Option<Self>, String> {
+        let kept = existing.filter(|sig| !sig.signatures.is_empty());
         let value = match value {
-            None | Some(Value::Null) => return Ok(None),
+            None | Some(Value::Null) => {
+                return Ok(kept.map(|sig| Self {
+                    mode: SignatureMode::Global,
+                    ..sig.clone()
+                }));
+            }
             Some(value) => value,
         };
         let obj = value
@@ -73,15 +121,131 @@ impl AccountSignature {
             .and_then(Value::as_str)
             .and_then(SignatureMode::parse)
             .ok_or_else(|| "unknown signature mode".to_string())?;
-        let html = obj.get("html").and_then(Value::as_str).unwrap_or_default();
-        if html.len() > MAX_SIGNATURE_HTML {
-            return Err("signature is too large".to_string());
-        }
-        Ok(Some(Self {
-            mode,
-            html: html.trim().to_string(),
-        }))
+        let html = checked_signature_html(obj.get("html"))?;
+
+        let mut out = match obj.get("signatures") {
+            Some(list) => {
+                let signatures = parse_named_signatures(list)?;
+                let default_id = obj
+                    .get("defaultId")
+                    .and_then(Value::as_str)
+                    .filter(|id| signatures.iter().any(|sig| sig.id == *id))
+                    .map(str::to_string);
+                Self {
+                    mode,
+                    html,
+                    signatures,
+                    default_id,
+                }
+            }
+            None => {
+                let mut out = Self {
+                    mode,
+                    html,
+                    ..kept.cloned().unwrap_or_default()
+                };
+                out.apply_legacy_html();
+                out
+            }
+        };
+        out.normalize();
+        // Following the app-wide signature with nothing of its own to keep is
+        // no override at all.
+        let empty =
+            out.mode == SignatureMode::Global && out.html.is_empty() && out.signatures.is_empty();
+        Ok((!empty).then_some(out))
     }
+
+    /// A single-signature writer's `html` lands on the default signature; with
+    /// none chosen yet, a custom one joins the list as the new default rather
+    /// than overwriting a signature it never saw.
+    fn apply_legacy_html(&mut self) {
+        if self.signatures.is_empty() {
+            return;
+        }
+        let html = self.html.clone();
+        if let Some(sig) = self.default_signature_mut() {
+            sig.html = html;
+        } else if self.mode == SignatureMode::Custom && self.signatures.len() < MAX_SIGNATURES {
+            let id = uuid::Uuid::new_v4().to_string();
+            self.signatures.push(NamedSignature {
+                id: id.clone(),
+                name: String::new(),
+                html: self.html.clone(),
+            });
+            self.default_id = Some(id);
+        }
+    }
+
+    /// A custom mode always has a default while there are signatures, and
+    /// `html` mirrors it.
+    fn normalize(&mut self) {
+        if self.default_signature_mut().is_none() {
+            self.default_id = None;
+        }
+        if self.mode == SignatureMode::Custom && self.default_id.is_none() {
+            self.default_id = self.signatures.first().map(|sig| sig.id.clone());
+        }
+        if let Some(html) = self.default_signature_mut().map(|sig| sig.html.clone()) {
+            self.html = html;
+        }
+    }
+
+    fn default_signature_mut(&mut self) -> Option<&mut NamedSignature> {
+        let id = self.default_id.as_deref()?;
+        self.signatures.iter_mut().find(|sig| sig.id == id)
+    }
+}
+
+fn checked_signature_html(value: Option<&Value>) -> Result<String, String> {
+    let html = value.and_then(Value::as_str).unwrap_or_default();
+    if html.len() > MAX_SIGNATURE_HTML {
+        return Err("signature is too large".to_string());
+    }
+    Ok(html.trim().to_string())
+}
+
+fn parse_named_signatures(value: &Value) -> Result<Vec<NamedSignature>, String> {
+    let list = value
+        .as_array()
+        .ok_or_else(|| "signatures must be an array".to_string())?;
+    if list.len() > MAX_SIGNATURES {
+        return Err(format!(
+            "an account can keep at most {MAX_SIGNATURES} signatures"
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    list.iter()
+        .map(|item| {
+            let obj = item
+                .as_object()
+                .ok_or_else(|| "each signature must be an object".to_string())?;
+            let id = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if id.is_empty() || id.len() > MAX_SIGNATURE_ID {
+                return Err("each signature needs an id".to_string());
+            }
+            if !seen.insert(id.to_string()) {
+                return Err("signature ids must be unique".to_string());
+            }
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim();
+            if name.chars().count() > MAX_SIGNATURE_NAME {
+                return Err("signature name is too long".to_string());
+            }
+            Ok(NamedSignature {
+                id: id.to_string(),
+                name: name.to_string(),
+                html: checked_signature_html(obj.get("html"))?,
+            })
+        })
+        .collect()
 }
 
 // ---- Accounts ---------------------------------------------------------------
@@ -91,11 +255,104 @@ impl AccountSignature {
 /// when composing. Purely local — meron cannot check whether the provider will
 /// accept the address, and providers that authorize senders themselves (Gmail's
 /// "Send mail as") rewrite the `From` of anything they haven't verified.
+///
+/// `send_via` links the alias to another of the user's accounts: mail from the
+/// alias goes out through that account's SMTP server and credentials, while
+/// drafts, threading and the Sent copy stay with the account the alias belongs
+/// to. It is for a mailbox that receives forwarded mail for an address it
+/// cannot send as itself (an archive Gmail collecting `contact@` of a custom
+/// domain). Empty sends through the alias's own account.
+///
+/// `smtp` is the other way to do the same: a submission server of the alias's
+/// own, for an address that has no mailbox to add as an account (a forwarding
+/// service plus an SMTP relay). It takes precedence over `send_via`, and only
+/// [`set_alias_smtp`] changes it: its password sits in the secret store, and a
+/// list saved over the aliases must not be able to point it at another server.
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Alias {
     pub email: String,
     #[serde(default)]
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub send_via: String,
+    #[serde(
+        default,
+        deserialize_with = "lenient_pref",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub smtp: Option<AliasSmtp>,
+}
+
+/// An alias's own submission server. The password is not here: it is stored
+/// under [`alias_smtp_secret_key`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AliasSmtp {
+    pub host: String,
+    pub port: u16,
+    /// `tls` (implicit), `starttls`, or `none`.
+    #[serde(default)]
+    pub security: String,
+    /// The login; empty submits without authenticating.
+    #[serde(default)]
+    pub user: String,
+}
+
+impl AliasSmtp {
+    /// Trimmed, with an unknown security read as implicit TLS; `None` when it
+    /// names no server.
+    pub fn normalized(mut self) -> Option<Self> {
+        self.host = self.host.trim().trim_end_matches('.').to_string();
+        self.user = self.user.trim().to_string();
+        self.security = match self.security.trim().to_ascii_lowercase().as_str() {
+            "starttls" => "starttls",
+            "none" => "none",
+            _ => "tls",
+        }
+        .to_string();
+        if self.port == 0 {
+            self.port = if self.security == "tls" { 465 } else { 587 };
+        }
+        (!self.host.is_empty()).then_some(self)
+    }
+}
+
+/// How mail from one of an account's addresses is submitted, when not through
+/// the account's own server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AliasTransport {
+    /// Through another account's server and credentials.
+    Account(String),
+    /// Through the alias's own server.
+    Smtp(AliasSmtp),
+}
+
+/// Where the password of an alias's own SMTP server is stored, in the same
+/// secret store as account passwords. The prefix keeps it out of the account
+/// id namespace. The key names the server too (host, port, security and
+/// login), so a password is only ever found for the server it was saved for:
+/// the alias list is synced between devices, and a server set on another
+/// device must not be handed the password this one saved for the old server.
+pub fn alias_smtp_secret_key(account: &str, email: &str, smtp: &AliasSmtp) -> String {
+    use sha2::{Digest, Sha256};
+    let smtp = smtp.clone().normalized().unwrap_or_default();
+    let server = format!(
+        "{}\0{}\0{}\0{}",
+        smtp.host.to_lowercase(),
+        smtp.port,
+        smtp.security,
+        smtp.user
+    );
+    let digest: String = Sha256::digest(server.as_bytes())
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!(
+        "alias-smtp:{account}:{}:{digest}",
+        email.trim().to_lowercase()
+    )
 }
 
 /// Deserialize one pref leniently: a value serde cannot read into `T` — hand
@@ -140,6 +397,10 @@ struct AccountPrefs {
     /// RSS automatic sync interval in minutes; default 60.
     #[serde(deserialize_with = "lenient_pref")]
     rss_sync_interval_minutes: Option<u64>,
+    /// How many of the newest articles each feed keeps unless it sets its own
+    /// limit; unset or 0 keeps all. This device's alone, like the feeds' own.
+    #[serde(deserialize_with = "lenient_pref")]
+    rss_retention_limit: Option<u64>,
     /// Send-as identities (besides the primary address); default none.
     #[serde(deserialize_with = "lenient_pref")]
     aliases: Option<Vec<Alias>>,
@@ -202,26 +463,6 @@ impl AccountPrefs {
     /// Configured send-as aliases (never the primary address).
     fn aliases(&self) -> Vec<Alias> {
         self.aliases.clone().unwrap_or_default()
-    }
-
-    /// Aliases as a JSON array for the bridge `Account.aliases` field.
-    fn aliases_json(&self) -> serde_json::Value {
-        json!(self.aliases())
-    }
-
-    fn chat_wallpaper_json(&self) -> serde_json::Value {
-        json!(self.chat_wallpaper)
-    }
-
-    /// The signature override as JSON for the bridge; null means "follow the
-    /// app-wide signature".
-    fn signature_json(&self) -> serde_json::Value {
-        json!(self.signature)
-    }
-
-    /// The account colour for the bridge; null when unset or unreadable.
-    fn color_json(&self) -> serde_json::Value {
-        json!(self.color.as_deref().and_then(normalize_account_color))
     }
 }
 
@@ -493,9 +734,97 @@ pub fn set_account_pref_json(
     Ok(())
 }
 
+/// Replace an account's send-as aliases from a list a client sent: entries
+/// trimmed, blank and repeated addresses dropped, a link to the account itself
+/// cleared. Each alias keeps the SMTP server stored for its address, whatever
+/// the list says (see [`Alias::smtp`]). Returns the secret keys of the servers
+/// whose alias is gone, for the caller to delete from the secret store.
+pub fn replace_account_aliases(
+    conn: &Connection,
+    id: &str,
+    incoming: Vec<Alias>,
+) -> Result<Vec<String>> {
+    let stored = account_aliases(conn, id)?;
+    let stored_smtp = |email: &str| {
+        stored
+            .iter()
+            .find(|alias| alias.email.trim().eq_ignore_ascii_case(email))
+            .and_then(|alias| alias.smtp.clone())
+    };
+    let mut seen = std::collections::HashSet::new();
+    let aliases: Vec<Alias> = incoming
+        .into_iter()
+        .filter_map(|alias| {
+            let email = alias.email.trim().to_string();
+            if email.is_empty() || !seen.insert(email.to_lowercase()) {
+                return None;
+            }
+            let smtp = stored_smtp(&email);
+            let send_via = alias.send_via.trim();
+            let send_via = if smtp.is_some() || send_via == id {
+                String::new()
+            } else {
+                send_via.to_string()
+            };
+            Some(Alias {
+                name: alias.name.trim().to_string(),
+                email,
+                send_via,
+                smtp,
+            })
+        })
+        .collect();
+    set_account_aliases(conn, id, &aliases)?;
+    Ok(stored
+        .iter()
+        .filter(|alias| !seen.contains(&alias.email.trim().to_lowercase()))
+        .filter_map(|alias| {
+            let smtp = alias.smtp.as_ref()?;
+            Some(alias_smtp_secret_key(id, &alias.email, smtp))
+        })
+        .collect())
+}
+
+/// Give one of an account's aliases its own SMTP server, or take it away with
+/// `None`. Setting one drops the alias's `send_via`. False when the account
+/// has no such alias.
+pub fn set_alias_smtp(
+    conn: &Connection,
+    id: &str,
+    email: &str,
+    smtp: Option<AliasSmtp>,
+) -> Result<bool> {
+    let mut aliases = account_aliases(conn, id)?;
+    let Some(alias) = aliases
+        .iter_mut()
+        .find(|alias| alias.email.trim().eq_ignore_ascii_case(email.trim()))
+    else {
+        return Ok(false);
+    };
+    if smtp.is_some() {
+        alias.send_via.clear();
+    }
+    alias.smtp = smtp;
+    set_account_aliases(conn, id, &aliases)?;
+    Ok(true)
+}
+
+/// The secret keys of every alias SMTP server an account has, for removing the
+/// account.
+pub fn alias_smtp_secret_keys(conn: &Connection, id: &str) -> Vec<String> {
+    account_aliases(conn, id)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|alias| {
+            let smtp = alias.smtp.as_ref()?;
+            Some(alias_smtp_secret_key(id, &alias.email, smtp))
+        })
+        .collect()
+}
+
 /// Replace an account's send-as aliases (the whole list). Stored in the `prefs`
 /// JSON `aliases` key via `json_set`, leaving other prefs untouched. Entries are
-/// normalized by the caller (trimmed, blank emails dropped).
+/// normalized by the caller (see [`replace_account_aliases`]).
 pub fn set_account_aliases(conn: &Connection, id: &str, aliases: &[Alias]) -> Result<()> {
     conn.execute(
         "UPDATE accounts
@@ -504,6 +833,32 @@ pub fn set_account_aliases(conn: &Connection, id: &str, aliases: &[Alias]) -> Re
         params![id, json!(aliases).to_string(), now_unix()],
     )?;
     Ok(())
+}
+
+/// An account's stored signature choice, `None` when it follows the app-wide one.
+pub fn account_signature(conn: &Connection, id: &str) -> Result<Option<AccountSignature>> {
+    let prefs: Option<String> = conn
+        .query_row(
+            "SELECT prefs FROM accounts WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(prefs.and_then(|prefs| AccountPrefs::parse(&prefs).signature))
+}
+
+/// Set an account's signature from a bridge `signature` param, merged with the
+/// stored one (see [`AccountSignature::merged`]). Shared by every platform's
+/// `account.setSignature`.
+pub fn set_account_signature(
+    conn: &Connection,
+    id: &str,
+    value: Option<&Value>,
+) -> Result<(), String> {
+    let existing = account_signature(conn, id).map_err(|err| err.to_string())?;
+    let signature = AccountSignature::merged(value, existing.as_ref())?;
+    set_account_pref_json(conn, id, "signature", signature.map(|sig| json!(sig)))
+        .map_err(|err| err.to_string())
 }
 
 /// An account's configured send-as aliases, for validating/labelling an outgoing
@@ -592,6 +947,43 @@ pub fn resolve_send_from(
     }
 }
 
+/// How mail `id` sends from `from_addr` is submitted when not through `id`'s
+/// own server: the alias's own SMTP server, or the account its `send_via`
+/// names while that is another mail account that still exists. `None` sends
+/// through `id` itself.
+pub fn alias_transport(
+    conn: &Connection,
+    id: &str,
+    from_addr: &str,
+) -> Result<Option<AliasTransport>> {
+    let from = from_addr.trim().to_lowercase();
+    if from.is_empty() {
+        return Ok(None);
+    }
+    let Some(alias) = account_aliases(conn, id)?
+        .into_iter()
+        .find(|alias| alias.email.trim().to_lowercase() == from)
+    else {
+        return Ok(None);
+    };
+    if let Some(smtp) = alias.smtp.and_then(AliasSmtp::normalized) {
+        return Ok(Some(AliasTransport::Smtp(smtp)));
+    }
+    let via = alias.send_via.trim();
+    if via.is_empty() || via == id {
+        return Ok(None);
+    }
+    let exists = conn
+        .query_row(
+            "SELECT 1 FROM accounts WHERE id = ?1 AND engine = 'mail'",
+            params![via],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    Ok(exists.then(|| AliasTransport::Account(via.to_string())))
+}
+
 /// The account's own email addresses (primary + send-as aliases), lowercased, for
 /// detecting which cached messages were sent *by* this account.
 pub fn self_addrs(conn: &Connection, id: &str) -> std::collections::HashSet<String> {
@@ -624,20 +1016,53 @@ pub fn self_addrs(conn: &Connection, id: &str) -> std::collections::HashSet<Stri
 /// account's: mail addressed to two of the user's own addresses should not come
 /// back to either of them.
 pub fn all_self_addrs(conn: &Connection) -> std::collections::HashSet<String> {
+    self_addrs_except(conn, None)
+}
+
+/// The addresses of every account but `id` (primary + send-as aliases),
+/// lowercased: whose mail is another account's, even when `id` can send as the
+/// same address. Every address is another account's to the local account,
+/// which takes all of them on (and is read from the archive store, where it is
+/// the only account). `id`'s own primary address stays out even when another
+/// account can send as it: mail from it is still `id`'s own.
+pub fn other_self_addrs(conn: &Connection, id: &str) -> std::collections::HashSet<String> {
+    if super::is_local_account(id) {
+        return all_self_addrs(conn);
+    }
+    let mut addrs = self_addrs_except(conn, Some(id));
+    if let Ok(Some(email)) = conn
+        .query_row(
+            "SELECT email FROM accounts WHERE id = ?1",
+            params![id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map(Option::flatten)
+    {
+        addrs.remove(&email.trim().to_lowercase());
+    }
+    addrs
+}
+
+fn self_addrs_except(conn: &Connection, except: Option<&str>) -> std::collections::HashSet<String> {
     let mut addrs = std::collections::HashSet::new();
-    let Ok(mut stmt) = conn.prepare("SELECT email, prefs FROM accounts") else {
+    let Ok(mut stmt) = conn.prepare("SELECT id, email, prefs FROM accounts") else {
         return addrs;
     };
     let Ok(rows) = stmt.query_map([], |row| {
         Ok((
-            row.get::<_, Option<String>>(0)?,
+            row.get::<_, String>(0)?,
             row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
         ))
     }) else {
         return addrs;
     };
     for row in rows.flatten() {
-        let (email, prefs) = row;
+        let (id, email, prefs) = row;
+        if except == Some(id.as_str()) {
+            continue;
+        }
         let mut candidates = vec![email.unwrap_or_default()];
         if let Some(prefs) = prefs {
             candidates.extend(
@@ -696,6 +1121,23 @@ pub fn account_message_is_outgoing(
         return is_outgoing_by_sender(mine, from_addr, delivered);
     }
     is_outgoing(mine, folder, from_addr, delivered)
+}
+
+/// Whether `folder` is `account`'s Sent mailbox, where every message is one
+/// the account sent: by its SPECIAL-USE flag or, failing one, its name, so a
+/// localized Sent folder counts and a `Sent` the server flags as something
+/// else does not. A local folder's name is the user's own choice, never a
+/// server's Sent mailbox.
+pub fn in_sent_mailbox(conn: &Connection, account: &str, folder: &str) -> bool {
+    let role = super::folder_role(conn, account, folder)
+        .unwrap_or_else(|_| super::classify_folder_role(folder, None).to_string());
+    is_sent_mailbox_role(account, &role)
+}
+
+/// [`in_sent_mailbox`] for a folder whose role (see [`super::folder_role`]) is
+/// already known; the role already falls back to the folder's name.
+pub fn is_sent_mailbox_role(account: &str, role: &str) -> bool {
+    !super::is_local_account(account) && role == "sent"
 }
 
 fn is_outgoing_by_sender(
@@ -924,10 +1366,99 @@ pub fn load_account(conn: &Connection, id: &str) -> Result<Option<Creds>> {
     Ok(config.as_deref().map(config_to_creds))
 }
 
-/// All accounts (mail + rss) as bridge-shaped JSON for `account.list`. Field
-/// names match the desktop bridge's `Account` struct so the UI consumes them
-/// directly.
-pub fn list_accounts(conn: &Connection) -> Result<Vec<serde_json::Value>> {
+/// An account as every frontend receives it from `account.list`. Mail, RSS
+/// and Local Folders accounts share it; the fields one kind has no use for are
+/// left out (or null, for the ones mail accounts may leave unset). Its
+/// TypeScript, Kotlin and Go twins are generated from it
+/// (scripts/protocol/generate.ts).
+#[derive(Clone, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Account {
+    pub id: String,
+    pub email: String,
+    pub display_name: String,
+    /// The From name; empty uses `display_name`.
+    pub sender_name: String,
+    pub avatar_url: String,
+    pub provider: String,
+    /// `meron_mail` for a mail account.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    /// `password`, `gmail_oauth`, `outlook_oauth`, `rss` or `local`.
+    pub auth_type: String,
+    /// The IMAP/SMTP login, which is not always the address: editors that
+    /// resend the account must keep it rather than assume the address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub tls: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub starttls: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smtp_tls: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smtp_starttls: Option<bool>,
+    /// Whether remote (URL-based) images in its messages load.
+    pub load_remote_images: bool,
+    /// Whether its inbox folds into the unified inbox.
+    pub included_in_unified: bool,
+    /// Whether its new-mail notifications are suppressed.
+    pub muted: bool,
+    /// Whether automatic checking for new messages is paused.
+    pub paused: bool,
+    /// Whether conversations prefer a message's original HTML.
+    pub conversation_html: bool,
+    /// Whether Meron uploads a Sent copy after sending; null uses the
+    /// provider's default.
+    pub save_sent_copy: Option<bool>,
+    /// Its conversation background; null uses Meron's default pattern.
+    pub chat_wallpaper: Option<ChatWallpaper>,
+    /// Its colour (`#rrggbb`), marking its rows in lists that mix accounts.
+    pub color: Option<String>,
+    /// Whether it was received from another device through device sync.
+    pub from_sync: bool,
+    pub sort_order: i64,
+    /// How often an RSS account syncs, in minutes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rss_sync_interval_minutes: Option<u32>,
+    /// How many articles each feed of an RSS account keeps unless it sets its
+    /// own limit; 0 keeps all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rss_retention_limit: Option<u32>,
+    /// The synced calendar its accepted invitations go in: empty for this
+    /// device, null to follow the app-wide choice.
+    pub invite_calendar: Option<String>,
+    /// Send-as addresses besides `email`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<Alias>,
+    /// Its signature override; null follows the app-wide signature.
+    pub signature: Option<AccountSignature>,
+    /// How it proxies its connections.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<crate::proxy::AccountProxy>,
+    /// The server certificates it accepted, when they cannot be validated
+    /// normally.
+    pub cert_pin: Option<String>,
+    pub smtp_cert_pin: Option<String>,
+    /// Whether its stored password or token is missing, so it has to sign in
+    /// again. Set by `account.list`, for mail accounts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_reconnect: Option<bool>,
+}
+
+/// The answer to `account.list`.
+#[derive(Clone, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AccountList {
+    pub accounts: Vec<Account>,
+}
+
+/// All accounts (mail, RSS and Local Folders) for `account.list`, in their
+/// sort order.
+pub fn list_account_records(conn: &Connection) -> Result<Vec<Account>> {
     let mut stmt = conn.prepare(
         "SELECT a.id, a.engine, a.provider, a.email, a.display_name, a.avatar_url, a.config, a.prefs, a.sort_order, a.sender_name,
                 sra.account IS NOT NULL AS from_sync
@@ -979,110 +1510,111 @@ pub fn list_accounts(conn: &Connection) -> Result<Vec<serde_json::Value>> {
         // Defaults resolved here (by engine) until the user sets an explicit value:
         // RSS images are content (on), email images are a tracking vector (off).
         let p = AccountPrefs::parse(&prefs);
-        let load_remote_images = p.images_enabled(&engine);
-        let included_in_unified = p.in_unified();
-        let muted = p.is_muted();
-        let paused = p.is_paused();
-        let conversation_html = p.conversation_html();
-        let save_sent_copy = p.save_sent_copy();
-        let rss_sync_interval_minutes = p.rss_sync_interval_minutes();
-        let chat_wallpaper = p.chat_wallpaper_json();
-        let color = p.color_json();
-        if engine == "local" {
-            out.push(json!({
-                "id": id,
-                "email": "",
-                "display_name": display_name,
-                "sender_name": "",
-                "avatar_url": avatar_url,
-                "provider": "local",
-                "auth_type": "local",
-                "imap_host": "",
-                "imap_port": 0,
-                "smtp_host": "",
-                "smtp_port": 0,
-                "tls": false,
-                "load_remote_images": load_remote_images,
+        let common = Account {
+            id: id.clone(),
+            email: String::new(),
+            display_name,
+            sender_name: String::new(),
+            avatar_url,
+            provider: String::new(),
+            engine: None,
+            auth_type: String::new(),
+            username: None,
+            imap_host: String::new(),
+            imap_port: 0,
+            smtp_host: String::new(),
+            smtp_port: 0,
+            tls: false,
+            starttls: None,
+            smtp_tls: None,
+            smtp_starttls: None,
+            load_remote_images: p.images_enabled(&engine),
+            included_in_unified: p.in_unified(),
+            muted: p.is_muted(),
+            paused: p.is_paused(),
+            conversation_html: p.conversation_html(),
+            save_sent_copy: p.save_sent_copy(),
+            chat_wallpaper: p.chat_wallpaper.clone(),
+            color: p.color.as_deref().and_then(normalize_account_color),
+            from_sync,
+            sort_order,
+            rss_sync_interval_minutes: None,
+            rss_retention_limit: None,
+            invite_calendar: None,
+            aliases: Vec::new(),
+            signature: None,
+            proxy: None,
+            cert_pin: None,
+            smtp_cert_pin: None,
+            needs_reconnect: None,
+        };
+        out.push(match engine.as_str() {
+            "local" => Account {
+                provider: "local".to_string(),
+                auth_type: "local".to_string(),
                 // Local folders have no inbox to merge into the unified view.
-                "included_in_unified": false,
-                "muted": false,
-                "paused": false,
-                "conversation_html": conversation_html,
-                "save_sent_copy": false,
-                "chat_wallpaper": chat_wallpaper,
-                "color": color,
-                "from_sync": false,
-                "sort_order": sort_order,
-            }));
-        } else if engine == "rss" {
-            out.push(json!({
-                "id": id,
-                "email": format!("{id}.local"),
-                "display_name": display_name,
-                "sender_name": sender_name,
-                "avatar_url": avatar_url,
-                "provider": "rss",
-                "auth_type": "rss",
-                "imap_host": "",
-                "imap_port": 0,
-                "smtp_host": "",
-                "smtp_port": 0,
-                "tls": false,
-                "load_remote_images": load_remote_images,
-                "included_in_unified": included_in_unified,
-                "muted": muted,
-                "paused": paused,
-                "conversation_html": conversation_html,
-                "save_sent_copy": save_sent_copy,
-                "chat_wallpaper": chat_wallpaper,
-                "color": color,
-                "from_sync": from_sync,
-                "rss_sync_interval_minutes": rss_sync_interval_minutes,
-                "sort_order": sort_order,
-            }));
-        } else {
-            let c = config_to_creds(&config);
-            out.push(json!({
-                "id": id,
-                "email": if email.is_empty() { c.user.clone() } else { email },
-                "display_name": display_name,
-                "sender_name": sender_name,
-                "avatar_url": avatar_url,
-                "provider": provider,
-                "engine": "meron_mail",
-                "auth_type": c.auth_type,
-                // The login name, which is not always the address: editors that
-                // resend the account must preserve it rather than assume email.
-                "username": c.user,
-                "imap_host": c.host,
-                "imap_port": c.port,
-                "smtp_host": c.smtp_host,
-                "smtp_port": c.smtp_port,
-                "tls": c.tls,
-                "starttls": c.starttls,
-                "smtp_tls": c.smtp_tls,
-                "smtp_starttls": c.smtp_starttls,
-                "load_remote_images": load_remote_images,
-                "included_in_unified": included_in_unified,
-                "muted": muted,
-                "paused": paused,
-                "conversation_html": conversation_html,
-                "save_sent_copy": save_sent_copy,
-                "chat_wallpaper": chat_wallpaper,
-                "color": color,
-                "from_sync": from_sync,
-                "sort_order": sort_order,
-                // Null follows the app-wide calendar for invitations.
-                "invite_calendar": p.invite_calendar,
-                "aliases": p.aliases_json(),
-                "signature": p.signature_json(),
-                "proxy": c.proxy.to_json(),
-                "cert_pin": c.cert_pin,
-                "smtp_cert_pin": c.smtp_cert_pin,
-            }));
-        }
+                included_in_unified: false,
+                muted: false,
+                paused: false,
+                save_sent_copy: Some(false),
+                from_sync: false,
+                ..common
+            },
+            "rss" => Account {
+                email: format!("{id}.local"),
+                sender_name,
+                provider: "rss".to_string(),
+                auth_type: "rss".to_string(),
+                // The setters keep both within u32.
+                rss_sync_interval_minutes: Some(
+                    u32::try_from(p.rss_sync_interval_minutes()).unwrap_or(u32::MAX),
+                ),
+                rss_retention_limit: Some(
+                    u32::try_from(p.rss_retention_limit.unwrap_or(0)).unwrap_or(u32::MAX),
+                ),
+                ..common
+            },
+            _ => {
+                let c = config_to_creds(&config);
+                Account {
+                    email: if email.is_empty() {
+                        c.user.clone()
+                    } else {
+                        email
+                    },
+                    sender_name,
+                    provider,
+                    engine: Some("meron_mail".to_string()),
+                    auth_type: c.auth_type,
+                    username: Some(c.user),
+                    imap_host: c.host,
+                    imap_port: c.port,
+                    smtp_host: c.smtp_host,
+                    smtp_port: c.smtp_port,
+                    tls: c.tls,
+                    starttls: Some(c.starttls),
+                    smtp_tls: Some(c.smtp_tls),
+                    smtp_starttls: Some(c.smtp_starttls),
+                    invite_calendar: p.invite_calendar.clone(),
+                    aliases: p.aliases(),
+                    signature: p.signature.clone(),
+                    proxy: Some(c.proxy.to_wire()),
+                    cert_pin: c.cert_pin,
+                    smtp_cert_pin: c.smtp_cert_pin,
+                    ..common
+                }
+            }
+        });
     }
     Ok(out)
+}
+
+/// [`list_account_records`] as JSON, for the callers that read a field or two.
+pub fn list_accounts(conn: &Connection) -> Result<Vec<serde_json::Value>> {
+    Ok(list_account_records(conn)?
+        .into_iter()
+        .map(|account| serde_json::to_value(account).unwrap_or_default())
+        .collect())
 }
 
 pub fn reorder_accounts(conn: &Connection, ids: &[String]) -> Result<()> {

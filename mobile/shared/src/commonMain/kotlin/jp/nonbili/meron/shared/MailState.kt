@@ -1,5 +1,6 @@
 package jp.nonbili.meron.shared
 
+import jp.nonbili.meron.shared.protocol.MessageReply
 import kotlin.random.Random
 
 data class AccountSummary(
@@ -32,6 +33,8 @@ data class AccountSummary(
      *  this device, null to follow the app-wide choice. */
     val inviteCalendar: String? = null,
     val rssSyncIntervalMinutes: Int = 60,
+    /** How many articles each feed keeps unless it sets its own; 0 keeps all. */
+    val rssRetentionLimit: Long = 0,
     val aliases: List<AccountAlias> = emptyList(),
     val chatWallpaperKind: String = "",
     val chatWallpaperPresetId: String = "",
@@ -84,6 +87,8 @@ data class ProxySpec(
 data class AccountAlias(
     val email: String,
     val name: String = "",
+    /** Another account whose server sends mail from this alias; set on desktop. */
+    val sendVia: String = "",
 )
 
 data class ContactSuggestion(
@@ -149,6 +154,8 @@ data class ThreadSummary(
     val dateEpochSeconds: Long = 0,
     val feedUrl: String = "",
     val threadId: String = "",
+    /** An RSS account's "All" card: every feed's items as one thread. */
+    val allFeeds: Boolean = false,
 )
 
 data class StarredItemSummary(
@@ -188,10 +195,7 @@ data class ThreadMediaItem(
     val galleryIndex: Int? = null,
 )
 
-data class StorageUsage(
-    val cacheBytes: Long = 0,
-    val dbBytes: Long = 0,
-)
+typealias StorageUsage = jp.nonbili.meron.shared.protocol.StorageUsage
 
 // One release in the in-app changelog (the GitHub releases atom feed, filtered
 // by the core to the mobile `android/v*` tags).
@@ -333,20 +337,6 @@ data class ReplyRecipients(
     val cc: String,
 )
 
-/** Both reply forms of one message, as the core decided them (see
- * meron-core/src/reply.rs): `to`/`cc` for a plain reply, `allTo`/`allCc` for
- * reply-all, whether reply-all reaches anyone the plain reply does not, and
- * whether a reply reaches anyone at all (false for no-reply and bounce
- * addresses, which quick replies pass over). */
-data class MessageReply(
-    val to: String = "",
-    val cc: String = "",
-    val allTo: String = "",
-    val allCc: String = "",
-    val allAddsRecipients: Boolean = false,
-    val acceptsReplies: Boolean = true,
-)
-
 /** One attendee of a calendar invitation; [partstat] is the lowercase
  * PARTSTAT (`needs-action`, `accepted`, `tentative`, `declined`, …). */
 data class InviteAttendee(
@@ -437,6 +427,16 @@ data class MailUiState(
 fun accountSummaryIsRss(account: AccountSummary): Boolean = account.engine == "rss" || account.provider == "rss" || account.authType == "rss"
 
 fun threadIdIsRss(threadId: String): Boolean = threadId.contains("#rss#")
+
+private val allFeedsThreadId = Regex("#rss#all(\\.[A-Za-z0-9_-]+)?$")
+
+/** An RSS account's "All" card (`<account>#rss#all`), or one of its folders'
+ *  (`<account>#rss#all.<folder, base64url>`): every feed's items as one
+ *  timeline. It is no feed, so feed actions (rename, move, remove) stay off it. */
+fun threadIdIsAllFeeds(threadId: String): Boolean = allFeedsThreadId.containsMatchIn(threadId)
+
+/** The core names the "All" card in English; give it the app's [label]. */
+fun List<ThreadSummary>.withAllFeedsLabel(label: String): List<ThreadSummary> = if (none { it.allFeeds }) this else map { if (it.allFeeds) it.copy(subject = label, sender = label) else it }
 
 /** Whether an account id names an RSS account. Core mints them as "rss-<uuid>"
  *  and the desktop bridge routes on the same prefix. Unlike

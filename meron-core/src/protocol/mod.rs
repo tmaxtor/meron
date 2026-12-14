@@ -16,19 +16,23 @@ mod calendar;
 mod feeds;
 mod helpers;
 mod mail;
+mod mail_check;
 mod media;
 mod oauth;
 mod prefs;
+mod scheduled;
 mod services;
 mod tasks;
 
 pub(crate) use accounts::*;
+pub use accounts::{DiscoveredMailSettings, autodiscover_account};
 pub(crate) use backup::*;
 pub(crate) use calendar::*;
 pub(crate) use feeds::*;
 pub(crate) use helpers::*;
 pub use mail::messages_still_unread;
 pub(crate) use mail::*;
+pub use media::StorageUsage;
 pub(crate) use media::*;
 pub(crate) use oauth::*;
 pub(crate) use prefs::*;
@@ -65,8 +69,9 @@ pub fn ping_response() -> Value {
 pub fn dispatch_protocol_request(req: &Request) -> Result<Value, String> {
     match req.method.as_str() {
         "ping" => Ok(ping_response()),
+        "app.constants" => Ok(crate::app::constants().clone()),
         "account.list" => Ok(json!({ "accounts": [] })),
-        "account.autodiscover" => autodiscover_mobile_account(&req.params),
+        "account.autodiscover" => autodiscover_account(&req.params),
         "oauth.authorizeUrl" => mobile_oauth_authorize_url(&req.params),
         "oauth.configure" => configure_mobile_oauth(&req.params),
         "oauth.exchangeCode" => exchange_mobile_service_code(&req.params),
@@ -90,6 +95,7 @@ pub fn dispatch_protocol_request(req: &Request) -> Result<Value, String> {
         "account.setSaveSentCopy" => Ok(json!({ "ok": true })),
         "account.setInviteCalendar" => Ok(json!({ "ok": true })),
         "account.setRSSSyncInterval" => Ok(json!({ "ok": true })),
+        "account.setRSSRetention" => Ok(json!({ "ok": true, "removed": 0 })),
         "account.setAliases" => Ok(json!({ "ok": true })),
         "account.setProxy" => Ok(json!({ "ok": true })),
         "app.prefsGet" => Ok(json!({ "prefs": {} })),
@@ -101,14 +107,14 @@ pub fn dispatch_protocol_request(req: &Request) -> Result<Value, String> {
         "contacts.threads" | "mail.contactThreads" => {
             Ok(json!({ "threads": [], "next_cursor": null }))
         }
+        "feed.settings" => Ok(json!(rss::FeedSettings::default())),
         "feed.add" | "rss.addFeed" => Ok(json!({ "ok": true })),
         "feed.remove" | "rss.removeFeed" => Ok(json!({ "ok": true })),
         "feed.move" | "rss.moveFeed" => Ok(json!({ "ok": true, "moved": 0 })),
         "feed.rename" | "rss.renameFeed" => Ok(json!({ "ok": true, "title": "" })),
-        "backup.export" => Ok(json!({ "backup": "" })),
-        "backup.import" => {
-            Ok(json!({ "accounts": 0, "skipped": 0, "feeds": 0, "settings": 0, "secrets": 0 }))
-        }
+        "feed.setFolder" | "rss.setFeedFolder" => Ok(json!({ "ok": true, "folder": "" })),
+        "backup.export" => Ok(json!(crate::backup::BackupExport::document(String::new()))),
+        "backup.import" => Ok(json!(crate::backup::ImportSummary::default())),
         "rss.exportOpml" => Ok(json!({ "opml": "" })),
         "rss.importOpml" => Ok(json!({ "imported": 0 })),
         "mail.folderList" => Ok(json!({ "folders": [] })),
@@ -119,9 +125,9 @@ pub fn dispatch_protocol_request(req: &Request) -> Result<Value, String> {
         "mail.threadList" => Ok(json!({ "threads": [] })),
         "mail.threadRead" => Ok(json!({ "messages": [] })),
         "mail.attachmentRead" | "mail.readAttachment" => Ok(json!({ "data": "" })),
-        "storage.usage" => Ok(json!({ "cacheBytes": 0, "dbBytes": 0 })),
-        "storage.clearCache" => Ok(json!({ "cacheBytes": 0, "dbBytes": 0 })),
-        "mail.starredItems" => Ok(json!({ "items": [] })),
+        "storage.usage" => Ok(json!(StorageUsage::default())),
+        "storage.clearCache" => Ok(json!(StorageUsage::default())),
+        "mail.starredItems" => Ok(json!(crate::mail_model::StarredPage::default())),
         "mail.allocateIdentity" => Ok(json!({ "message_id": "" })),
         "mail.send" => Ok(json!({ "ok": true })),
         "invite.respond" => Ok(json!({ "ok": true })),
@@ -138,20 +144,20 @@ pub fn dispatch_protocol_request(req: &Request) -> Result<Value, String> {
         "mail.setTags" => Ok(json!({ "ok": true })),
         "mail.tagList" => Ok(json!({ "tags": [] })),
         "mail.replaceTag" => Ok(json!({ "ok": true, "rules": [], "queries": [] })),
-        "mail.rules" | "mail.setRules" => Ok(json!({ "rules": [] })),
+        "mail.rules" | "mail.setRules" => Ok(json!(store::RuleList::default())),
         "mail.parseRule" => {
             let source = req_str(&req.params, "source")?;
             let rule = store::parse_rule_source(&source).map_err(|err| err.to_string())?;
-            Ok(json!({ "rules": [rule] }))
+            Ok(json!(store::RuleList::new(vec![rule])))
         }
         "mail.ruleSource" => {
             let rule = serde_json::from_value(req.params.get("rule").cloned().unwrap_or_default())
                 .map_err(|err| err.to_string())?;
             let source = store::rule_source(&rule).map_err(|err| err.to_string())?;
-            Ok(json!({ "source": source }))
+            Ok(json!(store::RuleSource { source }))
         }
-        "mail.ruleMatches" | "mail.runRule" => Ok(json!({ "count": 0 })),
-        "mail.ruleStatus" => Ok(json!({ "log": [], "running": {} })),
+        "mail.ruleMatches" | "mail.runRule" => Ok(json!(store::RuleCount::default())),
+        "mail.ruleStatus" => Ok(json!(store::RuleStatus::default())),
         "mail.stopRule" => Ok(json!({ "ok": true })),
         "rss.thread" => Ok(json!({ "messages": [] })),
         "rss.markRead" => Ok(json!({ "ok": true })),
@@ -202,7 +208,7 @@ pub fn dispatch_mobile_protocol_request(req: &Request, data_dir: &str) -> Result
         "account.addPassword" => add_mobile_password_account(data_dir, &req.params),
         "account.probeCert" => probe_mobile_cert(&req.params),
         "account.setCertPin" => set_mobile_account_cert_pin(data_dir, &req.params),
-        "account.autodiscover" => autodiscover_mobile_account(&req.params),
+        "account.autodiscover" => autodiscover_account(&req.params),
         "oauth.authorizeUrl" => mobile_oauth_authorize_url(&req.params),
         "oauth.configure" => configure_mobile_oauth(&req.params),
         "oauth.exchangeCode" => exchange_mobile_service_code(&req.params),
@@ -235,6 +241,7 @@ pub fn dispatch_mobile_protocol_request(req: &Request, data_dir: &str) -> Result
         "account.setSaveSentCopy" => set_mobile_account_save_sent_copy(data_dir, &req.params),
         "account.setInviteCalendar" => set_mobile_account_invite_calendar(data_dir, &req.params),
         "account.setRSSSyncInterval" => set_mobile_account_rss_sync_interval(data_dir, &req.params),
+        "account.setRSSRetention" => set_mobile_account_rss_retention(data_dir, &req.params),
         "account.setAliases" => set_mobile_account_aliases(data_dir, &req.params),
         "account.setProxy" => set_mobile_account_proxy(data_dir, &req.params),
         "app.prefsGet" => get_mobile_prefs(data_dir, &req.params),
@@ -246,12 +253,16 @@ pub fn dispatch_mobile_protocol_request(req: &Request, data_dir: &str) -> Result
             suggest_mobile_contacts(data_dir, &req.params)
         }
         "contacts.threads" | "mail.contactThreads" => {
-            list_mobile_contact_threads(data_dir, &req.params)
+            list_mobile_contact_threads(data_dir, &req.params).map(crate::thread_list::typed_page)
         }
+        "feed.settings" => with_mobile_db(data_dir, |conn| {
+            rss::feed_settings(&conn, &req.params).map_err(|err| format!("{err:#}"))
+        }),
         "feed.add" | "rss.addFeed" => add_mobile_rss_feed(data_dir, &req.params),
         "feed.remove" | "rss.removeFeed" => remove_mobile_rss_feed(data_dir, &req.params),
         "feed.move" | "rss.moveFeed" => move_mobile_rss_feed(data_dir, &req.params),
         "feed.rename" | "rss.renameFeed" => rename_mobile_rss_feed(data_dir, &req.params),
+        "feed.setFolder" | "rss.setFeedFolder" => set_mobile_rss_feed_folder(data_dir, &req.params),
         "backup.export" => export_mobile_backup(data_dir, &req.params),
         "backup.import" => import_mobile_backup(data_dir, &req.params),
         "rss.exportOpml" => export_mobile_opml(data_dir, &req.params),
@@ -261,7 +272,9 @@ pub fn dispatch_mobile_protocol_request(req: &Request, data_dir: &str) -> Result
         "mail.folderDelete" => delete_mobile_folder(data_dir, &req.params),
         "mail.folderRename" => rename_mobile_folder(data_dir, &req.params),
         "mail.folderSetNotify" => set_mobile_folder_notify(data_dir, &req.params),
-        "mail.threadList" => list_mobile_threads(data_dir, &req.params),
+        "mail.threadList" => {
+            list_mobile_threads(data_dir, &req.params).map(crate::thread_list::typed_page)
+        }
         "mail.threadRead" => read_mobile_thread(data_dir, &req.params),
         "mail.messageSource" => read_mobile_message_source(data_dir, &req.params),
         "mail.attachmentRead" | "mail.readAttachment" => {
@@ -286,6 +299,15 @@ pub fn dispatch_mobile_protocol_request(req: &Request, data_dir: &str) -> Result
         }
         "mail.sync" | "messages.sync" => sync_mobile_mail(data_dir, &req.params),
         "mail.send" => send_mobile_message(data_dir, &req.params),
+        "scheduled.create"
+        | "scheduled.list"
+        | "scheduled.read"
+        | "scheduled.reschedule"
+        | "scheduled.sendNow"
+        | "scheduled.cancel"
+        | "scheduled.dismiss"
+        | "scheduled.next"
+        | "scheduled.run" => scheduled::dispatch(data_dir, &req.method, &req.params),
         "invite.respond" => respond_mobile_invite(data_dir, &req.params),
         "mail.saveDraft" => save_mobile_draft(data_dir, &req.params),
         "mail.discardDraft" => discard_mobile_draft(data_dir, &req.params),

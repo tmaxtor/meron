@@ -110,6 +110,7 @@ import androidx.navigation.compose.rememberNavController
 import jp.nonbili.meron.shared.AccountSummary
 import jp.nonbili.meron.shared.FolderSummary
 import jp.nonbili.meron.shared.ProxySpec
+import jp.nonbili.meron.shared.QuietRange
 import jp.nonbili.meron.shared.SignatureSpec
 import jp.nonbili.meron.shared.StorageUsage
 import jp.nonbili.meron.shared.accountSummaryIsRss
@@ -237,6 +238,7 @@ internal fun SettingsScreen(
     inviteCalendars: List<SyncedCalendar>,
     appInviteCalendar: String,
     onSaveAccountInviteCalendar: (AccountSummary, String?) -> Unit,
+    onSaveAccountRssRetention: (AccountSummary, Long) -> Unit = { _, _ -> },
     onSaveAccountProxy: (AccountSummary, ProxySpec) -> Unit,
     onSaveAccountServerSettings: (AccountSummary, ServerSettingsDraft) -> Unit,
     foldersByAccount: Map<String, List<FolderSummary>>,
@@ -251,6 +253,8 @@ internal fun SettingsScreen(
     onToggleLiveMailPush: () -> Unit,
     notificationActions: Set<String>,
     onToggleNotificationAction: (String) -> Unit,
+    quietHours: List<QuietRange>?,
+    onSaveQuietHours: (List<QuietRange>) -> Unit,
     backgroundSyncEnabled: Boolean,
     onToggleBackgroundSync: () -> Unit,
     onRefreshBackground: () -> Unit,
@@ -444,6 +448,8 @@ internal fun SettingsScreen(
                     onToggleLiveMailPush = onToggleLiveMailPush,
                     notificationActions = notificationActions,
                     onToggleNotificationAction = onToggleNotificationAction,
+                    quietHours = quietHours,
+                    onSaveQuietHours = onSaveQuietHours,
                     backgroundSyncEnabled = backgroundSyncEnabled,
                     onToggleBackgroundSync = onToggleBackgroundSync,
                     onRefreshBackground = onRefreshBackground,
@@ -606,6 +612,7 @@ internal fun SettingsScreen(
                         inviteCalendars = inviteCalendars,
                         appInviteCalendar = appInviteCalendar,
                         onSaveInviteCalendar = { calendar -> onSaveAccountInviteCalendar(account, calendar) },
+                        onSaveRssRetention = { limit -> onSaveAccountRssRetention(account, limit) },
                         onPickAvatar = { onPickAccountAvatar(account) },
                         onOpenWallpaper = { settingsNavController.navigate(SettingsRoutes.AccountWallpaper) },
                         onMoveUp = { onMoveAccountUp(account) },
@@ -998,6 +1005,8 @@ internal fun SettingsGeneralPage(
     onToggleLiveMailPush: () -> Unit,
     notificationActions: Set<String>,
     onToggleNotificationAction: (String) -> Unit,
+    quietHours: List<QuietRange>?,
+    onSaveQuietHours: (List<QuietRange>) -> Unit,
     backgroundSyncEnabled: Boolean,
     onToggleBackgroundSync: () -> Unit,
     onRefreshBackground: () -> Unit,
@@ -1206,6 +1215,8 @@ internal fun SettingsGeneralPage(
                 )
             }
         }
+        // Null until the stored ranges are read.
+        quietHours?.let { quietHoursItems(it, onSaveQuietHours) }
         if (notificationsNeedPermission) {
             item {
                 SettingsRow(

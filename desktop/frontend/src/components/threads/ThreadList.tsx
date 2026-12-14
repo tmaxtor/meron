@@ -1,11 +1,18 @@
 import { useEffect, useRef, useState } from 'react'
 import type { CSSProperties, DragEvent, PointerEventHandler } from 'react'
 import { Plus, SquarePen, MoreHorizontal, Loader2 } from 'lucide-react'
+import { ScheduledMailButton } from '../scheduled/ScheduledMail'
 import { useValue } from '@legendapp/state/react'
 import { useTranslation } from '../../lib/i18n'
 import { openAddFeed, RSS_FEED_DRAG_TYPE } from '../../states/feeds'
-import { openComposeTab, openThreadTab, openMessageTab, openDraftConversationOrCompose } from '../../states/compose'
-import { compose$ } from '../../states/composeState'
+import {
+  keepThread,
+  openComposeTab,
+  openThreadTab,
+  openMessageTab,
+  openDraftConversationOrCompose,
+  showPickedThread,
+} from '../../states/compose'
 import { accounts$, isLocalAccountId, isSendableAccount } from '../../states/accounts'
 import {
   clearBulkSelection,
@@ -155,8 +162,8 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
     isStarredView || isRSSAccount || selectedAccount === 'unified'
       ? null
       : emptiableFolder(folders.find((folder) => folder.id === selectedFolder))
-  // Any single mail account (or local folders) can gain a folder.
-  const canCreateFolder = !isStarredView && !isRSSAccount && selectedAccount !== 'unified' && !!activeAccount
+  // Any single mail or feed account (or local folders) can gain a folder.
+  const canCreateFolder = !isStarredView && selectedAccount !== 'unified' && !!activeAccount
   // Opens the new folder, unless the view moved on while a slow server made
   // it: its id means nothing in another account, and the user went elsewhere.
   const createAndOpenFolder = async () => {
@@ -168,9 +175,10 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
   }
   const selectedFolderRow = folders.find((folder) => folder.id === selectedFolder)
   // Non-null only in an ordinary folder of a single account, the only kind the
-  // server lets us delete. The same rule gates renaming it.
+  // server lets us delete. The same rule gates renaming it. A feed folder is
+  // one too: deleting it leaves its feeds in no folder.
   const deletableTarget =
-    isStarredView || isRSSAccount || selectedAccount === 'unified' ? null : deletableFolder(selectedFolderRow, folders)
+    isStarredView || selectedAccount === 'unified' ? null : deletableFolder(selectedFolderRow, folders)
   // A whole-folder export needs one real mailbox to list on the server. The
   // folder row only supplies a name: the inbox is selected as "inbox" whatever
   // the server calls it, and the list may not have loaded yet.
@@ -206,9 +214,13 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
   const feedRowsDraggable = !isStarredView && isRSSAccount
   // The folder switcher needs a folder list to offer. That is an account's real
   // folders, or — in the unified view — the synthetic per-role list, where each
-  // entry means "every account's own Sent/Archive/…". An RSS account has no
-  // folders at all: its "inbox" is the whole feed set.
-  const showFolderSwitcher = !isRSSAccount && !!selectedFolder && (selectedAccount === 'unified' || !!activeAccount)
+  // entry means "every account's own Sent/Archive/…". An RSS account's "inbox"
+  // is the whole feed set, so it is offered only once feeds are filed in
+  // folders.
+  const showFolderSwitcher =
+    !!selectedFolder &&
+    (selectedAccount === 'unified' || !!activeAccount) &&
+    (!isRSSAccount || folders.length > 1 || selectedFolder !== 'inbox')
   // Empty-state copy, which the folder switcher made it possible to land on for
   // any folder: "your inbox is empty" only holds in the inbox, and neither
   // wording holds while a search or filter is hiding the threads that are there.
@@ -391,6 +403,7 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
                   onClick={() => ui$.setupOpen.set(true)}
                 />
                 {/* Compose remains in the header when the side navigation is hidden. */}
+                <ScheduledMailButton className="min-[769px]:hidden" />
                 {hasSendableAccount && !isStarredView && !isRSSAccount && (
                   <IconButton
                     icon={SquarePen}
@@ -409,7 +422,7 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
                     label={t('feeds.actions.addToAccount')}
                     size="md"
                     radius="lg"
-                    onClick={() => openAddFeed(selectedAccount)}
+                    onClick={() => openAddFeed(selectedAccount, selectedFolder)}
                   />
                 )}
                 {/* Filter + mark-all-read overflow menu (shared with kanban columns).
@@ -448,7 +461,7 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
                     }
                     onNewFolder={canCreateFolder ? () => void createAndOpenFolder() : undefined}
                     onRenameFolder={
-                      deletableTarget && selectedFolderRow
+                      selectedFolderRow && !isStarredView && !!deletableFolder(selectedFolderRow, folders)
                         ? () => void renameFolder(selectedAccount, selectedFolderRow)
                         : undefined
                     }
@@ -508,7 +521,7 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
       {/* Thread List Items */}
       <div
         ref={scrollerRef}
-        className="flex-1 overflow-y-auto flex flex-col gap-0.5 p-1.5"
+        className="flex flex-1 flex-col overflow-y-auto"
         onScroll={(event) => {
           if (!canLoadMore || threadsLoadingMore) return
           const el = event.currentTarget
@@ -550,6 +563,7 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
                 <ThreadListItem
                   key={thread.id}
                   thread={thread}
+                  className="border-b border-border/40"
                   active={thread.thread_id === selectedThread}
                   badgeAccount={
                     isStarredView || selectedAccount === 'unified'
@@ -567,7 +581,7 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
                   )}
                   contextMenuOpen={threadMenu.isOpen(thread)}
                   rootRef={thread.thread_id === selectedThread ? selectedItemRef : undefined}
-                  draggable={feedRowsDraggable}
+                  draggable={feedRowsDraggable && !thread.all_feeds}
                   onDragStart={(event) => startFeedDrag(event, thread)}
                   bulkSelectable={desktopBulk && bulkInThisList}
                   bulkSelected={!!bulkSelection[bulkItem.key]}
@@ -613,17 +627,15 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
                         return
                       }
                     }
-                    // Leave any open compose/reader/thread tab first so the
-                    // selectedThread retarget is recorded as the Current tab's
-                    // thread (conversationThread) rather than skipped.
-                    compose$.activeTab.set('')
-                    ui$.selectedThread.set(thread.thread_id)
-                    ui$.mobilePane.set('conversation')
+                    showPickedThread(thread.thread_id)
                   }}
-                  onOpenInNewTab={() => {
+                  onKeep={() => {
                     // A draft's first click already resumed it in the composer.
                     if (bulkInThisList || isDraftFolder(thread.folder_id, thread.account_id)) return
-                    openInNewTab(thread)
+                    const account = accounts.find((acc) => acc.id === thread.account_id)
+                    // A starred feed item's first click opened its reader tab.
+                    if (isStarredView && isRssAccount(account, thread.account_id)) return
+                    keepThread(thread)
                   }}
                   onContextMenu={(event) => {
                     if (bulkInThisList) {

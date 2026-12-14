@@ -12,12 +12,15 @@ use crate::{imap, secrets, store};
 
 mod append;
 mod background_sync;
+mod flag_writes;
 mod folders;
+mod outgoing;
 mod prefetch;
 #[cfg(test)]
 pub(crate) use prefetch::transfer_clock_tests::slow_fetch_engine;
 mod read;
 mod rules;
+pub mod scheduled;
 mod search;
 mod sync;
 mod transfers;
@@ -25,6 +28,10 @@ mod transfers;
 pub use append::*;
 pub use background_sync::{BackgroundSyncCancelled, BackgroundSyncTimedOut, retry_background_sync};
 pub use folders::*;
+pub use outgoing::{
+    SendTransport, SentMessage, discard_draft, save_draft, send_message, set_alias_smtp,
+    transport_creds,
+};
 pub use prefetch::*;
 pub use read::*;
 pub use rules::*;
@@ -39,7 +46,6 @@ pub struct OAuthDefaults {
     pub google_client_id: String,
     pub google_client_secret: String,
     pub google_token_url: String,
-    pub outlook_client_id: String,
 }
 
 static OAUTH_DEFAULTS: LazyLock<RwLock<OAuthDefaults>> =
@@ -59,7 +65,9 @@ fn oauth_defaults() -> OAuthDefaults {
 }
 
 /// The app's own OAuth client for a provider ("gmail" or "outlook"), for
-/// signing in: the configured defaults, else the `MERON_*` environment.
+/// signing in. Outlook always uses Meron's built-in Microsoft client. Google
+/// uses the configured defaults (which `meron-core`'s binary always sets),
+/// falling back to `MERON_GOOGLE_*` only for library users that set none.
 pub fn default_oauth_client(provider: &str) -> crate::oauth::Client {
     let defaults = oauth_defaults();
     let or_env = |value: &str, name: &str| match value.trim() {
@@ -69,7 +77,7 @@ pub fn default_oauth_client(provider: &str) -> crate::oauth::Client {
     match provider {
         "outlook" => crate::oauth::Client {
             provider: "outlook".to_string(),
-            client_id: or_env(&defaults.outlook_client_id, "MERON_OUTLOOK_CLIENT_ID"),
+            client_id: crate::app::oauth_clients::microsoft_client_id(),
             ..Default::default()
         },
         _ => crate::oauth::Client {
@@ -96,6 +104,7 @@ pub fn default_oauth_client(provider: &str) -> crate::oauth::Client {
 pub struct Engine {
     pub accounts: Arc<Mutex<HashMap<String, imap::Creds>>>,
     pub db: Arc<std::sync::Mutex<rusqlite::Connection>>,
+    scheduled_draft_cleanup: Mutex<()>,
     /// Accounts with a live IDLE task, to avoid spawning duplicates.
     /// Keyed by `account\nfolder` because IMAP IDLE watches one selected mailbox
     /// per connection.
@@ -191,6 +200,9 @@ pub struct Engine {
     /// CalDAV accounts with a sync in flight, so overlapping triggers (a
     /// timer, an edit, a manual refresh) run one at a time.
     pub dav_syncing: std::sync::Mutex<HashSet<String>>,
+    /// Flag changes made here, so a sync that read the server before one of
+    /// them landed keeps it (see [`flag_writes`]).
+    pub local_flag_writes: flag_writes::LocalFlagWrites,
     pub(crate) carddav_operation: std::sync::Mutex<()>,
     pub(crate) carddav_secrets: std::sync::Mutex<HashMap<String, secrets::Secrets>>,
     pub(crate) google_tasks_operation: std::sync::Mutex<()>,
@@ -503,6 +515,7 @@ impl Engine {
         Self {
             accounts: Arc::new(Mutex::new(accounts)),
             db: Arc::new(std::sync::Mutex::new(conn)),
+            scheduled_draft_cleanup: Mutex::new(()),
             watched: std::sync::Mutex::new(HashSet::new()),
             syncing: std::sync::Mutex::new(HashSet::new()),
             gap_attempts: std::sync::Mutex::new(HashMap::new()),
@@ -527,6 +540,7 @@ impl Engine {
             host: Arc::from(host),
             dav_credentials: std::sync::Mutex::new(HashMap::new()),
             dav_syncing: std::sync::Mutex::new(HashSet::new()),
+            local_flag_writes: Default::default(),
             carddav_operation: std::sync::Mutex::new(()),
             carddav_secrets: std::sync::Mutex::new(HashMap::new()),
             google_grants: std::sync::Mutex::new(HashMap::new()),
@@ -671,11 +685,12 @@ impl Engine {
                 let Some(client_id) = own(&creds.oauth_client_id)
                     .or_else(|| Some(app.client_id.clone()).filter(|id| !id.is_empty()))
                 else {
-                    anyhow::bail!(if outlook {
-                        "MERON_OUTLOOK_CLIENT_ID is required for Outlook OAuth refresh"
-                    } else {
-                        "MERON_GOOGLE_CLIENT_ID is required for Gmail OAuth refresh"
-                    });
+                    if outlook {
+                        anyhow::bail!(
+                            "Microsoft sign-in client is missing for Outlook OAuth refresh"
+                        );
+                    }
+                    anyhow::bail!("MERON_GOOGLE_CLIENT_ID is required for Gmail OAuth refresh");
                 };
                 // The app's secret goes only to the app's own endpoint. No secret
                 // anywhere is valid too: mobile's native Google clients are public
@@ -1272,6 +1287,7 @@ impl Engine {
             if uids.is_empty() {
                 continue;
             }
+            let _noted = self.local_flag_writes.writing(account, folder, uids);
             self.with_flag_write_session(
                 account,
                 |session| {

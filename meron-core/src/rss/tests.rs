@@ -2,8 +2,38 @@ use super::*;
 use crate::store::RssMedia;
 
 fn read_thread(conn: &Connection, thread_id: &str) -> Result<Vec<Value>> {
-    let (items, _) = read_thread_page(conn, thread_id, None, None)?;
+    let (items, _) = read_page_json(conn, thread_id, None, None)?;
     Ok(items)
+}
+
+/// [`recent`] with its cards as the JSON the frontends get.
+fn recent_json(
+    conn: &Connection,
+    account: &str,
+    folder: &str,
+    query: &str,
+    filter: &str,
+    limit: i64,
+) -> Result<Vec<Value>> {
+    Ok(recent(conn, account, folder, query, filter, limit)?
+        .iter()
+        .map(ThreadCard::to_json)
+        .collect())
+}
+
+/// [`read_thread_page`] with its items as the JSON the frontends get.
+fn read_page_json(
+    conn: &Connection,
+    thread_id: &str,
+    before_cursor: Option<(i64, String)>,
+    limit: Option<u32>,
+) -> Result<(Vec<Value>, Option<String>)> {
+    let (items, cursor) = read_thread_page(conn, thread_id, before_cursor, limit)?;
+    let items = items
+        .into_iter()
+        .map(|item| serde_json::to_value(item).unwrap())
+        .collect();
+    Ok((items, cursor))
 }
 
 fn entry(id: &str, link: &str, title: &str, published: i64) -> feed_rs::model::Entry {
@@ -135,16 +165,25 @@ fn import_opml_accepts_inoreader_export() {
 </opml>"#;
 
     assert_eq!(import_opml(&db, opml, "rss-acct").unwrap(), 3);
-    let count: i64 = db
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT COUNT(*) FROM subscriptions WHERE account = 'rss-acct'",
-            [],
-            |row| row.get(0),
-        )
+    // Each feed lands in the folder that held it.
+    assert_eq!(
+        feed_folders(&db.lock().unwrap(), "rss-acct"),
+        [
+            ("https://feeds.example.test/one.xml".into(), "Tech".into()),
+            ("https://feeds.example.test/three.xml".into(), "News".into()),
+            ("https://feeds.example.test/two.xml".into(), "Tech".into()),
+        ]
+    );
+}
+
+fn feed_folders(conn: &Connection, account: &str) -> Vec<(String, String)> {
+    let mut stmt = conn
+        .prepare("SELECT url, folder FROM subscriptions WHERE account = ?1 ORDER BY url")
         .unwrap();
-    assert_eq!(count, 3);
+    stmt.query_map([account], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
 }
 
 #[test]
@@ -191,17 +230,38 @@ fn move_feed_reassigns_subscription_and_preserves_items() {
         )
         .unwrap();
 
-    let res = move_feed(&conn, "rss-one#rss#feed-1", "rss-two").unwrap();
+    set_feed_folder(&conn, "rss-one#rss#feed-1", "News").unwrap();
+    let res = move_feed(&conn, "rss-one#rss#feed-1", "rss-two", None).unwrap();
     assert_eq!(res["thread_id"], "rss-two#rss#feed-1");
 
-    let sub_account: String = conn
+    // It arrives in no folder: the old account's folders mean nothing there.
+    let (sub_account, folder): (String, String) = conn
         .query_row(
-            "SELECT account FROM subscriptions WHERE id = 'feed-1'",
+            "SELECT account, folder FROM subscriptions WHERE id = 'feed-1'",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
     assert_eq!(sub_account, "rss-two");
+    assert_eq!(folder, "");
+
+    // Moved with a folder, it is filed there in the same write; within the
+    // account, too.
+    move_feed(&conn, "rss-two#rss#feed-1", "rss-one", Some(" Tech ")).unwrap();
+    let folder_now = || -> (String, String) {
+        conn.query_row(
+            "SELECT account, folder FROM subscriptions WHERE id = 'feed-1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(folder_now(), ("rss-one".into(), "Tech".into()));
+    move_feed(&conn, "rss-one#rss#feed-1", "rss-one", None).unwrap();
+    assert_eq!(folder_now(), ("rss-one".into(), "Tech".into()));
+    move_feed(&conn, "rss-one#rss#feed-1", "rss-one", Some("inbox")).unwrap();
+    assert_eq!(folder_now(), ("rss-one".into(), "".into()));
+    move_feed(&conn, "rss-one#rss#feed-1", "rss-two", None).unwrap();
 
     let (item_account, seen, starred): (String, i64, i64) = conn
             .query_row(
@@ -267,7 +327,7 @@ fn rename_feed_sets_the_listed_name_and_leaves_the_feeds_own_alone() {
         .unwrap();
     assert_eq!(feed_title, "Reuters: World News | Top Stories");
     // The name is what the thread list shows.
-    let threads = recent(&conn, "rss-one", "", "", 10).unwrap();
+    let threads = recent_json(&conn, "rss-one", "", "", "", 10).unwrap();
     assert_eq!(threads[0]["subject"], "Reuters");
 }
 
@@ -307,7 +367,7 @@ fn move_feed_rejects_non_rss_target() {
     )
     .unwrap();
 
-    let err = move_feed(&conn, "rss-one#rss#feed-1", "mail-one").unwrap_err();
+    let err = move_feed(&conn, "rss-one#rss#feed-1", "mail-one", None).unwrap_err();
     assert!(err.to_string().contains("is not RSS"));
 }
 
@@ -568,14 +628,11 @@ fn starred_items_returns_only_starred_rows_across_subscriptions() {
 
     let items = starred_items(&conn, 10).unwrap();
     assert_eq!(
-        items
-            .iter()
-            .map(|m| m["id"].as_str().unwrap())
-            .collect::<Vec<_>>(),
+        items.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
         vec!["rss-other#rss#feed-2#item-3", "rss-acct#rss#feed-1#item-1",]
     );
-    assert!(items.iter().all(|m| m["starred"] == true));
-    assert_eq!(items[0]["from_name"], "Feed Two");
+    assert!(items.iter().all(|m| m.starred));
+    assert_eq!(items[0].from_name, "Feed Two");
 }
 
 #[test]
@@ -610,7 +667,7 @@ fn recent_and_read_thread_build_bridge_messages() {
     )
     .unwrap();
 
-    let threads = recent(&conn, "rss-acct", "", "", 10).unwrap();
+    let threads = recent_json(&conn, "rss-acct", "", "", "", 10).unwrap();
     assert_eq!(threads.len(), 1);
     assert_eq!(threads[0]["subject"], "Example Feed");
     assert_eq!(threads[0]["from_name"], "Example Feed");
@@ -690,18 +747,28 @@ fn recent_filters_feeds_by_unread_and_starred() {
     store::update_rss_item_starred(&conn, "rss-acct", "feed-2", "item-2", true).unwrap();
 
     let titles = |filter: &str| {
-        recent(&conn, "rss-acct", "", filter, 10)
+        recent_json(&conn, "rss-acct", "", "", filter, 10)
             .unwrap()
             .iter()
             .map(|thread| thread["subject"].as_str().unwrap().to_string())
             .collect::<Vec<_>>()
     };
-    assert_eq!(titles("").len(), 2, "no filter keeps every feed");
-    assert_eq!(titles("unread"), vec!["Example Feed".to_string()]);
-    assert_eq!(titles("starred"), vec!["Second Feed".to_string()]);
-    let starred = recent(&conn, "rss-acct", "", "starred", 10).unwrap();
-    assert_eq!(starred[0]["starred"], Value::Null);
-    assert_eq!(starred[0]["has_starred_items"], true);
+    // The "All" card leads each list, and filters like a feed.
+    assert_eq!(
+        titles(""),
+        ["All", "Second Feed", "Example Feed"],
+        "no filter keeps every feed"
+    );
+    assert_eq!(titles("unread"), ["All", "Example Feed"]);
+    assert_eq!(titles("starred"), ["All", "Second Feed"]);
+    let starred = recent_json(&conn, "rss-acct", "", "", "starred", 10).unwrap();
+    assert_eq!(starred[1]["starred"], false);
+    assert_eq!(starred[1]["has_starred_items"], true);
+
+    mark_account_read(&conn, "rss-acct").unwrap();
+    mark_items_starred(&conn, "rss-acct#rss#feed-2", &["item-2".into()], false).unwrap();
+    assert!(titles("unread").is_empty());
+    assert!(titles("starred").is_empty());
 }
 
 #[test]
@@ -719,7 +786,7 @@ fn recent_reads_search_operators_against_feed_items() {
     store::update_rss_item_starred(&conn, "rss-acct", "feed-2", "weekly-digest", true).unwrap();
 
     let titles = |query: &str| {
-        recent(&conn, "rss-acct", query, "", 10)
+        recent_json(&conn, "rss-acct", "", query, "", 10)
             .unwrap()
             .iter()
             .map(|thread| thread["subject"].as_str().unwrap().to_string())
@@ -753,7 +820,7 @@ fn read_thread_page_walks_backwards_with_cursor() {
 
     // First page (limit 2): the two newest items, ascending within the page,
     // plus a cursor pointing at the oldest item on the page.
-    let (page1, cursor1) = read_thread_page(&conn, "rss-acct#rss#feed-1", None, Some(2)).unwrap();
+    let (page1, cursor1) = read_page_json(&conn, "rss-acct#rss#feed-1", None, Some(2)).unwrap();
     assert_eq!(
         page1
             .iter()
@@ -765,7 +832,7 @@ fn read_thread_page_walks_backwards_with_cursor() {
     assert_eq!(cursor1, "ts:200:item-2");
 
     // Second page from that cursor: the remaining older item, no further cursor.
-    let (page2, cursor2) = read_thread_page(
+    let (page2, cursor2) = read_page_json(
         &conn,
         "rss-acct#rss#feed-1",
         Some((200, "item-2".into())),
@@ -789,7 +856,7 @@ fn read_thread_page_unpaginated_returns_all_ascending() {
     insert_item(&conn, "rss-acct", "feed-1", "item-2", 300);
     insert_item(&conn, "rss-acct", "feed-1", "item-3", 200);
 
-    let (items, cursor) = read_thread_page(&conn, "rss-acct#rss#feed-1", None, None).unwrap();
+    let (items, cursor) = read_page_json(&conn, "rss-acct#rss#feed-1", None, None).unwrap();
     assert!(cursor.is_none());
     assert_eq!(
         items
@@ -947,9 +1014,10 @@ fn export_opml_round_trips_through_import() {
     .unwrap();
     // Two feeds with an XML-special character in a title to exercise escaping.
     conn.execute(
-            "INSERT INTO subscriptions(id, account, url, title, feed_title, site_url, enabled)
-             VALUES('feed-1', 'rss-src', 'https://a.example/feed.xml', 'News & Co', 'News', 'https://a.example', 1),
-                   ('feed-2', 'rss-src', 'https://b.example/feed.xml', 'Tech', 'Tech', '', 1)",
+            "INSERT INTO subscriptions(id, account, url, title, feed_title, site_url, enabled, folder)
+             VALUES('feed-1', 'rss-src', 'https://a.example/feed.xml', 'News & Co', 'News', 'https://a.example', 1, ''),
+                   ('feed-2', 'rss-src', 'https://b.example/feed.xml', 'Tech', 'Tech', '', 1, 'Daily & Weekly'),
+                   ('feed-3', 'rss-src', 'https://c.example/feed.xml', 'Blog', 'Blog', '', 1, 'Daily & Weekly')",
             [],
         )
         .unwrap();
@@ -975,26 +1043,63 @@ fn export_opml_round_trips_through_import() {
     let db = Mutex::new(dst);
     let imported = import_opml(&db, &opml, "rss-dst").unwrap();
     assert_eq!(
-        imported, 2,
-        "both feeds must round-trip into the new account"
+        imported, 3,
+        "every feed must round-trip into the new account"
     );
+    assert!(opml.contains("<title>My Feeds</title>"), "{opml}");
 
-    let urls: Vec<String> = {
-        let conn = db.lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT url FROM subscriptions WHERE account = 'rss-dst' ORDER BY url")
-            .unwrap();
-
-        stmt.query_map([], |r| r.get::<_, String>(0))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap()
-    };
+    // Folders come back as they were, and a feed in none stays in none.
     assert_eq!(
-        urls,
-        vec![
-            "https://a.example/feed.xml".to_string(),
-            "https://b.example/feed.xml".to_string(),
+        feed_folders(&db.lock().unwrap(), "rss-dst"),
+        [
+            ("https://a.example/feed.xml".into(), "".into()),
+            ("https://b.example/feed.xml".into(), "Daily & Weekly".into()),
+            ("https://c.example/feed.xml".into(), "Daily & Weekly".into()),
+        ]
+    );
+}
+
+#[test]
+fn import_opml_of_an_export_from_before_folders_files_nothing() {
+    let conn = Connection::open_in_memory().unwrap();
+    crate::store::run_migrations(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO accounts(id, engine, provider, display_name, config)
+             VALUES('rss-acct', 'rss', 'rss', 'Elsewhere', '{}')",
+        [],
+    )
+    .unwrap();
+    let db = Mutex::new(conn);
+    // One outline named after the exporting account held every feed.
+    let legacy = r#"<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head>
+    <title>Meron Feeds</title>
+  </head>
+  <body>
+    <outline text="My Feeds" title="My Feeds">
+      <outline type="rss" text="One" title="One" xmlUrl="https://one.example/feed.xml"/>
+    </outline>
+  </body>
+</opml>"#;
+    assert_eq!(import_opml(&db, legacy, "rss-acct").unwrap(), 1);
+    // Feeds outside any outline, and in nested ones, which file under the
+    // innermost.
+    let other = r#"<opml version="2.0"><head><title>Meron Feeds</title></head><body>
+    <outline type="rss" text="Two" xmlUrl="https://two.example/feed.xml"/>
+    <outline text="Outer"><outline text="Inner">
+      <outline type="rss" text="Three" xmlUrl="https://three.example/feed.xml"/>
+    </outline></outline>
+    <outline text=" inbox "><outline type="rss" text="Four" xmlUrl="https://four.example/feed.xml"/></outline>
+    </body></opml>"#;
+    assert_eq!(import_opml(&db, other, "rss-acct").unwrap(), 3);
+    assert_eq!(
+        feed_folders(&db.lock().unwrap(), "rss-acct"),
+        [
+            ("https://four.example/feed.xml".into(), "".into()),
+            ("https://one.example/feed.xml".into(), "".into()),
+            ("https://three.example/feed.xml".into(), "Inner".into()),
+            ("https://two.example/feed.xml".into(), "".into()),
         ]
     );
 }
@@ -1084,7 +1189,7 @@ fn add_fetches_parses_and_syncs_over_http() {
     let db = Mutex::new(conn);
 
     // add() fetches the feed, creates the account, and stores both items.
-    let account = add(&db, &url, "Sample Feed").unwrap();
+    let account = add(&db, &url, "Sample Feed", None).unwrap();
     let account_id = account["id"].as_str().unwrap().to_string();
     assert!(account_id.starts_with("rss-"));
 
@@ -1112,7 +1217,7 @@ fn add_fetches_parses_and_syncs_over_http() {
     // The parsed items surface as a thread with the feed's titles.
     let threads = {
         let conn = db.lock().unwrap();
-        recent(&conn, &account_id, "", "", 10).unwrap()
+        recent_json(&conn, &account_id, "", "", "", 10).unwrap()
     };
     assert_eq!(threads.len(), 1);
     assert_eq!(threads[0]["from_name"], "Sample Feed");
@@ -1134,18 +1239,18 @@ fn a_renamed_feed_keeps_its_name_through_sync_and_adding_it_again() {
     let conn = Connection::open_in_memory().unwrap();
     crate::store::run_migrations(&conn).unwrap();
     let db = Mutex::new(conn);
-    let account = add(&db, &url, "Sample Feed").unwrap();
+    let account = add(&db, &url, "Sample Feed", None).unwrap();
     let account_id = account["id"].as_str().unwrap().to_string();
     let thread_id = {
         let conn = db.lock().unwrap();
-        recent(&conn, &account_id, "", "", 10).unwrap()[0]["thread_id"]
+        recent_json(&conn, &account_id, "", "", "", 10).unwrap()[0]["thread_id"]
             .as_str()
             .unwrap()
             .to_string()
     };
     let listed = |db: &Mutex<Connection>| {
         let conn = db.lock().unwrap();
-        recent(&conn, &account_id, "", "", 10).unwrap()[0]["from_name"]
+        recent_json(&conn, &account_id, "", "", "", 10).unwrap()[0]["from_name"]
             .as_str()
             .unwrap()
             .to_string()
@@ -1154,11 +1259,26 @@ fn a_renamed_feed_keeps_its_name_through_sync_and_adding_it_again() {
     rename_feed(&db.lock().unwrap(), &thread_id, "Mine").unwrap();
     sync_account(&db, &account_id).unwrap();
     assert_eq!(listed(&db), "Mine");
-    add_feed(&db, &account_id, &url).unwrap();
+    add_feed(&db, &account_id, &url, None, None).unwrap();
     assert_eq!(listed(&db), "Mine");
 
     rename_feed(&db.lock().unwrap(), &thread_id, "").unwrap();
     assert_eq!(listed(&db), "Sample Feed");
+
+    // Added from a folder's column, it is filed there; added again without one,
+    // it stays; added from the Inbox's, it leaves the folder.
+    let filed = |db: &Mutex<Connection>| -> String {
+        db.lock()
+            .unwrap()
+            .query_row("SELECT folder FROM subscriptions", [], |r| r.get(0))
+            .unwrap()
+    };
+    add_feed(&db, &account_id, &url, Some("News"), None).unwrap();
+    assert_eq!(filed(&db), "News");
+    add_feed(&db, &account_id, &url, None, None).unwrap();
+    assert_eq!(filed(&db), "News");
+    add_feed(&db, &account_id, &url, Some("inbox"), None).unwrap();
+    assert_eq!(filed(&db), "");
 }
 
 const UNTITLED_RSS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1182,12 +1302,12 @@ fn restoring_an_untitled_feeds_name_falls_back_to_its_host() {
     let conn = Connection::open_in_memory().unwrap();
     crate::store::run_migrations(&conn).unwrap();
     let db = Mutex::new(conn);
-    let account = add(&db, &url, "").unwrap();
+    let account = add(&db, &url, "", None).unwrap();
     let account_id = account["id"].as_str().unwrap().to_string();
     sync_account(&db, &account_id).unwrap();
     let thread_id = {
         let conn = db.lock().unwrap();
-        recent(&conn, &account_id, "", "", 10).unwrap()[0]["thread_id"]
+        recent_json(&conn, &account_id, "", "", "", 10).unwrap()[0]["thread_id"]
             .as_str()
             .unwrap()
             .to_string()
@@ -1303,9 +1423,9 @@ fn sync_reports_arrivals_not_the_newest_stored_item() {
     crate::store::run_migrations(&conn).unwrap();
     let db = Mutex::new(conn);
 
-    let account = add(&db, &late_url, "Feeds").unwrap();
+    let account = add(&db, &late_url, "Feeds", None).unwrap();
     let account_id = account["id"].as_str().unwrap().to_string();
-    add_feed(&db, &account_id, &slow_url).unwrap();
+    add_feed(&db, &account_id, &slow_url, None, None).unwrap();
 
     // Both feeds are re-fetched; only the slow feed gained an entry, and its
     // date sorts below the late feed's already-stored (and read) entry.
@@ -1347,7 +1467,7 @@ fn sync_reports_arrivals_not_the_newest_stored_item() {
         "the arrival carries the key its stored row is identified by"
     );
 
-    let detail = new_items_detail(&account_id, "Feeds", false, &new_items).unwrap();
+    let detail = new_items_detail(&account_id, "Feeds", false, false, &new_items).unwrap();
     assert_eq!(detail["from"], "Slow Feed");
     assert_eq!(detail["subject"], "The actual arrival");
     assert_eq!(detail["count"], 1);
@@ -1374,7 +1494,7 @@ fn new_items_detail_describes_every_arrival() {
         new_item("Feed B", "Middle", 200),
         new_item("Feed A", "Oldest", 100),
     ];
-    let detail = new_items_detail("rss-1", "My Feeds", false, &items).unwrap();
+    let detail = new_items_detail("rss-1", "My Feeds", false, false, &items).unwrap();
 
     assert_eq!(detail["account"], "rss-1");
     assert_eq!(detail["accountName"], "My Feeds");
@@ -1406,7 +1526,7 @@ fn new_items_detail_identifies_same_titled_arrivals_separately() {
     first.item_key = "key-monday".to_string();
     let mut second = new_item("Feed A", "Daily digest", 100);
     second.item_key = "key-tuesday".to_string();
-    let detail = new_items_detail("rss-1", "My Feeds", false, &[first, second]).unwrap();
+    let detail = new_items_detail("rss-1", "My Feeds", false, false, &[first, second]).unwrap();
 
     let messages = detail["messages"].as_array().unwrap();
     assert_eq!(messages[0]["subject"], messages[1]["subject"]);
@@ -1418,11 +1538,11 @@ fn new_items_detail_identifies_same_titled_arrivals_separately() {
 /// A batch bigger than the per-message cap still reports its true size, and the
 /// muted flag rides along so the bridge can suppress the OS notification.
 #[test]
-fn new_items_detail_caps_listed_messages_and_carries_muted() {
+fn new_items_detail_caps_listed_messages_and_carries_muted_and_quiet() {
     let items: Vec<NewItem> = (0..crate::mail_model::NEW_MESSAGES_DETAIL_MAX + 3)
         .map(|i| new_item("Feed", &format!("Item {i}"), 1000 - i as i64))
         .collect();
-    let detail = new_items_detail("rss-1", "My Feeds", true, &items).unwrap();
+    let detail = new_items_detail("rss-1", "My Feeds", true, true, &items).unwrap();
 
     assert_eq!(detail["count"], items.len());
     assert_eq!(
@@ -1430,13 +1550,14 @@ fn new_items_detail_caps_listed_messages_and_carries_muted() {
         crate::mail_model::NEW_MESSAGES_DETAIL_MAX
     );
     assert_eq!(detail["muted"], true);
+    assert_eq!(detail["quiet"], true);
 }
 
 /// No arrivals means no notification at all — the caller falls back to a silent
 /// `mail.synced` refresh.
 #[test]
 fn new_items_detail_is_none_without_arrivals() {
-    assert!(new_items_detail("rss-1", "My Feeds", false, &[]).is_none());
+    assert!(new_items_detail("rss-1", "My Feeds", false, false, &[]).is_none());
 }
 
 /// The mobile `rss.sync` response carries the same `new_messages` detail
@@ -1453,7 +1574,7 @@ fn mobile_rss_sync_response_carries_new_arrivals() {
     let conn = Connection::open_in_memory().unwrap();
     crate::store::run_migrations(&conn).unwrap();
     let db = Mutex::new(conn);
-    let account = add(&db, &url, "My Feeds").unwrap();
+    let account = add(&db, &url, "My Feeds", None).unwrap();
     let account_id = account["id"].as_str().unwrap().to_string();
 
     let conn = db.into_inner().unwrap();
@@ -1482,7 +1603,7 @@ fn mobile_rss_sync_marks_a_muted_account() {
     let conn = Connection::open_in_memory().unwrap();
     crate::store::run_migrations(&conn).unwrap();
     let db = Mutex::new(conn);
-    let account = add(&db, &url, "My Feeds").unwrap();
+    let account = add(&db, &url, "My Feeds", None).unwrap();
     let account_id = account["id"].as_str().unwrap().to_string();
 
     let conn = db.into_inner().unwrap();
@@ -1504,7 +1625,7 @@ fn mobile_rss_sync_omits_new_messages_without_arrivals() {
     let conn = Connection::open_in_memory().unwrap();
     crate::store::run_migrations(&conn).unwrap();
     let db = Mutex::new(conn);
-    let account = add(&db, &url, "My Feeds").unwrap();
+    let account = add(&db, &url, "My Feeds", None).unwrap();
     let account_id = account["id"].as_str().unwrap().to_string();
 
     let conn = db.into_inner().unwrap();
@@ -1519,8 +1640,9 @@ fn mobile_rss_sync_omits_new_messages_without_arrivals() {
 
 #[test]
 fn item_message_carries_the_plain_body_links() {
-    let message = item_message(
+    let message = item_json(
         "acct",
+        "sub",
         "sub",
         "Feed",
         "item",
@@ -1533,4 +1655,886 @@ fn item_message_carries_the_plain_body_links() {
     );
     assert_eq!(message["body"], "see https://x.example/a.");
     assert_eq!(message["body_links"], json!([{ "start": 4, "end": 23 }]));
+}
+
+// ---- the "All" thread ----------------------------------------------------
+
+fn add_feed_row(conn: &Connection, account: &str, sub: &str, title: &str) {
+    conn.execute(
+        "INSERT INTO subscriptions(id, account, url, title, feed_title, enabled)
+             VALUES(?1, ?2, ?3, ?4, ?4, 1)",
+        params![sub, account, format!("https://example.com/{sub}"), title],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_feed_list_page_lists_every_feed_whatever_its_limit() {
+    let conn = rss_conn_with_feed("rss-acct", "feed-1");
+    add_feed_row(&conn, "rss-acct", "feed-2", "Second Feed");
+    add_feed_row(&conn, "rss-acct", "feed-3", "Third Feed");
+    insert_item(&conn, "rss-acct", "feed-1", "a", 100);
+    insert_item(&conn, "rss-acct", "feed-2", "b", 200);
+    insert_item(&conn, "rss-acct", "feed-3", "c", 300);
+    set_folder(&conn, "rss-acct", "feed-2", "News");
+    set_folder(&conn, "rss-acct", "feed-3", "News");
+
+    // The oldest feed, in no folder, has no list but All feeds: no page may
+    // leave it out, as none can be read after it.
+    let query = crate::thread_list::ThreadListQuery {
+        folder: "inbox".into(),
+        query: String::new(),
+        scope: Default::default(),
+        filter: String::new(),
+        attachments: false,
+        before_cursor: None,
+        search_before_cursor: None,
+        limit: 2,
+    };
+    let page = crate::thread_list::rss_page(&conn, "rss-acct", &query).unwrap();
+    assert_eq!(
+        thread_ids(page["threads"].as_array().unwrap()),
+        [
+            "rss-acct#rss#all",
+            "rss-acct#rss#feed-3",
+            "rss-acct#rss#feed-2",
+            "rss-acct#rss#feed-1"
+        ]
+    );
+    assert!(page.get("next_cursor").is_none());
+}
+
+#[test]
+fn all_feeds_card_needs_two_feeds_and_stays_out_of_search() {
+    let conn = rss_conn_with_feed("rss-acct", "feed-1");
+    insert_item(&conn, "rss-acct", "feed-1", "item-1", 100);
+    let threads = recent_json(&conn, "rss-acct", "", "", "", 10).unwrap();
+    assert_eq!(threads.len(), 1, "one feed lists no All card");
+
+    add_feed_row(&conn, "rss-acct", "feed-2", "Second Feed");
+    insert_item(&conn, "rss-acct", "feed-2", "item-2", 200);
+    store::update_rss_item_starred(&conn, "rss-acct", "feed-1", "item-1", true).unwrap();
+    let threads = recent_json(&conn, "rss-acct", "", "", "", 10).unwrap();
+    assert_eq!(threads.len(), 3);
+    let all = &threads[0];
+    assert_eq!(all["thread_id"], "rss-acct#rss#all");
+    assert_eq!(all["all_feeds"], true);
+    assert_eq!(all["unread_count"], 2);
+    assert_eq!(all["has_starred_items"], true);
+    assert_eq!(all["date"], 200);
+    assert_eq!(all["preview"], "item-2 - Caption");
+    assert_eq!(threads[1]["all_feeds"], Value::Null);
+
+    // It is one of the rows the limit allows.
+    let limited = recent_json(&conn, "rss-acct", "", "", "", 2).unwrap();
+    assert_eq!(limited.len(), 2);
+    assert_eq!(limited[0]["all_feeds"], true);
+
+    let searched = recent_json(&conn, "rss-acct", "", "item", "", 10).unwrap();
+    assert!(searched.iter().all(|thread| thread["all_feeds"].is_null()));
+}
+
+#[test]
+fn all_feeds_thread_pages_through_every_feed() {
+    let conn = rss_conn_with_feed("rss-acct", "feed-1");
+    add_feed_row(&conn, "rss-acct", "feed-2", "Second Feed");
+    insert_item(&conn, "rss-acct", "feed-1", "a", 100);
+    insert_item(&conn, "rss-acct", "feed-2", "b", 300);
+    // Same date and the same item key in both feeds: the cursor still tells
+    // them apart.
+    insert_item(&conn, "rss-acct", "feed-1", "same", 200);
+    insert_item(&conn, "rss-acct", "feed-2", "same", 200);
+    // Another account's items stay out.
+    add_feed_row(&conn, "rss-other", "feed-3", "Other");
+    insert_item(&conn, "rss-other", "feed-3", "c", 250);
+
+    let ids = |items: &[Value]| {
+        items
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let (page1, cursor1) = read_page_json(&conn, "rss-acct#rss#all", None, Some(2)).unwrap();
+    assert_eq!(
+        ids(&page1),
+        ["rss-acct#rss#all#feed-2#same", "rss-acct#rss#all#feed-2#b"]
+    );
+    // Items belong to the "All" thread, and name the feed whose card counts
+    // them too.
+    assert_eq!(page1[1]["thread_id"], "rss-acct#rss#all");
+    assert_eq!(page1[1]["feed_thread_id"], "rss-acct#rss#feed-2");
+    assert_eq!(page1[1]["from_name"], "Second Feed");
+    let cursor1 = cursor1.unwrap();
+    assert_eq!(cursor1, "ts:200:feed-2#same");
+
+    let cursor = Some((200, "feed-2#same".to_string()));
+    let (page2, cursor2) = read_page_json(&conn, "rss-acct#rss#all", cursor, Some(2)).unwrap();
+    assert_eq!(
+        ids(&page2),
+        ["rss-acct#rss#all#feed-1#a", "rss-acct#rss#all#feed-1#same"]
+    );
+    assert_eq!(page2[1]["from_name"], "Example Feed");
+    assert!(cursor2.is_none());
+
+    let all = read_thread(&conn, "rss-acct#rss#all").unwrap();
+    assert_eq!(all.len(), 4);
+}
+
+#[test]
+fn all_feeds_thread_marks_items_by_feed_and_key() {
+    let conn = rss_conn_with_feed("rss-acct", "feed-1");
+    add_feed_row(&conn, "rss-acct", "feed-2", "Second Feed");
+    insert_item(&conn, "rss-acct", "feed-1", "item-1", 100);
+    insert_item(&conn, "rss-acct", "feed-2", "item-2", 200);
+    insert_item(&conn, "rss-acct", "feed-2", "item-1", 300);
+
+    mark_items_read(
+        &conn,
+        "rss-acct#rss#all",
+        &[
+            "feed-2#item-2".into(),
+            // A bare key names no feed of the "All" thread: skipped.
+            "item-1".into(),
+        ],
+        true,
+    )
+    .unwrap();
+    assert_eq!(seen_starred(&conn, "feed-2", "item-2").0, 1);
+    assert_eq!(seen_starred(&conn, "feed-1", "item-1").0, 0);
+    assert_eq!(seen_starred(&conn, "feed-2", "item-1").0, 0);
+
+    // A feed of another account, or no feed at all, is not in the timeline.
+    conn.execute(
+        "INSERT INTO messages(account, folder, msg_id, uid, subject, seen, json)
+             VALUES('rss-acct', 'INBOX', 'mail', 1, 'Hi', 0, '{}')",
+        [],
+    )
+    .unwrap();
+    mark_items_read(&conn, "rss-acct#rss#all", &["INBOX#mail".into()], true).unwrap();
+    assert_eq!(seen_starred(&conn, "INBOX", "mail").0, 0);
+    conn.execute("DELETE FROM messages WHERE folder = 'INBOX'", [])
+        .unwrap();
+
+    mark_items_starred(&conn, "rss-acct#rss#all", &["feed-1#item-1".into()], true).unwrap();
+    assert_eq!(seen_starred(&conn, "feed-1", "item-1").1, 1);
+    assert_eq!(seen_starred(&conn, "feed-2", "item-1").1, 0);
+
+    // The keys the bridges hand over: the item ids with the thread id cut off.
+    let (items, _) = read_page_json(&conn, "rss-acct#rss#all", None, None).unwrap();
+    let keys = items
+        .iter()
+        .map(|m| {
+            m["id"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("rss-acct#rss#all#")
+                .unwrap()
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    mark_items_read(&conn, "rss-acct#rss#all", &keys, true).unwrap();
+    assert_eq!(unread_count(&conn, "rss-acct").unwrap(), 0);
+}
+
+#[test]
+fn all_feeds_thread_marks_the_whole_account() {
+    let conn = rss_conn_with_feed("rss-acct", "feed-1");
+    add_feed_row(&conn, "rss-acct", "feed-2", "Second Feed");
+    insert_item(&conn, "rss-acct", "feed-1", "item-1", 100);
+    insert_item(&conn, "rss-acct", "feed-2", "item-2", 200);
+    add_feed_row(&conn, "rss-other", "feed-3", "Other");
+    insert_item(&conn, "rss-other", "feed-3", "item-3", 300);
+
+    mark_thread_read(&conn, "rss-acct#rss#all", true).unwrap();
+    assert_eq!(unread_count(&conn, "rss-acct").unwrap(), 0);
+    assert_eq!(unread_count(&conn, "rss-other").unwrap(), 1);
+
+    // Unread brings back the newest item of any feed.
+    mark_thread_read(&conn, "rss-acct#rss#all", false).unwrap();
+    assert_eq!(seen_starred(&conn, "feed-1", "item-1").0, 1);
+    assert_eq!(seen_starred(&conn, "feed-2", "item-2").0, 0);
+
+    // Of two items as new as each other, the one the timeline shows last.
+    mark_thread_read(&conn, "rss-acct#rss#all", true).unwrap();
+    insert_item(&conn, "rss-acct", "feed-1", "tie-z", 400);
+    insert_item(&conn, "rss-acct", "feed-2", "tie-a", 400);
+    mark_thread_read(&conn, "rss-acct#rss#all", true).unwrap();
+    mark_thread_read(&conn, "rss-acct#rss#all", false).unwrap();
+    let (items, _) = read_page_json(&conn, "rss-acct#rss#all", None, None).unwrap();
+    let last = items.last().unwrap();
+    assert_eq!(last["id"], "rss-acct#rss#all#feed-2#tie-a");
+    assert_eq!(last["unread"], true);
+    assert_eq!(unread_count(&conn, "rss-acct").unwrap(), 1);
+
+    // A disabled feed is not in the timeline, so marking it leaves its items be.
+    conn.execute(
+        "UPDATE subscriptions SET enabled = 0 WHERE id = 'feed-1'",
+        [],
+    )
+    .unwrap();
+    store::update_rss_item_seen(&conn, "rss-acct", "feed-1", "item-1", false).unwrap();
+    mark_thread_read(&conn, "rss-acct#rss#all", true).unwrap();
+    assert_eq!(seen_starred(&conn, "feed-1", "item-1").0, 0);
+    assert_eq!(seen_starred(&conn, "feed-2", "tie-a").0, 1);
+
+    // Starring every item at once is refused.
+    assert!(mark_thread_starred(&conn, "rss-acct#rss#all", true).is_err());
+    assert_eq!(seen_starred(&conn, "feed-2", "item-2").1, 0);
+    assert_eq!(seen_starred(&conn, "feed-3", "item-3").1, 0);
+}
+
+#[test]
+fn all_feeds_thread_of_a_mail_account_changes_nothing() {
+    let conn = rss_conn_with_feed("rss-acct", "feed-1");
+    conn.execute(
+        "INSERT INTO messages(account, folder, msg_id, uid, subject, seen, json)
+             VALUES('mail-acct', 'INBOX', '<a@x>', 1, 'Hi', 0, '{}')",
+        [],
+    )
+    .unwrap();
+    mark_thread_read(&conn, "mail-acct#rss#all", true).unwrap();
+    let seen: i64 = conn
+        .query_row(
+            "SELECT seen FROM messages WHERE account = 'mail-acct'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(seen, 0);
+}
+
+#[test]
+fn feed_actions_reject_the_all_feeds_thread() {
+    let conn = rss_conn_with_feed("rss-acct", "feed-1");
+    add_feed_row(&conn, "rss-acct", "feed-2", "Second Feed");
+    assert!(remove_feed(&conn, "rss-acct#rss#all").is_err());
+    assert!(rename_feed(&conn, "rss-acct#rss#all", "Renamed").is_err());
+    assert!(move_feed(&conn, "rss-acct#rss#all", "rss-acct", None).is_err());
+}
+
+fn set_folder(conn: &Connection, account: &str, sub: &str, folder: &str) {
+    set_feed_folder(conn, &format!("{account}#rss#{sub}"), folder).unwrap();
+}
+
+fn thread_ids(threads: &[Value]) -> Vec<String> {
+    threads
+        .iter()
+        .map(|t| t["thread_id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn folders_list_the_inbox_then_each_folder_with_its_unread() {
+    let conn = rss_conn_with_feed("rss-acct", "feed-1");
+    add_feed_row(&conn, "rss-acct", "feed-2", "Second Feed");
+    add_feed_row(&conn, "rss-acct", "feed-3", "Third Feed");
+    insert_item(&conn, "rss-acct", "feed-1", "a", 100);
+    insert_item(&conn, "rss-acct", "feed-2", "b", 200);
+    insert_item(&conn, "rss-acct", "feed-3", "c", 300);
+    set_folder(&conn, "rss-acct", "feed-2", "  Tech   News ");
+    set_folder(&conn, "rss-acct", "feed-3", "art");
+
+    let listed = folders(&conn, "rss-acct").unwrap();
+    let summary: Vec<(String, String, i64)> = listed
+        .iter()
+        .map(|f| {
+            (
+                f["id"].as_str().unwrap().into(),
+                f["role"].as_str().unwrap().into(),
+                f["unread"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("inbox".into(), "inbox".into(), 3),
+            ("art".into(), "folder".into(), 1),
+            ("Tech News".into(), "folder".into(), 1),
+        ]
+    );
+    assert_eq!(
+        list_unread_count(&conn, "rss-acct", "Tech News").unwrap(),
+        1
+    );
+    // The Inbox ("All feeds") counts every feed, filed or not.
+    assert_eq!(list_unread_count(&conn, "rss-acct", "inbox").unwrap(), 3);
+
+    // A name in another case files it in the folder already there.
+    set_folder(&conn, "rss-acct", "feed-1", "tech news");
+    assert_eq!(folders(&conn, "rss-acct").unwrap().len(), 3);
+    assert_eq!(
+        list_unread_count(&conn, "rss-acct", "Tech News").unwrap(),
+        2
+    );
+    set_folder(&conn, "rss-acct", "feed-1", "");
+
+    // "Inbox" (any case) and a blank name file a feed in no folder. The
+    // folders it leaves stay until they are deleted.
+    set_folder(&conn, "rss-acct", "feed-3", "INBOX");
+    set_folder(&conn, "rss-acct", "feed-2", "  ");
+    assert_eq!(list_unread_count(&conn, "rss-acct", "art").unwrap(), 0);
+    assert_eq!(
+        list_unread_count(&conn, "rss-acct", "Tech News").unwrap(),
+        0
+    );
+    assert_eq!(folders(&conn, "rss-acct").unwrap().len(), 3);
+    assert!(set_feed_folder(&conn, "rss-acct#rss#nope", "x").is_err());
+    assert!(set_feed_folder(&conn, "rss-acct#rss#all", "x").is_err());
+}
+
+#[test]
+fn the_inbox_lists_every_feed_of_every_folder() {
+    let conn = rss_conn_with_feed("rss-acct", "feed-1");
+    add_feed_row(&conn, "rss-acct", "feed-2", "Second Feed");
+    add_feed_row(&conn, "rss-acct", "feed-3", "Third Feed");
+    insert_item(&conn, "rss-acct", "feed-1", "a", 100);
+    insert_item(&conn, "rss-acct", "feed-2", "b", 200);
+    insert_item(&conn, "rss-acct", "feed-3", "c", 300);
+    set_folder(&conn, "rss-acct", "feed-3", "Art");
+
+    let inbox = recent_json(&conn, "rss-acct", "inbox", "", "", 10).unwrap();
+    assert_eq!(
+        thread_ids(&inbox),
+        [
+            "rss-acct#rss#all",
+            "rss-acct#rss#feed-3",
+            "rss-acct#rss#feed-2",
+            "rss-acct#rss#feed-1"
+        ]
+    );
+    assert_eq!(inbox[0]["unread_count"], 3);
+    assert_eq!(inbox[0]["folder_id"], "inbox");
+    // A filed feed's card still says where it is filed.
+    assert_eq!(inbox[1]["folder_id"], "Art");
+
+    // Its All thread holds every feed's items, newest first.
+    let items = read_thread(&conn, "rss-acct#rss#all").unwrap();
+    assert_eq!(items.len(), 3);
+    mark_thread_read(&conn, "rss-acct#rss#all", true).unwrap();
+    assert_eq!(seen_starred(&conn, "feed-3", "c").0, 1);
+    assert_eq!(list_unread_count(&conn, "rss-acct", "inbox").unwrap(), 0);
+}
+
+#[test]
+fn a_folder_lists_its_feeds_under_its_own_all_card() {
+    let conn = rss_conn_with_feed("rss-acct", "feed-1");
+    add_feed_row(&conn, "rss-acct", "feed-2", "Second Feed");
+    add_feed_row(&conn, "rss-acct", "feed-3", "Third Feed");
+    insert_item(&conn, "rss-acct", "feed-1", "a", 100);
+    insert_item(&conn, "rss-acct", "feed-2", "b", 200);
+    insert_item(&conn, "rss-acct", "feed-3", "c", 300);
+    set_folder(&conn, "rss-acct", "feed-1", "News");
+    set_folder(&conn, "rss-acct", "feed-2", "News");
+    set_folder(&conn, "rss-acct", "feed-3", "Art");
+
+    // With every feed filed, the Inbox still lists them all, under an All
+    // card of its own.
+    for list in ["inbox", ""] {
+        let inbox = recent_json(&conn, "rss-acct", list, "", "", 10).unwrap();
+        assert_eq!(inbox.len(), 4, "{list}");
+        assert_eq!(inbox[0]["thread_id"], "rss-acct#rss#all");
+    }
+
+    let news = recent_json(&conn, "rss-acct", "News", "", "", 10).unwrap();
+    let all_id = "rss-acct#rss#all.TmV3cw";
+    assert_eq!(
+        thread_ids(&news),
+        [all_id, "rss-acct#rss#feed-2", "rss-acct#rss#feed-1"]
+    );
+    assert_eq!(news[0]["all_feeds"], true);
+    assert_eq!(news[0]["unread_count"], 2);
+    assert_eq!(news[0]["folder_id"], "News");
+    // Each card says where its feed is filed.
+    assert_eq!(news[1]["folder_id"], "News");
+
+    // One feed in a folder lists no All card.
+    let art = recent_json(&conn, "rss-acct", "Art", "", "", 10).unwrap();
+    assert_eq!(thread_ids(&art), ["rss-acct#rss#feed-3"]);
+
+    // The folder's All thread holds its feeds' items only.
+    let items = read_thread(&conn, all_id).unwrap();
+    let ids: Vec<&str> = items.iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        ids,
+        [format!("{all_id}#feed-1#a"), format!("{all_id}#feed-2#b")]
+    );
+    let (page, cursor) = read_page_json(&conn, all_id, None, Some(1)).unwrap();
+    assert_eq!(page[0]["id"], format!("{all_id}#feed-2#b"));
+    let cursor = cursor.unwrap();
+    let (ts, key) = cursor.strip_prefix("ts:").unwrap().split_once(':').unwrap();
+    let (page, cursor) = read_page_json(
+        &conn,
+        all_id,
+        Some((ts.parse().unwrap(), key.into())),
+        Some(1),
+    )
+    .unwrap();
+    assert_eq!(page[0]["id"], format!("{all_id}#feed-1#a"));
+    assert!(cursor.is_none());
+
+    // Marking it read leaves the other folder's feeds alone.
+    mark_thread_read(&conn, all_id, true).unwrap();
+    assert_eq!(seen_starred(&conn, "feed-1", "a").0, 1);
+    assert_eq!(seen_starred(&conn, "feed-2", "b").0, 1);
+    assert_eq!(seen_starred(&conn, "feed-3", "c").0, 0);
+    mark_thread_read(&conn, all_id, false).unwrap();
+    assert_eq!(seen_starred(&conn, "feed-2", "b").0, 0);
+    assert_eq!(seen_starred(&conn, "feed-1", "a").0, 1);
+    assert!(mark_thread_starred(&conn, all_id, true).is_err());
+
+    // Items are addressed by feed and key, as in the account's All thread.
+    mark_items_starred(&conn, all_id, &["feed-1#a".into()], true).unwrap();
+    assert_eq!(seen_starred(&conn, "feed-1", "a").1, 1);
+}
+
+#[test]
+fn an_all_thread_id_that_names_no_folder_is_no_thread() {
+    let conn = rss_conn_with_feed("rss-acct", "feed-1");
+    insert_item(&conn, "rss-acct", "feed-1", "a", 100);
+    // Not base64url, and an empty folder: neither is an All thread, so they
+    // are read as feeds, which do not exist.
+    for id in ["rss-acct#rss#all.%%", "rss-acct#rss#all."] {
+        assert!(read_thread(&conn, id).unwrap().is_empty(), "{id}");
+    }
+    assert_eq!(
+        all_feeds_scope(&all_feeds_sub_id(Some("a#b/c"))),
+        Some(Some("a#b/c".into()))
+    );
+    assert_eq!(all_feeds_scope("all"), Some(None));
+    assert_eq!(all_feeds_scope("allx"), None);
+}
+
+#[test]
+fn renaming_and_deleting_a_folder_moves_its_feeds() {
+    let conn = rss_conn_with_feed("rss-acct", "feed-1");
+    add_feed_row(&conn, "rss-acct", "feed-2", "Second Feed");
+    add_feed_row(&conn, "rss-acct", "feed-3", "Third Feed");
+    add_feed_row(&conn, "rss-other", "feed-4", "Other Feed");
+    set_folder(&conn, "rss-acct", "feed-1", "News");
+    set_folder(&conn, "rss-acct", "feed-2", "News");
+    set_folder(&conn, "rss-acct", "feed-3", "Art");
+    set_folder(&conn, "rss-other", "feed-4", "News");
+
+    let res = rename_feed_folder(&conn, "rss-acct", "News", " Daily ").unwrap();
+    assert_eq!(res["folder"], "Daily");
+    assert_eq!(res["renamed"], json!([["News", "Daily"]]));
+    let folder_of = |sub: &str| -> String {
+        conn.query_row(
+            "SELECT folder FROM subscriptions WHERE id = ?1",
+            [sub],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(folder_of("feed-1"), "Daily");
+    assert_eq!(folder_of("feed-2"), "Daily");
+    assert_eq!(
+        folder_of("feed-4"),
+        "News",
+        "another account's folder stays"
+    );
+
+    // No merging into another folder (in any case), no blank name, no folder
+    // that isn't; but a folder may change its own case.
+    assert!(rename_feed_folder(&conn, "rss-acct", "Daily", "Art").is_err());
+    assert!(rename_feed_folder(&conn, "rss-acct", "Daily", "ART").is_err());
+    rename_feed_folder(&conn, "rss-acct", "Daily", "DAILY").unwrap();
+    rename_feed_folder(&conn, "rss-acct", "DAILY", "Daily").unwrap();
+    assert!(rename_feed_folder(&conn, "rss-acct", "Daily", " ").is_err());
+    assert!(rename_feed_folder(&conn, "rss-acct", "Nope", "New").is_err());
+    assert_eq!(
+        rename_feed_folder(&conn, "rss-acct", "Daily", "Daily").unwrap()["renamed"],
+        json!([])
+    );
+
+    assert_eq!(
+        delete_feed_folder(&conn, "rss-acct", "Daily").unwrap()["feeds"],
+        2
+    );
+    assert_eq!(folder_of("feed-1"), "");
+    assert_eq!(folder_of("feed-3"), "Art");
+    assert!(delete_feed_folder(&conn, "rss-acct", "inbox").is_err());
+}
+
+#[test]
+fn a_folder_made_empty_lasts_until_deleted_and_the_inbox_keeps_its_name() {
+    let conn = rss_conn_with_feed("rss-acct", "feed-1");
+    let names = |conn: &Connection| -> Vec<String> {
+        folders(conn, "rss-acct")
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(names(&conn), ["All feeds"]);
+
+    let made = create_feed_folder(&conn, "rss-acct", "  Later  Reading ").unwrap();
+    assert_eq!(made["id"], "Later Reading");
+    assert_eq!(names(&conn), ["All feeds", "Later Reading"]);
+    assert!(create_feed_folder(&conn, "rss-acct", "later reading").is_err());
+    assert!(create_feed_folder(&conn, "rss-acct", "Inbox").is_err());
+    assert!(create_feed_folder(&conn, "rss-acct", " ").is_err());
+
+    // Filing a feed in it in another case joins it; the empty one renames.
+    set_folder(&conn, "rss-acct", "feed-1", "LATER READING");
+    assert_eq!(names(&conn), ["All feeds", "Later Reading"]);
+    set_folder(&conn, "rss-acct", "feed-1", "");
+    rename_feed_folder(&conn, "rss-acct", "Later Reading", "Queue").unwrap();
+    assert_eq!(names(&conn), ["All feeds", "Queue"]);
+    delete_feed_folder(&conn, "rss-acct", "Queue").unwrap();
+    assert_eq!(names(&conn), ["All feeds"]);
+
+    // The Inbox lists every feed, so it keeps its name, even one given it
+    // before it did.
+    assert!(rename_feed_folder(&conn, "rss-acct", "inbox", "Reading List").is_err());
+    crate::store::set_account_pref_json(&conn, "rss-acct", "feed_inbox_name", Some(json!("Feed")))
+        .unwrap();
+    assert_eq!(names(&conn), ["All feeds"]);
+    assert_eq!(folders(&conn, "rss-acct").unwrap()[0]["id"], "inbox");
+
+    // No two folders listed under one name: not a folder named like the
+    // Inbox; and never "Inbox", which stands for it.
+    assert!(create_feed_folder(&conn, "rss-acct", "all FEEDS").is_err());
+    create_feed_folder(&conn, "rss-acct", "News").unwrap();
+    assert!(rename_feed_folder(&conn, "rss-acct", "News", "All Feeds").is_err());
+    // Filing a feed under the Inbox's shown name files it in no folder.
+    assert_eq!(
+        set_feed_folder(&conn, "rss-acct#rss#feed-1", "ALL FEEDS").unwrap()["folder"],
+        ""
+    );
+
+    // Filing an unknown feed keeps no folder for it.
+    assert!(set_feed_folder(&conn, "rss-acct#rss#nope", "Ghost").is_err());
+    assert!(move_feed(&conn, "rss-acct#rss#nope", "rss-acct", Some("Ghost")).is_err());
+    assert_eq!(names(&conn), ["All feeds", "News"]);
+}
+
+#[test]
+fn an_export_titled_like_one_from_before_folders_keeps_its_folder() {
+    let conn = Connection::open_in_memory().unwrap();
+    crate::store::run_migrations(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO accounts(id, engine, provider, display_name, config)
+             VALUES('rss-src', 'rss', 'rss', 'Meron Feeds', '{}')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO subscriptions(id, account, url, title, feed_title, enabled, folder)
+             VALUES('feed-1', 'rss-src', 'https://a.example/feed.xml', 'A', 'A', 1, 'News')",
+        [],
+    )
+    .unwrap();
+    let opml = export_opml(&conn, "rss-src").unwrap();
+
+    let dst = Connection::open_in_memory().unwrap();
+    crate::store::run_migrations(&dst).unwrap();
+    dst.execute(
+        "INSERT INTO accounts(id, engine, provider, display_name, config)
+             VALUES('rss-dst', 'rss', 'rss', 'Dest', '{}')",
+        [],
+    )
+    .unwrap();
+    let db = Mutex::new(dst);
+    assert_eq!(import_opml(&db, &opml, "rss-dst").unwrap(), 1);
+    assert_eq!(
+        feed_folders(&db.lock().unwrap(), "rss-dst"),
+        [("https://a.example/feed.xml".into(), "News".into())]
+    );
+}
+
+#[test]
+fn feed_settings_filter_initial_add_and_survive_readding_and_sync() {
+    let url = serve_feed(SAMPLE_RSS);
+    let conn = Connection::open_in_memory().unwrap();
+    store::run_migrations(&conn).unwrap();
+    let db = Mutex::new(conn);
+    let account = add(&db, "", "News", None).unwrap();
+    let account = account["id"].as_str().unwrap();
+    let thread = format_thread_id(account, &rss_subscription_id(&url));
+    let settings = FeedSettings {
+        title_allowlist: " Unrelated, POST ".into(),
+        title_blocklist: "second POST".into(),
+        ..FeedSettings::default()
+    };
+    add_feed(&db, account, &url, Some("News"), Some(settings.clone())).unwrap();
+    add_feed(&db, account, &url, None, None).unwrap();
+    assert!(sync_account(&db, account).unwrap().is_empty());
+    let conn = db.lock().unwrap();
+    assert_eq!(
+        feed_settings(&conn, &json!({"thread_id": thread})).unwrap(),
+        json!(settings)
+    );
+    let (messages, _) = read_page_json(&conn, &thread, None, None).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["subject"], "First post");
+    assert!(
+        folders(&conn, account)
+            .unwrap()
+            .iter()
+            .any(|folder| folder["name"] == "News")
+    );
+}
+
+#[test]
+fn retention_prunes_immediately_and_does_not_reintroduce_undated_entries_on_sync() {
+    let url = serve_feed(SAMPLE_RSS);
+    let conn = Connection::open_in_memory().unwrap();
+    store::run_migrations(&conn).unwrap();
+    let db = Mutex::new(conn);
+    let account = add(&db, &url, "News", None).unwrap();
+    let account = account["id"].as_str().unwrap();
+    let thread = format_thread_id(account, &rss_subscription_id(&url));
+    let remaining_key = {
+        let conn = db.lock().unwrap();
+        let (initial, _) = read_page_json(&conn, &thread, None, None).unwrap();
+        assert_eq!(initial.len(), 2);
+        feed_settings(
+            &conn,
+            &json!({"thread_id": thread, "settings": {"retention_limit": 1}}),
+        )
+        .unwrap();
+        let (remaining, _) = read_page_json(&conn, &thread, None, None).unwrap();
+        assert_eq!(remaining.len(), 1);
+        remaining[0]["id"].clone()
+    };
+    assert!(sync_account(&db, account).unwrap().is_empty());
+    let conn = db.lock().unwrap();
+    let (remaining, _) = read_page_json(&conn, &thread, None, None).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["id"], remaining_key);
+    feed_settings(
+        &conn,
+        &json!({"thread_id": thread, "settings": {"retention_limit": 0}}),
+    )
+    .unwrap();
+    drop(conn);
+    assert!(sync_account(&db, account).unwrap().is_empty());
+    let (messages, _) = read_page_json(&db.lock().unwrap(), &thread, None, None).unwrap();
+    assert_eq!(messages.len(), 2);
+    let restored = messages
+        .iter()
+        .find(|message| message["id"] != remaining_key)
+        .unwrap();
+    assert_eq!(restored["unread"], false);
+}
+
+#[test]
+fn account_retention_applies_to_feeds_without_their_own_and_spares_starred() {
+    let followed = serve_feed(SAMPLE_RSS);
+    let own = serve_feed(SAMPLE_RSS);
+    let conn = Connection::open_in_memory().unwrap();
+    store::run_migrations(&conn).unwrap();
+    let db = Mutex::new(conn);
+    let account = add(&db, &followed, "News", None).unwrap();
+    let account = account["id"].as_str().unwrap();
+    let keep_all = FeedSettings {
+        retention_limit: Some(0),
+        ..FeedSettings::default()
+    };
+    add_feed(&db, account, &own, None, Some(keep_all)).unwrap();
+    let followed_sub = rss_subscription_id(&followed);
+    let own_sub = rss_subscription_id(&own);
+    let count = |conn: &Connection, sub: &str| -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE account = ?1 AND folder = ?2",
+            params![account, sub],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let star_oldest = |conn: &Connection, starred: bool| {
+        conn.execute(
+            "UPDATE messages SET starred = ?3 WHERE rowid = (
+               SELECT rowid FROM messages WHERE account = ?1 AND folder = ?2 ORDER BY date LIMIT 1)",
+            params![account, followed_sub, starred],
+        )
+        .unwrap();
+    };
+    {
+        let conn = db.lock().unwrap();
+        assert_eq!(
+            (count(&conn, &followed_sub), count(&conn, &own_sub)),
+            (2, 2)
+        );
+        // A feed added without a limit of its own follows the account.
+        let thread = format_thread_id(account, &followed_sub);
+        assert_eq!(
+            feed_settings(&conn, &json!({"thread_id": thread})).unwrap()["retention_limit"],
+            Value::Null
+        );
+
+        // Starred articles are neither removed nor counted.
+        star_oldest(&conn, true);
+        assert_eq!(set_account_retention(&conn, account, 1).unwrap(), 0);
+        assert_eq!(count(&conn, &followed_sub), 2);
+        star_oldest(&conn, false);
+        assert_eq!(set_account_retention(&conn, account, 1).unwrap(), 1);
+        assert_eq!(account_retention_limit(&conn, account).unwrap(), 1);
+        // The feed with its own "keep all" is left alone.
+        assert_eq!(
+            (count(&conn, &followed_sub), count(&conn, &own_sub)),
+            (1, 2)
+        );
+
+        // Raising the default lets the pruned entry back on the next sync.
+        assert_eq!(set_account_retention(&conn, account, 0).unwrap(), 0);
+    }
+    assert!(sync_account(&db, account).unwrap().is_empty());
+    let conn = db.lock().unwrap();
+    assert_eq!(count(&conn, &followed_sub), 2);
+}
+
+#[test]
+fn opted_in_articles_are_cached_on_not_modified_and_survive_feed_refresh() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let article_requests = Arc::new(AtomicUsize::new(0));
+    let requests = article_requests.clone();
+    let offline = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = offline.clone();
+    let feed = SAMPLE_RSS.replace("https://example.com/", &format!("http://{addr}/"));
+    let server = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stopped.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut stream = stream.unwrap();
+            let headers: Vec<_> = BufReader::new(&stream)
+                .lines()
+                .map_while(Result::ok)
+                .take_while(|line| !line.is_empty())
+                .collect();
+            let (status, mime, body) = if headers[0].starts_with("GET /feed.xml ") {
+                if headers
+                    .iter()
+                    .any(|line| line.to_ascii_lowercase().starts_with("if-none-match:"))
+                {
+                    ("304 Not Modified", "application/rss+xml", "")
+                } else {
+                    ("200 OK", "application/rss+xml", feed.as_str())
+                }
+            } else {
+                requests.fetch_add(1, Ordering::Relaxed);
+                if headers[0].starts_with("GET /1 ") {
+                    (
+                        "200 OK",
+                        "text/html",
+                        "<nav>Navigation</nav><article><p>The complete article.</p><p>More reporting &amp; &lt;details&gt;.</p><pre>fn main() {\n    run();\n}</pre><script>ignore this</script></article>",
+                    )
+                } else {
+                    ("503 Service Unavailable", "text/html", "Try later")
+                }
+            };
+            write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+
+    let url = format!("http://{addr}/feed.xml");
+    let conn = Connection::open_in_memory().unwrap();
+    store::run_migrations(&conn).unwrap();
+    let db = Mutex::new(conn);
+    let account = add(&db, &url, "News", None).unwrap();
+    let account = account["id"].as_str().unwrap();
+    let thread = format_thread_id(account, &rss_subscription_id(&url));
+    sync_account(&db, account).unwrap();
+    assert_eq!(article_requests.load(Ordering::Relaxed), 0);
+    feed_settings(
+        &db.lock().unwrap(),
+        &json!({"thread_id": thread, "settings": {"fetch_full_article": true}}),
+    )
+    .unwrap();
+    sync_account(&db, account).unwrap();
+    assert_eq!(article_requests.load(Ordering::Relaxed), 2);
+
+    // A changed filter clears the validators and causes a full feed refresh.
+    // It preserves both the downloaded text and the failed-download backoff.
+    feed_settings(
+        &db.lock().unwrap(),
+        &json!({"thread_id": thread, "settings": {
+            "fetch_full_article": true, "title_allowlist": "post"
+        }}),
+    )
+    .unwrap();
+    sync_account(&db, account).unwrap();
+    assert_eq!(article_requests.load(Ordering::Relaxed), 2);
+    for expected_requests in [3, 4, 4] {
+        db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE messages SET json = json_set(json, '$.article_attempt', 1)
+             WHERE account = ?1 AND subject = 'Second post'",
+                [account],
+            )
+            .unwrap();
+        sync_account(&db, account).unwrap();
+        assert_eq!(article_requests.load(Ordering::Relaxed), expected_requests);
+    }
+    offline.store(true, Ordering::Relaxed);
+    std::net::TcpStream::connect(addr).unwrap();
+    server.join().unwrap();
+
+    let (messages, _) = read_page_json(&db.lock().unwrap(), &thread, None, None).unwrap();
+    let full = messages
+        .iter()
+        .find(|message| message["subject"] == "First post")
+        .unwrap();
+    assert_eq!(
+        full["body"],
+        "The complete article.\n\nMore reporting & <details>.\n\nfn main() {\n    run();\n}"
+    );
+    let html = full["body_html"].as_str().unwrap();
+    assert!(html.contains("white-space:pre-wrap"));
+    assert!(html.contains("More reporting &amp; &lt;details&gt;."));
+    assert!(html.contains("fn main() {\n    run();\n}"));
+    let fallback = messages
+        .iter()
+        .find(|message| message["subject"] == "Second post")
+        .unwrap();
+    assert_eq!(fallback["body"], "And the second.");
+
+    let conn = db.lock().unwrap();
+    feed_settings(&conn, &json!({"thread_id": thread, "settings": {}})).unwrap();
+    let (messages, _) = read_page_json(&conn, &thread, None, None).unwrap();
+    let first = messages
+        .iter()
+        .find(|message| message["subject"] == "First post")
+        .unwrap();
+    assert_ne!(first["body"], full["body"]);
+}
+
+/// [`item_message`] as the JSON the frontends get.
+#[allow(clippy::too_many_arguments)]
+fn item_json(
+    account: &str,
+    thread_sub_id: &str,
+    sub_id: &str,
+    sub_title: &str,
+    item_key: &str,
+    subject: &str,
+    unread: bool,
+    starred: bool,
+    extra_json: &str,
+    body_html: Option<&str>,
+    load_remote_images: bool,
+) -> Value {
+    serde_json::to_value(item_message(
+        account,
+        thread_sub_id,
+        sub_id,
+        sub_title,
+        item_key,
+        subject,
+        unread,
+        starred,
+        extra_json,
+        body_html,
+        load_remote_images,
+    ))
+    .unwrap()
 }

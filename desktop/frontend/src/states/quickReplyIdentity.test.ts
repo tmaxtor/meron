@@ -1,3 +1,4 @@
+import { testAccount } from '../test/account'
 import { beforeEach, describe, expect, it } from 'bun:test'
 import type { Message } from '../types'
 import { openReplyInFullEditor, replyToMessage, editAsNewMessage, forwardMessage } from './compose'
@@ -62,7 +63,7 @@ describe('quick reply send-as identity', () => {
     ui$.selectedThread.set('')
     ui$.selectedAccount.set('acc-1')
     accounts$.set([
-      {
+      testAccount({
         id: 'acc-1',
         email: 'me@example.com',
         display_name: 'Me',
@@ -75,7 +76,7 @@ describe('quick reply send-as identity', () => {
         smtp_port: 465,
         tls: true,
         aliases: [{ email: 'sales@example.com', name: 'Sales' }],
-      },
+      }),
     ])
     ;(window as any).go = {
       main: {
@@ -125,7 +126,11 @@ describe('quick reply send-as identity', () => {
       {
         ...accounts$.get()[0],
         email: 'alex@personal.example',
-        aliases: [{ email: 'alex@other.example' }, { email: 'dev@personal.example' }, { email: 'alex@work.example' }],
+        aliases: [
+          { email: 'alex@other.example', name: '' },
+          { email: 'dev@personal.example', name: '' },
+          { email: 'alex@work.example', name: '' },
+        ],
       },
     ])
     const inbound = setUpThread({ to, cc })
@@ -164,6 +169,50 @@ describe('quick reply send-as identity', () => {
 
     expect(quickReplyFromState().selected?.email).toBe('support@example.com')
     expect(resolveQuickReplyFrom(inbound, accounts$.get()[0])).toBe('support@example.com')
+  })
+
+  it('replies to forwarded mail from an alias linked to the account that sends it', () => {
+    const archive = accounts$.get()[0]
+    accounts$.set([
+      { ...archive, aliases: [{ email: 'contact@example.com', name: '', send_via: 'acc-contact' }] },
+      { ...archive, id: 'acc-contact', email: 'contact@example.com', display_name: 'Contact', aliases: [] },
+    ])
+    const inbound = setUpThread({ to: 'contact@example.com' })
+
+    // The reply stays on the receiving account, from the linked alias, and says
+    // whose server sends it.
+    const { selected } = quickReplyFromState()
+    expect(selected?.email).toBe('contact@example.com')
+    expect(selected?.via).toBe('Contact')
+    expect(resolveQuickReplyFrom(inbound, accounts$.get()[0])).toBe('contact@example.com')
+  })
+
+  it('names the server of an alias that sends through its own', () => {
+    accounts$.set([
+      {
+        ...accounts$.get()[0],
+        aliases: [
+          {
+            email: 'sales@example.com',
+            name: '',
+            send_via: 'acc-1',
+            smtp: { host: 'smtp.relay.example', port: 587, security: 'starttls', user: '' },
+          },
+        ],
+      },
+    ])
+    setUpThread()
+
+    expect(quickReplyFromState().selected?.via).toBe('smtp.relay.example')
+  })
+
+  it('names no sending account for an alias linked to one that is gone', () => {
+    accounts$.set([
+      { ...accounts$.get()[0], aliases: [{ email: 'sales@example.com', name: '', send_via: 'acc-gone' }] },
+    ])
+    setUpThread()
+
+    expect(quickReplyFromState().selected?.via).toBeUndefined()
   })
 
   it('ignores an inbound message from a shared address configured as an alias', () => {

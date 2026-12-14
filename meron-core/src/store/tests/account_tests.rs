@@ -367,6 +367,151 @@ fn signature_param_validates_its_mode_and_size() {
 }
 
 #[test]
+fn named_signatures_mirror_their_default_into_html() {
+    let sig = AccountSignature::from_param(Some(&json!({
+        "mode": "custom",
+        "html": "stale",
+        "signatures": [
+            {"id": "en", "name": " English ", "html": "<p>Ping</p>"},
+            {"id": "es", "name": "Español", "html": "<p>Ping (ES)</p>"},
+        ],
+        "defaultId": "es",
+    })))
+    .unwrap()
+    .unwrap();
+    assert_eq!(sig.html, "<p>Ping (ES)</p>");
+    assert_eq!(sig.default_id.as_deref(), Some("es"));
+    assert_eq!(sig.signatures[0].name, "English");
+
+    // A custom mode without a valid default falls back to the first signature.
+    let sig = AccountSignature::from_param(Some(&json!({
+        "mode": "custom",
+        "signatures": [{"id": "en", "html": "<p>Ping</p>"}],
+        "defaultId": "gone",
+    })))
+    .unwrap()
+    .unwrap();
+    assert_eq!(sig.default_id.as_deref(), Some("en"));
+    assert_eq!(sig.html, "<p>Ping</p>");
+
+    // Clearing everything is no override at all.
+    assert!(
+        AccountSignature::from_param(Some(
+            &json!({"mode": "global", "html": "", "signatures": []})
+        ))
+        .unwrap()
+        .is_none()
+    );
+}
+
+#[test]
+fn named_signatures_are_validated() {
+    let one = |sig: Value| {
+        AccountSignature::from_param(Some(&json!({"mode": "custom", "signatures": [sig]})))
+    };
+    assert!(one(json!({"name": "No id", "html": "<p>x</p>"})).is_err());
+    assert!(one(json!({"id": "a", "name": "n".repeat(MAX_SIGNATURE_NAME + 1)})).is_err());
+    assert!(one(json!({"id": "a", "html": "x".repeat(MAX_SIGNATURE_HTML + 1)})).is_err());
+    assert!(
+        AccountSignature::from_param(Some(&json!({
+            "mode": "custom",
+            "signatures": [{"id": "a"}, {"id": "a"}],
+        })))
+        .is_err()
+    );
+    let many: Vec<Value> = (0..=MAX_SIGNATURES)
+        .map(|i| json!({"id": i.to_string()}))
+        .collect();
+    assert!(
+        AccountSignature::from_param(Some(&json!({"mode": "custom", "signatures": many}))).is_err()
+    );
+}
+
+#[test]
+fn a_single_signature_writer_keeps_the_other_signatures() {
+    let conn = Connection::open_in_memory().unwrap();
+    db::run_migrations(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO accounts(id, engine, provider, prefs) VALUES('acct', 'mail', 'custom', '{}')",
+        [],
+    )
+    .unwrap();
+    let stored = |conn: &Connection| list_accounts(conn).unwrap()[0]["signature"].clone();
+
+    let full = json!({
+        "mode": "custom",
+        "html": "<p>Ping</p>",
+        "signatures": [
+            {"id": "en", "name": "English", "html": "<p>Ping</p>"},
+            {"id": "es", "name": "Español", "html": "<p>Ping (ES)</p>"},
+        ],
+        "defaultId": "en",
+    });
+    set_account_signature(&conn, "acct", Some(&full)).unwrap();
+    assert_eq!(stored(&conn), full);
+
+    // An older build edits "the" signature: that is the default one.
+    set_account_signature(
+        &conn,
+        "acct",
+        Some(&json!({"mode": "custom", "html": "<p>Pong</p>"})),
+    )
+    .unwrap();
+    let sig = stored(&conn);
+    assert_eq!(sig["html"], "<p>Pong</p>");
+    assert_eq!(sig["signatures"][0]["html"], "<p>Pong</p>");
+    assert_eq!(sig["signatures"][1]["html"], "<p>Ping (ES)</p>");
+
+    // Switching off or back to the app-wide signature keeps them all.
+    set_account_signature(
+        &conn,
+        "acct",
+        Some(&json!({"mode": "none", "html": "<p>Pong</p>"})),
+    )
+    .unwrap();
+    assert_eq!(stored(&conn)["mode"], "none");
+    assert_eq!(stored(&conn)["signatures"].as_array().unwrap().len(), 2);
+    set_account_signature(&conn, "acct", None).unwrap();
+    assert_eq!(stored(&conn)["mode"], "global");
+    assert_eq!(stored(&conn)["defaultId"], "en");
+    assert_eq!(stored(&conn)["signatures"].as_array().unwrap().len(), 2);
+
+    // A full writer replaces the list, and can empty it.
+    set_account_signature(
+        &conn,
+        "acct",
+        Some(&json!({"mode": "global", "signatures": []})),
+    )
+    .unwrap();
+    assert_eq!(stored(&conn), Value::Null);
+}
+
+#[test]
+fn a_single_signature_writer_adds_a_default_it_never_saw() {
+    let mut existing = AccountSignature::from_param(Some(&json!({
+        "mode": "none",
+        "signatures": [{"id": "en", "name": "English", "html": "<p>Ping</p>"}],
+    })))
+    .unwrap()
+    .unwrap();
+    existing.default_id = None;
+    let sig = AccountSignature::merged(
+        Some(&json!({"mode": "custom", "html": "<p>New</p>"})),
+        Some(&existing),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(sig.signatures.len(), 2);
+    assert_eq!(sig.signatures[0].html, "<p>Ping</p>");
+    assert_eq!(sig.signatures[1].html, "<p>New</p>");
+    assert_eq!(
+        sig.default_id.as_deref(),
+        Some(sig.signatures[1].id.as_str())
+    );
+    assert_eq!(sig.html, "<p>New</p>");
+}
+
+#[test]
 fn save_sent_copy_pref_round_trips_and_can_be_cleared() {
     let conn = Connection::open_in_memory().unwrap();
     db::run_migrations(&conn).unwrap();
@@ -475,6 +620,192 @@ fn resolve_send_from_honors_account_address_login_and_aliases() {
         resolve("quiet@example.com").unwrap(),
         ("quiet@example.com".to_string(), "Me".to_string())
     );
+}
+
+/// An alias linked to another account sends through that account's SMTP
+/// server; anything else, or a link to an account that is gone (or is a feed
+/// reader, or is the alias's own), sends through the alias's own account. A
+/// server of the alias's own wins over a link.
+#[test]
+fn alias_transport_follows_a_link_or_the_aliases_own_server() {
+    let conn = test_conn();
+    conn.execute(
+        "INSERT INTO accounts(id, engine, email, prefs)
+         VALUES('archive', 'mail', 'archive@example.net',
+                '{\"aliases\":[{\"email\":\"Contact@Example.com\",\"send_via\":\"contact\"},
+                               {\"email\":\"plain@example.com\"},
+                               {\"email\":\"gone@example.com\",\"send_via\":\"missing\"},
+                               {\"email\":\"feed@example.com\",\"send_via\":\"feeds\"},
+                               {\"email\":\"self@example.com\",\"send_via\":\"archive\"},
+                               {\"email\":\"news@example.com\",\"send_via\":\"contact\",
+                                \"smtp\":{\"host\":\" smtp.relay.example \",\"port\":0,\"security\":\"STARTTLS\",\"user\":\"news\"}},
+                               {\"email\":\"blank@example.com\",\"smtp\":{\"host\":\"\",\"port\":25}}]}'),
+               ('contact', 'mail', 'contact@example.com', '{}'),
+               ('feeds', 'rss', '', '{}')",
+        [],
+    )
+    .unwrap();
+    let via = |from| alias_transport(&conn, "archive", from).unwrap();
+    let account = |id: &str| Some(AliasTransport::Account(id.to_string()));
+
+    assert_eq!(via(" contact@example.COM "), account("contact"));
+    assert_eq!(via("archive@example.net"), None);
+    assert_eq!(via("plain@example.com"), None);
+    assert_eq!(via("gone@example.com"), None);
+    assert_eq!(via("feed@example.com"), None);
+    assert_eq!(via("self@example.com"), None);
+    assert_eq!(via("blank@example.com"), None);
+    assert_eq!(via(""), None);
+    assert_eq!(
+        via("news@example.com"),
+        Some(AliasTransport::Smtp(AliasSmtp {
+            host: "smtp.relay.example".into(),
+            port: 587,
+            security: "starttls".into(),
+            user: "news".into(),
+        }))
+    );
+    // The link is the alias's account's alone: the other account sending as
+    // its own address goes through its own server.
+    assert_eq!(
+        alias_transport(&conn, "contact", "contact@example.com").unwrap(),
+        None
+    );
+    // The alias is still one the account sends as, under its own address.
+    assert_eq!(
+        resolve_send_from(
+            &conn,
+            "archive",
+            "archive@example.net",
+            "contact@example.com"
+        )
+        .unwrap()
+        .0,
+        "Contact@Example.com"
+    );
+}
+
+/// A list saved over the aliases (the settings card, MCP, Android) cannot give
+/// an alias a server, move it to another, or keep one when the alias goes:
+/// the password saved for a server must never follow it somewhere else.
+#[test]
+fn saving_the_alias_list_keeps_each_aliases_server_and_forgets_removed_ones() {
+    let conn = test_conn();
+    conn.execute(
+        "INSERT INTO accounts(id, engine, email, prefs)
+         VALUES('acct', 'mail', 'me@example.com',
+                '{\"aliases\":[{\"email\":\"news@example.com\",
+                                \"smtp\":{\"host\":\"smtp.relay.example\",\"port\":587,\"security\":\"starttls\",\"user\":\"news\"}},
+                               {\"email\":\"old@example.com\",
+                                \"smtp\":{\"host\":\"smtp.old.example\",\"port\":465}}]}')",
+        [],
+    )
+    .unwrap();
+    let alias = |email: &str, send_via: &str, smtp: Option<AliasSmtp>| Alias {
+        email: email.into(),
+        name: String::new(),
+        send_via: send_via.into(),
+        smtp,
+    };
+    let evil = AliasSmtp {
+        host: "smtp.evil.example".into(),
+        port: 25,
+        security: "none".into(),
+        user: "news".into(),
+    };
+    let gone = replace_account_aliases(
+        &conn,
+        "acct",
+        vec![
+            alias(" NEWS@example.com ", "other", Some(evil.clone())),
+            alias("new@example.com", "acct", Some(evil)),
+            alias("new@example.com", "", None),
+            alias("  ", "", None),
+        ],
+    )
+    .unwrap();
+
+    let old_server = AliasSmtp {
+        host: "smtp.old.example".into(),
+        port: 465,
+        ..Default::default()
+    };
+    assert_eq!(
+        gone,
+        vec![alias_smtp_secret_key(
+            "acct",
+            "old@example.com",
+            &old_server
+        )]
+    );
+    let saved = account_aliases(&conn, "acct").unwrap();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0].email, "NEWS@example.com");
+    assert_eq!(saved[0].smtp.as_ref().unwrap().host, "smtp.relay.example");
+    // A server of its own leaves no room for a link.
+    assert_eq!(saved[0].send_via, "");
+    assert!(saved[1].smtp.is_none());
+    assert_eq!(saved[1].send_via, "");
+
+    // The server's own command sets it and clears the link, or takes it away.
+    assert!(set_alias_smtp(&conn, "acct", "new@example.com", saved[0].smtp.clone()).unwrap());
+    assert!(account_aliases(&conn, "acct").unwrap()[1].smtp.is_some());
+    assert!(set_alias_smtp(&conn, "acct", "news@example.com", None).unwrap());
+    assert!(account_aliases(&conn, "acct").unwrap()[0].smtp.is_none());
+    assert!(!set_alias_smtp(&conn, "acct", "nobody@example.com", None).unwrap());
+    assert_eq!(
+        alias_smtp_secret_keys(&conn, "acct"),
+        vec![alias_smtp_secret_key(
+            "acct",
+            "new@example.com",
+            saved[0].smtp.as_ref().unwrap()
+        )]
+    );
+}
+
+/// The password of an alias's server is stored under a key naming the server,
+/// so a server changed on another device (the alias list syncs, passwords
+/// don't) finds no password here instead of this server's.
+#[test]
+fn an_alias_servers_password_is_keyed_by_the_server() {
+    let server = AliasSmtp {
+        host: "smtp.relay.example".into(),
+        port: 587,
+        security: "starttls".into(),
+        user: "news".into(),
+    };
+    let key = |smtp: &AliasSmtp| alias_smtp_secret_key("acct", "news@example.com", smtp);
+    let spelled = AliasSmtp {
+        host: " SMTP.Relay.example. ".into(),
+        security: "STARTTLS".into(),
+        ..server.clone()
+    };
+    assert_eq!(key(&server), key(&spelled));
+    assert_eq!(
+        key(&server),
+        alias_smtp_secret_key("acct", " NEWS@example.com", &server)
+    );
+    for other in [
+        AliasSmtp {
+            host: "smtp.evil.example".into(),
+            ..server.clone()
+        },
+        AliasSmtp {
+            port: 2525,
+            ..server.clone()
+        },
+        AliasSmtp {
+            security: "none".into(),
+            ..server.clone()
+        },
+        AliasSmtp {
+            user: "other".into(),
+            ..server.clone()
+        },
+    ] {
+        assert_ne!(key(&server), key(&other), "{other:?}");
+    }
+    assert!(key(&server).starts_with("alias-smtp:acct:news@example.com:"));
 }
 
 /// An address the account doesn't own must fail the send rather than quietly
@@ -844,4 +1175,53 @@ fn set_account_proxy_replaces_only_the_proxy_entry() {
     assert_eq!(creds.host, "imap.example.com");
     assert_eq!(creds.smtp_port, 587);
     assert!(creds.smtp_starttls);
+}
+
+/// Whose mail a reply treats as another account's: every address but the
+/// account's own, aliases included, and every address at all to the local
+/// account, which takes them all on.
+#[test]
+fn other_self_addrs_are_every_other_accounts_addresses() {
+    let conn = test_conn();
+    conn.execute(
+        "INSERT INTO accounts(id, engine, email, sender_name, prefs)
+         VALUES('a', 'mail', 'A@example.com', 'A',
+                '{\"aliases\":[{\"email\":\"b@example.net\"}]}'),
+               ('b', 'mail', 'b@example.net', 'B', '{}')",
+        [],
+    )
+    .unwrap();
+    let set = |list: &[&str]| -> std::collections::HashSet<String> {
+        list.iter().map(|addr| addr.to_string()).collect()
+    };
+    assert_eq!(other_self_addrs(&conn, "a"), set(&["b@example.net"]));
+    // `a` can send as `b`'s primary, which is still `b`'s own.
+    assert_eq!(other_self_addrs(&conn, "b"), set(&["a@example.com"]));
+    assert_eq!(
+        other_self_addrs(&conn, LOCAL_ACCOUNT_ID),
+        set(&["a@example.com", "b@example.net"])
+    );
+}
+
+/// A Sent mailbox by its SPECIAL-USE flag counts whatever its localized name,
+/// and a local folder never does.
+#[test]
+fn in_sent_mailbox_reads_the_special_use_flag() {
+    let conn = test_conn();
+    conn.execute(
+        "INSERT INTO folders(account, name, special_use) VALUES('acc', '[Google Mail]/Gesendet', 'sent')",
+        [],
+    )
+    .unwrap();
+    assert!(in_sent_mailbox(&conn, "acc", "[Google Mail]/Gesendet"));
+    assert!(in_sent_mailbox(&conn, "acc", "Sent"));
+    assert!(!in_sent_mailbox(&conn, "acc", "INBOX"));
+    assert!(!in_sent_mailbox(&conn, LOCAL_ACCOUNT_ID, "Sent"));
+    // A folder named Sent that the server flags as something else is not.
+    conn.execute(
+        "INSERT INTO folders(account, name, special_use) VALUES('acc', 'Sent', 'archive')",
+        [],
+    )
+    .unwrap();
+    assert!(!in_sent_mailbox(&conn, "acc", "Sent"));
 }

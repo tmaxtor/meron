@@ -1,57 +1,6 @@
 package meron
 
-type Account struct {
-	ID                string  `json:"id"`
-	Email             string  `json:"email"`
-	DisplayName       string  `json:"display_name"`
-	SenderName        string  `json:"sender_name"`
-	AvatarURL         string  `json:"avatar_url,omitempty"`
-	Provider          string  `json:"provider"`
-	AuthType          string  `json:"auth_type"`
-	IMAPHost          string  `json:"imap_host"`
-	IMAPPort          uint16  `json:"imap_port"`
-	SMTPHost          string  `json:"smtp_host"`
-	SMTPPort          uint16  `json:"smtp_port"`
-	TLS               bool    `json:"tls"`
-	StartTLS          bool    `json:"starttls"`
-	SMTPTLS           bool    `json:"smtp_tls"`
-	SMTPStartTLS      bool    `json:"smtp_starttls"`
-	LoadRemoteImages  bool    `json:"load_remote_images"`
-	ConversationHTML  bool    `json:"conversation_html"`
-	SaveSentCopy      *bool   `json:"save_sent_copy"`
-	InviteCalendar    *string `json:"invite_calendar"` // "" this device, nil the app-wide choice
-	ChatWallpaper     any     `json:"chat_wallpaper,omitempty"`
-	Color             string  `json:"color,omitempty"`
-	IncludedInUnified bool    `json:"included_in_unified"`
-	Muted             bool    `json:"muted"`
-	Paused            bool    `json:"paused"`
-	NeedsReconnect    bool    `json:"needs_reconnect,omitempty"`
-	FromSync          bool    `json:"from_sync,omitempty"`
-	FeedURL           string  `json:"feed_url,omitempty"`
-	AccessToken       string  `json:"access_token,omitempty"`
-	RefreshToken      string  `json:"refresh_token,omitempty"`
-	TokenExpiresAt    int64   `json:"token_expires_at,omitempty"`
-	SortOrder         int     `json:"sort_order"`
-	Aliases           []Alias `json:"aliases,omitempty"`
-	// Signature is the per-account override ({mode, html}); absent means the
-	// account follows the app-wide signature. Passed through untyped, like
-	// Proxy and ChatWallpaper — the engine owns its shape and validates it.
-	Signature any `json:"signature,omitempty"`
-	// Proxy is passed through untyped: the engine owns its shape, and the
-	// bridge has no reason to interpret it.
-	Proxy any `json:"proxy,omitempty"`
-	// CertPin and SMTPCertPin are the server certificates this account
-	// accepted, if any, so a reconnect keeps them instead of re-asking.
-	CertPin     string `json:"cert_pin,omitempty"`
-	SMTPCertPin string `json:"smtp_cert_pin,omitempty"`
-}
-
-// Alias is a send-as identity for an account: an address the user owns plus an
-// optional From display name (blank falls back to the account's sender name).
-type Alias struct {
-	Email string `json:"email"`
-	Name  string `json:"name,omitempty"`
-}
+// Account, Alias and AliasSMTP are generated from meron-core (protocol_gen.go).
 
 type Folder struct {
 	ID        string `json:"id"`
@@ -93,19 +42,19 @@ type Message struct {
 	UnreadCount uint32 `json:"unread_count,omitempty"`
 	// MessageCount is every message in the thread, read or not; 0 when the
 	// core did not group (raw message rows, RSS items).
-	MessageCount   uint32   `json:"message_count,omitempty"`
-	Starred        bool     `json:"starred"`
-	Tags           []string `json:"tags,omitempty"`
-	HasDraft       bool     `json:"has_draft,omitempty"`
-	HasAttachments bool     `json:"has_attachments"`
-	Attachments    any      `json:"attachments,omitempty"`
+	MessageCount   uint32       `json:"message_count,omitempty"`
+	Starred        bool         `json:"starred"`
+	Tags           []string     `json:"tags,omitempty"`
+	HasDraft       bool         `json:"has_draft,omitempty"`
+	HasAttachments bool         `json:"has_attachments"`
+	Attachments    []Attachment `json:"attachments,omitempty"`
 	// Invite is the calendar event the message carries (meron-core/src/calendar.rs).
-	Invite any `json:"invite,omitempty"`
+	Invite *MessageInvite `json:"invite,omitempty"`
 	// Reply carries the core's reply and reply-all recipients for this message
 	// (see meron-core/src/reply.rs), so every client addresses a reply the same
 	// way. Absent on thread cards, which have no recipient headers to work from.
-	Reply            any    `json:"reply,omitempty"`
-	OriginalThreadID string `json:"original_thread_id,omitempty"`
+	Reply            *MessageReply `json:"reply,omitempty"`
+	OriginalThreadID string        `json:"original_thread_id,omitempty"`
 	// RecipientOverflow is the count of additional recipients beyond the one shown
 	// on an outbound thread card (for a "+N" hint); 0 for inbound/single-recipient.
 	RecipientOverflow uint32 `json:"recipient_overflow,omitempty"`
@@ -122,7 +71,7 @@ type Message struct {
 	Encrypted string `json:"encrypted,omitempty"`
 	// Crypto is a message's OpenPGP state as the core shapes it for display
 	// (meron-core openpgp::mime::view_json).
-	Crypto any `json:"crypto,omitempty"`
+	Crypto *MessageCrypto `json:"crypto,omitempty"`
 }
 
 // ThreadFile is one attachment named on a thread card.

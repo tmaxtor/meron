@@ -17,6 +17,8 @@ import { unifiedFolders } from '../lib/unifiedFolders'
 import { findLocalThread, mail$ } from './mail'
 import { closeMessageTabs } from './compose'
 import { compose$ } from './composeState'
+import { refreshFeedCards } from './mailFlags'
+import type { UnreadCounts } from '../generated/protocol'
 
 // Folder lists, unread counts, and folder-level operations (empty, delete).
 
@@ -212,6 +214,8 @@ export function deletableFolder(
 ): { name: string; nested: number } | null {
   if (!folder || !folder.id || folder.account_id === 'unified') return null
   if (folder.role && folder.role !== 'folder') return null
+  // A feed folder holds no other: its name's "/" nests nothing.
+  if (folder.account_id?.startsWith('rss-')) return { name: folder.name || folder.id, nested: 0 }
   const prefix = `${folder.id}${folder.delimiter || '/'}`
   const nested = folders.filter((item) => item.id !== folder.id && item.id.startsWith(prefix))
   if (nested.some((item) => item.role && item.role !== 'folder')) return null
@@ -222,6 +226,8 @@ export function deletableFolder(
 // and notifications, for mail a server-side rule files straight into them.
 // Local folders get no new mail, so none of them can.
 export function isNotifiableFolder(folder: Pick<Folder, 'role'> & { account_id?: string }): boolean {
+  // A feed folder only groups feeds: every feed of the account notifies.
+  if (folder.account_id?.startsWith('rss-')) return false
   return !isLocalAccountId(folder.account_id) && !['inbox', 'drafts', 'sent', 'trash', 'junk'].includes(folder.role)
 }
 
@@ -258,12 +264,16 @@ export async function deleteFolder(accountId: string, folderId: string, name?: s
   if (!accountId || !folderId || accountId === 'unified') return false
   const label = name || folderId
 
+  // A feed folder takes no feeds with it: they stay, in no folder.
+  const feedFolder = accountId.startsWith('rss-')
   if (
     !(await confirmAction({
       title: t('folders.delete.confirmTitle', { folder: label }),
-      message: nested
-        ? t('folders.delete.confirmMessageNested', { folder: label, count: nested })
-        : t('folders.delete.confirmMessage', { folder: label }),
+      message: feedFolder
+        ? t('folders.delete.feedsConfirmMessage', { folder: label })
+        : nested
+          ? t('folders.delete.confirmMessageNested', { folder: label, count: nested })
+          : t('folders.delete.confirmMessage', { folder: label }),
       confirmLabel: t('folders.delete.confirmButton'),
       tone: 'danger',
     }))
@@ -306,6 +316,9 @@ export async function deleteFolder(accountId: string, folderId: string, name?: s
       showToast(res.warning, 'error')
       return false
     }
+    // Each feed card names its folder: those of the folder's feeds, wherever
+    // they are listed (a deleted folder's feeds join the Inbox), are read again.
+    if (accountId.startsWith('rss-')) refreshFeedCards(accountId)
     showToast(t('folders.delete.done', { folder: label }))
     return true
   } catch (error) {
@@ -319,8 +332,10 @@ export async function deleteFolder(accountId: string, folderId: string, name?: s
 // own name changes. Views on any folder that moved follow it.
 export async function renameFolder(accountId: string, folder: Folder): Promise<boolean> {
   if (!accountId || !folder.id || accountId === 'unified') return false
-  const leaf = folderLeafName(folder)
-  const parent = folder.name.endsWith(leaf) ? folder.name.slice(0, folder.name.length - leaf.length) : ''
+  // A feed folder does not nest: its whole name is renamed.
+  const feeds = accountId.startsWith('rss-')
+  const leaf = feeds ? folder.name : folderLeafName(folder)
+  const parent = !feeds && folder.name.endsWith(leaf) ? folder.name.slice(0, folder.name.length - leaf.length) : ''
   const input = await promptText({
     title: t('folders.rename.title', { folder: leaf }),
     value: leaf,
@@ -370,6 +385,9 @@ export async function renameFolder(accountId: string, folder: Folder): Promise<b
       renameMailViewFolder(renames)
     }
     renameRecentTransferTargets(accountId, renames)
+    // Each feed card names its folder: those of the folder's feeds, wherever
+    // they are listed, are read again.
+    if (accountId.startsWith('rss-')) refreshFeedCards(accountId)
     showToast(t('folders.rename.done', { folder: name }))
     return true
   } catch (error) {
@@ -466,9 +484,10 @@ export async function promptNewFolder(accountId: string): Promise<Folder | null>
   if (!accountId || accountId === 'unified') return null
   // Nest with the server's own separator ("/" on most, "." on some).
   const delimiter = pickDelimiter(mail$.foldersByAccount[accountId].peek() ?? [])
+  // A feed folder does not nest, so a "/" in its name is no path.
   const name = await promptText({
     title: t('folders.newFolderOrLabel'),
-    message: t('folders.subfolderHint', { delimiter }),
+    message: accountId.startsWith('rss-') ? undefined : t('folders.subfolderHint', { delimiter }),
     placeholder: t('folders.namePlaceholder'),
     confirmLabel: t('folders.create'),
   })
@@ -575,7 +594,8 @@ export function updateCachedFolderUnread(
   }
 }
 
-export type MutationResult = { folder_unreads?: Record<string, Record<string, number>> }
+/** An action's result, which carries the unread counts it changed when it changed any. */
+export type MutationResult = Partial<UnreadCounts>
 
 export function applyMutationFolderUnreads(result: MutationResult | undefined) {
   for (const [accountId, folders] of Object.entries(result?.folder_unreads ?? {})) {

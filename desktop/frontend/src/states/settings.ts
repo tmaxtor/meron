@@ -17,6 +17,7 @@ import {
   type ThemeDef,
 } from '../lib/themes'
 import { toHex } from '../lib/color'
+import { parseQuietHours, type QuietRange } from '../lib/quietHours'
 import { sanitizeChatWallpaper } from '../lib/wallpapers'
 import {
   BASE_ROOT_FONT_SIZE,
@@ -245,6 +246,11 @@ export type Settings = {
    * them for copying, in the message and its notification. Off by default:
    * the code then shows in notification text. Read by the core. */
   detectOneTimeCodes: boolean
+  /** Daily ranges ("HH:MM" local times; one may run past midnight), each
+   * switched on or off on its own, during which new mail raises no OS
+   * notification. This device only; read by the core, which marks each
+   * `mail.newMessages` event that arrives inside an enabled range as quiet. */
+  quietHours: QuietRange[]
   monochromeTrayIcon: boolean
   /** Whether the app icon is drawn in `appIconColour` instead of as shipped
    * (see lib/appIconStyle.ts). */
@@ -325,6 +331,7 @@ const DB_KEY = {
   closeToTray: 'close_to_tray',
   showTaskbarUnreadBadge: 'show_taskbar_unread_badge',
   detectOneTimeCodes: 'detect_one_time_codes',
+  quietHours: 'quiet_hours',
   autoUpdateCheck: 'auto_update_check',
   dismissedUpdateVersion: 'dismissed_update_version',
   language: 'language',
@@ -560,6 +567,7 @@ export const settings$ = observable<Settings>({
   closeToTray: true,
   showTaskbarUnreadBadge: true,
   detectOneTimeCodes: false,
+  quietHours: [],
   // Boot gets the native saved choice/default before hydrating settings.
   monochromeTrayIcon: false,
   appIconCustom: false,
@@ -1238,6 +1246,9 @@ export function hydrateSettings(prefs: Record<string, unknown>) {
     if (typeof prefs[DB_KEY.detectOneTimeCodes] === 'boolean') {
       settings$.detectOneTimeCodes.set(prefs[DB_KEY.detectOneTimeCodes] as boolean)
     }
+
+    const quietHours = parseQuietHours(prefs[DB_KEY.quietHours])
+    if (quietHours) settings$.quietHours.set(quietHours)
 
     if (typeof prefs[DB_KEY.autoUpdateCheck] === 'boolean') {
       settings$.autoUpdateCheck.set(prefs[DB_KEY.autoUpdateCheck] as boolean)

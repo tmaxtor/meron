@@ -15,6 +15,7 @@ import jp.nonbili.meron.shared.MeronCore
 import jp.nonbili.meron.shared.MessageAttachment
 import jp.nonbili.meron.shared.MessageBody
 import jp.nonbili.meron.shared.ProxySpec
+import jp.nonbili.meron.shared.QuietRange
 import jp.nonbili.meron.shared.SignatureMark
 import jp.nonbili.meron.shared.SignatureTracking
 import jp.nonbili.meron.shared.StarredItemSummary
@@ -184,7 +185,11 @@ internal class MeronMobileState(
     // instead of surfacing a timeout error for a slow-but-healthy first sync.
     var blockingMailboxLoadSlow by mutableStateOf(false)
     var selectedMailThreadIds by mutableStateOf(emptySet<String>())
-    var selectedMailMoveThread by mutableStateOf<ThreadSummary?>(null)
+
+    // The kanban column the selection was made in: like desktop, a selection
+    // stays within one column.
+    var kanbanSelectionColumnKey by mutableStateOf<String?>(null)
+    var selectedMailMoveThreads by mutableStateOf(emptyList<ThreadSummary>())
     var selectedTagThread by mutableStateOf<ThreadSummary?>(null)
     var showTagsDialog by mutableStateOf(false)
 
@@ -192,7 +197,7 @@ internal class MeronMobileState(
     // runs if the user confirms.
     var pendingEmptyFolder by mutableStateOf<EmptyFolderTarget?>(null)
     var pendingDeleteFolder by mutableStateOf<DeleteFolderTarget?>(null)
-    var selectedMailCopyThread by mutableStateOf<ThreadSummary?>(null)
+    var selectedMailCopyThreads by mutableStateOf(emptyList<ThreadSummary>())
 
     // False until the first inbox load (cache or server) settles, so the list can
     // show a loading indicator instead of an empty state on cold start.
@@ -256,7 +261,6 @@ internal class MeronMobileState(
     var kanbanSearch by mutableStateOf(loadKanbanSearch(kanbanPrefs))
     var kanbanSearchScope by mutableStateOf(loadKanbanSearchScope(kanbanPrefs))
     var kanbanSearchFolderScope by mutableStateOf(loadKanbanSearchFolderScope(kanbanPrefs))
-    var kanbanActionThread by mutableStateOf<ThreadSummary?>(null)
     var kanbanSettingsTargetId by mutableStateOf<String?>(null)
     var kanbanMenuOpen by mutableStateOf(false)
     var kanbanMarkingRead by mutableStateOf(false)
@@ -405,12 +409,21 @@ internal class MeronMobileState(
             statusMessage = value
         }
 
+    /** [completed] of [total] is the progress of a bulk transfer that failed partway. */
     internal fun showTransferFailure(
         key: String,
         error: Throwable,
+        completed: Int = 0,
+        total: Int = 0,
     ) {
         Log.w("Mail", "Mail transfer failed", error)
-        status = mailTransferError(error, trs(key)) { template, fields -> trs(template, fields) }
+        val message = mailTransferError(error, trs(key)) { template, fields -> trs(template, fields) }
+        status =
+            if (completed > 0) {
+                "$message ${trs("mail.transferError.bulkProgress", mapOf("completed" to completed, "total" to total))}"
+            } else {
+                message
+            }
         statusIsError = true
     }
 
@@ -431,6 +444,9 @@ internal class MeronMobileState(
 
     /** Synced calendars shown, for colours, the filter and the editor's picker. */
     var syncedCalendars by mutableStateOf(emptyList<SyncedCalendar>())
+
+    /** The project's links and color presets, from the core. */
+    var appConstants by mutableStateOf(AppConstants())
 
     /** Calendars left out of the views ([LOCAL_CALENDAR] for this device's
      *  events). Only what is drawn: hidden events stay synced and alert. */
@@ -564,6 +580,13 @@ internal class MeronMobileState(
     var addFeedSubmitting by mutableStateOf(false)
     var rssAccountAdding by mutableStateOf(false)
     var showAboutDialog by mutableStateOf(false)
+    var showScheduledMail by mutableStateOf(false)
+    var scheduledMailRevision by mutableStateOf(0)
+
+    // The queue, read again on each scheduled.changed: the drawer shows its row
+    // only while this holds something, and the Scheduled screen lists it.
+    var scheduledMessages by mutableStateOf<List<jp.nonbili.meron.shared.ScheduledMessage>?>(null)
+    var scheduledLoadError by mutableStateOf<String?>(null)
     var showChangelogDialog by mutableStateOf(false)
 
     // Summary of a crash from the previous run, read once at startup; blank
@@ -631,6 +654,17 @@ internal class MeronMobileState(
     // Two quick toggles must reach the core in the order they were made, or
     // the stored choice could end up the earlier one: each save takes this.
     val detectOneTimeCodesWrites = Mutex()
+
+    // The daily ranges new mail stays silent in, each switched on or off on
+    // its own, from the core `settings` row (this device only); the core marks
+    // arrivals inside an enabled range quiet.
+    var quietHours by mutableStateOf(emptyList<QuietRange>())
+    var quietHoursLoadGeneration = 0
+
+    // Until the stored ranges are read, an edit would build on the empty
+    // default and overwrite them, so the editor stays hidden.
+    var quietHoursLoaded by mutableStateOf(false)
+    val quietHoursWrites = Mutex()
 
     // `app.prefsSet` applies writes in arrival order, so two quick picks must
     // reach the core in the order they were made: each save takes this first.

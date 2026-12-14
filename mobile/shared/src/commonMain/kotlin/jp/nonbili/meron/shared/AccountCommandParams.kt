@@ -3,11 +3,13 @@ package jp.nonbili.meron.shared
 data class AddRssAccountParams(
     val feedUrl: String,
     val displayName: String = "",
+    val settings: RssFeedSettings? = null,
 ) {
     fun toJson(): String =
         jsonObject(
             "feed_url" to feedUrl.jsonString(),
             "display_name" to displayName.jsonString(),
+            "settings" to settings?.toJson(),
         )
 }
 
@@ -156,14 +158,36 @@ data class OAuthAuthorizeUrlParams(
         )
 }
 
+data class RssFeedSettings(
+    val titleAllowlist: String = "",
+    val titleBlocklist: String = "",
+    val fetchFullArticle: Boolean = false,
+    /** How many of the newest articles to keep: 0 keeps all, null follows the
+     *  account's [Account.rssRetentionLimit]. */
+    val retentionLimit: Long? = null,
+) {
+    internal fun toJson(): String =
+        jsonObject(
+            "title_allowlist" to titleAllowlist.jsonString(),
+            "title_blocklist" to titleBlocklist.jsonString(),
+            "fetch_full_article" to fetchFullArticle.toString(),
+            "retention_limit" to (retentionLimit?.toString() ?: "null"),
+        )
+}
+
 data class AddRssFeedParams(
     val accountId: String,
     val feedUrl: String,
+    /** The folder to file the feed in (empty for none); null keeps a re-added feed's own. */
+    val folder: String? = null,
+    val settings: RssFeedSettings? = null,
 ) {
     fun toJson(): String =
         jsonObject(
             "account" to accountId.jsonString(),
             "feed_url" to feedUrl.jsonString(),
+            "folder" to folder?.jsonString(),
+            "settings" to settings?.toJson(),
         )
 }
 
@@ -185,14 +209,30 @@ data class RenameRssFeedParams(
         )
 }
 
+/** [folder] empty files the feed in no folder. */
+data class SetRssFeedFolderParams(
+    val threadId: String,
+    val folder: String,
+) {
+    fun toJson(): String =
+        jsonObject(
+            "thread_id" to threadId.jsonString(),
+            "folder" to folder.jsonString(),
+        )
+}
+
+/** [folder] files the feed there in the same write (blank: in none); null
+ *  keeps it in its folder within the account, and in none in another. */
 data class MoveRssFeedParams(
     val threadId: String,
     val targetAccountId: String,
+    val folder: String? = null,
 ) {
     fun toJson(): String =
         jsonObject(
             "thread_id" to threadId.jsonString(),
             "target_account" to targetAccountId.jsonString(),
+            "folder" to folder?.jsonString(),
         )
 }
 
@@ -399,6 +439,18 @@ data class AccountInviteCalendarParams(
         )
 }
 
+data class AccountRssRetentionParams(
+    val accountId: String,
+    /** 0 keeps all. */
+    val limit: Long,
+) {
+    fun toJson(): String =
+        jsonObject(
+            "id" to accountId.jsonString(),
+            "limit" to limit.toString(),
+        )
+}
+
 data class AccountRssSyncIntervalParams(
     val accountId: String,
     val minutes: Int,
@@ -413,11 +465,13 @@ data class AccountRssSyncIntervalParams(
 data class AccountAliasParams(
     val email: String,
     val name: String = "",
+    val sendVia: String = "",
 ) {
     fun toJson(): String =
         jsonObject(
             "email" to email.jsonString(),
             "name" to name.jsonString(),
+            "send_via" to sendVia.takeIf { it.isNotBlank() }?.jsonString(),
         )
 }
 

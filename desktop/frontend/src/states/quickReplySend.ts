@@ -13,6 +13,8 @@ import {
   setPendingSend,
   getPendingSend,
   discardPendingSend,
+  pendingSendIds,
+  unsentRescues,
   setUnsentRescue,
   getUnsentRescue,
   discardUnsentRescue,
@@ -20,7 +22,7 @@ import {
 } from './pendingSends'
 import { attachmentSrc, releaseComposerFiles } from '../lib/composerMedia'
 import { offerCertificateTrust } from './certificateTrust'
-import { undeliveredOf, warnUndelivered } from './undelivered'
+import { deliveryOf, warnUndelivered } from './undelivered'
 import {
   bodyHasReplyQuote,
   draftIdOfFailedSave,
@@ -257,7 +259,7 @@ export async function sendReply() {
       mime: a.mime,
       size: a.size,
       key: null,
-      url: a.mime.startsWith('image/') || a.mime.startsWith('video/') ? attachmentSrc(a) : null,
+      url: a.mime.startsWith('image/') || a.mime.startsWith('video/') ? attachmentSrc(a) : undefined,
     })),
   }
   mail$.messages.push(sent)
@@ -276,6 +278,7 @@ export async function sendReply() {
     added,
     signatureOff: compose$.quickReplySignatureOff.peek(),
     signatureUnmanaged: compose$.quickReplySignatureUnmanaged.peek(),
+    signatureKey: compose$.quickReplySignatureKey.peek(),
     sign: compose$.quickReplySign.peek(),
     encryptChoice: compose$.quickReplyEncrypt.peek(),
   }
@@ -378,6 +381,7 @@ export async function sendReply() {
       compose$.quickReplyAdded.set(box.added)
       compose$.quickReplySignatureOff.set(box.signatureOff)
       compose$.quickReplySignatureUnmanaged.set(box.signatureUnmanaged)
+      compose$.quickReplySignatureKey.set(box.signatureKey)
       compose$.quickReplySign.set(box.sign)
       compose$.quickReplyEncrypt.set(box.encryptChoice)
       // The box holds the claim's reply again, so releasing hands it back.
@@ -523,6 +527,22 @@ function setSendStatus(tempId: string, status: Message['send_status']) {
   if (idx >= 0) mail$.messages[idx].send_status.set(status)
 }
 
+const sendsInFlight = new Set<Promise<unknown>>()
+
+/** Waits for the replies being sent, and for those that never went out to be
+ * saved to Drafts instead, for signing out. False when one failed: a draft of
+ * it may be older than what was sent. */
+export async function settleQuickReplySends(): Promise<boolean> {
+  await Promise.all(unsentRescues().map(([id]) => retrySend(id)))
+  const busy = () =>
+    // Being prepared for sending, saved instead, or sent.
+    pendingQuickReplySendClaims.length > 0 ||
+    unsentRescues().some(([, rescue]) => rescue.inFlight) ||
+    sendsInFlight.size > 0
+  while (busy()) await new Promise((resolve) => setTimeout(resolve, 100))
+  return unsentRescues().length === 0 && pendingSendIds().length === 0
+}
+
 // Fire the `mail.send` bridge call for a pending message and reconcile its
 // status. On success the payload is dropped; on failure it's kept so the user
 // can retry. Shared by the initial send and retrySend().
@@ -539,7 +559,9 @@ async function dispatchSend(tempId: string) {
   try {
     // The bubble keeps showing the message's files until the server's copy
     // replaces it.
-    const result = await invoke('mail.send', { ...payload, sent_preview: tempId })
+    const request = invoke('mail.send', { ...payload, sent_preview: tempId })
+    sendsInFlight.add(request)
+    const result = await request.finally(() => sendsInFlight.delete(request))
     // deleteMessage forgot the payload of a bubble the user threw away while
     // it was sending: nothing shows its files. A bubble merely out of view (the
     // reader moved to another conversation) keeps them until the server's copy
@@ -548,7 +570,7 @@ async function dispatchSend(tempId: string) {
     discardPendingSend(tempId)
     setSendStatus(tempId, 'sent')
     if (thrownAway) releaseComposerFiles({ sent: tempId })
-    warnUndelivered(undeliveredOf(result))
+    warnUndelivered(deliveryOf(result))
     void finishQuickReplySendLifecycle(tempId)
   } catch (error) {
     settleFailedQuickReplySendGuard(tempId)

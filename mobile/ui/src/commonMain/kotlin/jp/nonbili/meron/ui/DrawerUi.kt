@@ -58,6 +58,7 @@ import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RssFeed
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
@@ -256,6 +257,8 @@ internal fun MailDrawer(
     onOpenContacts: () -> Unit,
     googleReauthAccountId: String? = null,
     onReconnectGoogle: (AccountSummary) -> Unit = {},
+    onOpenScheduled: (() -> Unit)? = null,
+    scheduledBadge: ScheduledBadge? = null,
 ) {
     val chat = LocalChatColors.current
     // M3's fixed 360dp sheet nearly covers a narrow phone; keep 56dp of the screen behind visible.
@@ -356,6 +359,19 @@ internal fun MailDrawer(
                         )
                     }
                 }
+                onOpenScheduled?.let { open ->
+                    item {
+                        SidebarRow(
+                            selected = false,
+                            chat = chat,
+                            onClick = open,
+                            leading = { Icon(Icons.Filled.Schedule, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                            title = scheduledText("title"),
+                            trailing = scheduledBadge?.label,
+                            trailingAlert = scheduledBadge?.attention == true,
+                        )
+                    }
+                }
                 // Calendar and Tasks follow the boards, so toggling them never shifts the boards.
                 item {
                     SidebarRow(
@@ -439,6 +455,7 @@ internal fun AboutDialog(
     onShowChangelog: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val constants = LocalAppConstants.current
     MeronAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(tr("about.title")) },
@@ -454,7 +471,7 @@ internal fun AboutDialog(
                     AboutLinkButton(
                         icon = Icons.Filled.Code,
                         label = tr("about.sourceCode"),
-                        onClick = { onOpenUrl("https://github.com/nonbili/meron") },
+                        onClick = { if (constants.sourceUrl.isNotEmpty()) onOpenUrl(constants.sourceUrl) },
                     )
                     AboutLinkButton(
                         icon = Icons.Filled.History,
@@ -468,26 +485,14 @@ internal fun AboutDialog(
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        AboutLinkButton(
-                            icon = Icons.Filled.Favorite,
-                            label = tr("about.githubSponsors"),
-                            onClick = { onOpenUrl("https://github.com/sponsors/rnons") },
-                        )
-                        AboutLinkButton(
-                            icon = Icons.Filled.Favorite,
-                            label = tr("about.liberapay"),
-                            onClick = { onOpenUrl("https://liberapay.com/rnons") },
-                        )
-                        AboutLinkButton(
-                            icon = Icons.Filled.CreditCard,
-                            label = tr("about.paypal"),
-                            onClick = { onOpenUrl("https://www.paypal.com/paypalme/nonbili") },
-                        )
-                        AboutLinkButton(
-                            icon = Icons.Filled.CreditCard,
-                            label = tr("about.stripe"),
-                            onClick = { onOpenUrl("https://donate.stripe.com/dRm8wP0PJ94K4F9a9P48003") },
-                        )
+                        constants.donate.forEach { link ->
+                            AboutLinkButton(
+                                // Payment services get a card; sponsoring platforms a heart.
+                                icon = if (link.id == "paypal" || link.id == "stripe") Icons.Filled.CreditCard else Icons.Filled.Favorite,
+                                label = tr("about.${link.id}"),
+                                onClick = { onOpenUrl(link.url) },
+                            )
+                        }
                     }
                 }
             }
@@ -529,6 +534,8 @@ internal fun SidebarRow(
     leading: @Composable () -> Unit,
     title: String,
     trailing: String?,
+    // Red: something waits on the user, not just a count.
+    trailingAlert: Boolean = false,
 ) {
     val tint = if (selected) chat.sidebarAccent else chat.onSidebarMuted
     Row(
@@ -563,13 +570,13 @@ internal fun SidebarRow(
                     .height(28.dp)
                     .widthIn(min = 28.dp)
                     .clip(CircleShape)
-                    .background(chat.sidebarUnreadBackground)
+                    .background(if (trailingAlert) MaterialTheme.colorScheme.error else chat.sidebarUnreadBackground)
                     .padding(horizontal = 8.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     trailing,
-                    color = chat.sidebarUnreadText,
+                    color = if (trailingAlert) MaterialTheme.colorScheme.onError else chat.sidebarUnreadText,
                     fontSize = 12.sp,
                     lineHeight = 12.sp,
                     fontWeight = FontWeight.Bold,

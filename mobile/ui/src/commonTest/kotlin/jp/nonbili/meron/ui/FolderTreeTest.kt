@@ -146,4 +146,32 @@ class FolderTreeTest {
         // Folders not loaded yet: the bare id rather than nothing.
         assertEquals("Archive", threadFolderLabel("Archive", folders, "Inbox"))
     }
+
+    @Test
+    fun feedFoldersDoNotNest() {
+        val feeds = listOf("Inbox", "News", "/News", "Tech/AI").map { FolderSummary(accountId = "rss-a", name = it) }
+        val tree = buildFolderTree(feeds)
+        assertEquals(listOf("Inbox", "News", "/News", "Tech/AI"), tree.map { it.name })
+        assertTrue(tree.all { it.children.isEmpty() && it.folder != null })
+    }
+
+    @Test
+    fun onlyAFeedAccountsFoldersDeleteNotItsInbox() {
+        val feeds =
+            listOf(
+                FolderSummary(accountId = "rss-a", name = "inbox", role = "inbox", displayName = "All feeds"),
+                FolderSummary(accountId = "rss-a", name = "News"),
+            )
+        assertNull(deletableFolder(feeds, "rss-a", "inbox"))
+        assertEquals("News", deletableFolder(feeds, "rss-a", "News")?.name)
+    }
+
+    @Test
+    fun aFeedAccountOffersFoldersOnceItHasAny() {
+        val inbox = FolderSummary(accountId = "rss-a", name = "inbox", role = "inbox", displayName = "All feeds")
+        assertTrue(!feedFoldersOffered(listOf(inbox), "inbox"))
+        assertTrue(feedFoldersOffered(listOf(inbox, FolderSummary(accountId = "rss-a", name = "News")), "inbox"))
+        // A folder shown before the list loads still offers the way back.
+        assertTrue(feedFoldersOffered(emptyList(), "News"))
+    }
 }

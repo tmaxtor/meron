@@ -13,6 +13,7 @@ import jp.nonbili.meron.shared.AccountInviteCalendarParams
 import jp.nonbili.meron.shared.AccountNameParams
 import jp.nonbili.meron.shared.AccountProxyParams
 import jp.nonbili.meron.shared.AccountReorderParams
+import jp.nonbili.meron.shared.AccountRssRetentionParams
 import jp.nonbili.meron.shared.AccountRssSyncIntervalParams
 import jp.nonbili.meron.shared.AccountSignatureParams
 import jp.nonbili.meron.shared.AccountSummary
@@ -26,7 +27,11 @@ import jp.nonbili.meron.shared.ExportOpmlParams
 import jp.nonbili.meron.shared.MobileMailCommandClient
 import jp.nonbili.meron.shared.ProxyParams
 import jp.nonbili.meron.shared.ProxySpec
+import jp.nonbili.meron.shared.QUIET_HOURS_SETTING_KEY
+import jp.nonbili.meron.shared.QuietRange
+import jp.nonbili.meron.shared.RssFeedSettings
 import jp.nonbili.meron.shared.SignatureSpec
+import jp.nonbili.meron.shared.SyncRssParams
 import jp.nonbili.meron.shared.accountSummaryIsRss
 import jp.nonbili.meron.shared.encodeAppPrefValue
 import jp.nonbili.meron.shared.parseAccountListResponse
@@ -34,7 +39,9 @@ import jp.nonbili.meron.shared.parseAppPrefsResponse
 import jp.nonbili.meron.shared.parseAutodiscoverResponse
 import jp.nonbili.meron.shared.parseOpmlExportResponse
 import jp.nonbili.meron.shared.parseProxyResponse
+import jp.nonbili.meron.shared.parseQuietHoursPref
 import jp.nonbili.meron.shared.parseStorageUsageResponse
+import jp.nonbili.meron.shared.quietHoursJson
 import jp.nonbili.meron.shared.requireCoreOk
 import jp.nonbili.meron.shared.sanitizeRemoteSenders
 import jp.nonbili.meron.shared.untrustedCertificateProtocol
@@ -351,6 +358,56 @@ internal fun MeronMobileState.saveDetectOneTimeCodes(enabled: Boolean) {
     }
 }
 
+/** Read the quiet-hour ranges from the core store. */
+internal fun MeronMobileState.loadQuietHours(): Job? {
+    if (!coreLoaded) return null
+    val generation = ++quietHoursLoadGeneration
+    return scope.launch {
+        runCatching {
+            withContext(ioDispatcher) {
+                val response =
+                    requireCoreOk(
+                        MobileMailCommandClient(core).getPrefs(AppPrefsGetParams(listOf(QUIET_HOURS_SETTING_KEY))),
+                    )
+                parseQuietHoursPref(response)
+            }
+        }.onSuccess { stored ->
+            if (generation != quietHoursLoadGeneration) return@onSuccess
+            quietHours = stored
+            quietHoursLoaded = true
+        }
+    }
+}
+
+/** Persist the quiet-hour ranges. The core reads the row on every arrival, so
+ *  the next notification follows it. */
+internal fun MeronMobileState.saveQuietHours(next: List<QuietRange>) {
+    if (!quietHoursLoaded) return
+    if (!coreLoaded) {
+        status = coreUnavailableMessage
+        return
+    }
+    // Retire any read still in flight so it cannot take the edit back.
+    ++quietHoursLoadGeneration
+    quietHours = next
+    scope.launch {
+        quietHoursWrites.withLock {
+            runCatching {
+                withContext(ioDispatcher) {
+                    requireCoreOk(
+                        MobileMailCommandClient(core).setPref(AppPrefsSetParams(QUIET_HOURS_SETTING_KEY, next.quietHoursJson())),
+                    )
+                }
+            }.onFailure {
+                // Show what the core holds, not an earlier edit that may
+                // have failed too; a later edit still in flight wins.
+                if (quietHours == next) loadQuietHours()
+                status = trsError("mobile.status.quietHoursUpdateFailed", it)
+            }
+        }
+    }
+}
+
 /** Persist a default event alert; the core then has hosts reschedule. */
 internal fun MeronMobileState.saveAlertDefault(
     allDay: Boolean,
@@ -513,6 +570,8 @@ internal fun MeronMobileState.invalidateBackupReloads() {
     ++remoteImageSendersLoadGeneration
     ++reminderLeadLoadGeneration
     ++detectOneTimeCodesLoadGeneration
+    ++quietHoursLoadGeneration
+    quietHoursLoaded = false
     accountsLoading = false
     appSignatureLoaded = false
     appSignatureLoadCompletion.complete(Unit)
@@ -629,6 +688,56 @@ internal fun MeronMobileState.saveAccountInviteCalendar(
     }
 }
 
+/** Sets how many articles an RSS account's feeds keep unless they set their
+ *  own (0 keeps all). The core applies it at once and says what it removed. */
+internal fun MeronMobileState.saveAccountRssRetention(
+    account: AccountSummary,
+    limit: Long,
+) {
+    if (!coreLoaded) {
+        status = coreUnavailableMessage
+        return
+    }
+    val previous = account.rssRetentionLimit
+    if (limit == previous) return
+    val widens = previous > 0 && (limit == 0L || limit > previous)
+    scope.launch {
+        runCatching {
+            withContext(ioDispatcher) {
+                val client = MobileMailCommandClient(core)
+                val removed = client.setAccountRssRetention(AccountRssRetentionParams(account.id, limit))
+                removed to client.listAccounts()
+            }
+        }.onSuccess { (removed, accounts) ->
+            applyAccounts(accounts)
+            if (removed > 0) {
+                status = trs("settings.account.rssRetentionRemoved", mapOf("count" to removed))
+                reloadVisibleMailboxFor(account.id, "")
+                refreshKanbanColumnsForAccount(account.id)
+                refreshOpenThreadFor(account.id)
+            }
+            // Entries removed under the old limit may come back: fetch them now.
+            if (widens) {
+                runCatching {
+                    withContext(ioDispatcher) {
+                        requireCoreOk(MobileMailCommandClient(core).syncRss(SyncRssParams(accountId = account.id)))
+                    }
+                }.onFailure {
+                    if (it is CancellationException) throw it
+                    Log.w("MailLoad", "RSS sync after retention change failed account=${account.id}", it)
+                }.onSuccess {
+                    reloadVisibleMailboxFor(account.id, "")
+                    refreshKanbanColumnsForAccount(account.id)
+                    refreshOpenThreadFor(account.id)
+                }
+            }
+        }.onFailure {
+            if (it is CancellationException) throw it
+            status = trsError("settings.account.rssRetentionFailed", it)
+        }
+    }
+}
+
 /** Point one account at its own proxy, at the app-wide one, or at none. */
 internal fun MeronMobileState.saveAccountProxy(
     account: AccountSummary,
@@ -685,6 +794,8 @@ internal fun MeronMobileState.saveAccountServerSettings(
             starttls = draft.imapSecurity == MailSecurity.STARTTLS,
             smtpTls = draft.smtpSecurity == MailSecurity.TLS,
             smtpStarttls = draft.smtpSecurity == MailSecurity.STARTTLS,
+            certPin = draft.certPin,
+            smtpCertPin = draft.smtpCertPin,
         )
     status = trs("mobile.status.savingServerSettings")
     scope.launch {
@@ -702,7 +813,9 @@ internal fun MeronMobileState.saveAccountServerSettings(
             syncCoreThreads(accountOverride = account.id, folderOverride = INBOX_FOLDER, syncFirst = true)
         }.onFailure { failure ->
             val message = failure.message ?: trs("mobile.status.serverSettingsSaveFailed")
-            if (untrustedCertificateProtocol(message) != null) {
+            if (untrustedCertificateProtocol(message) != null &&
+                shouldPromptForNewCertificate(params, message)
+            ) {
                 showTypedServerCertificate(
                     accountId = account.id,
                     imapHost = draft.imapHost,
@@ -836,7 +949,8 @@ internal fun MeronMobileState.addPasswordAccount(params: AddPasswordAccountParam
                     smtpHost = params.smtpHost,
                     smtpPort = params.smtpPort,
                     smtpSecurity = mailSecurityOf(params.smtpTls ?: true, params.smtpStarttls ?: false),
-                    proxy = ProxySpec.followApp,
+                    // A reconnect is checked through the proxy the account has.
+                    proxy = coreAccounts.find { it.id == mailAccountId(params.email) }?.proxy ?: ProxySpec.followApp,
                     retry = PendingCertificateRetry.AddAccount(mailAccountId(params.email), params),
                     message = message,
                 )
@@ -938,6 +1052,7 @@ internal fun MeronMobileState.autodiscoverPasswordAccount(auto: Boolean = false)
                     imapPortTouched,
                     discoveredImapPort,
                     preserveUserSettings = auto,
+                    discoveredSecurity = mailSecurityFromDiscovery(discovered.imapSecurity),
                 )
             val smtpSelection =
                 mailServerSelectionAfterDiscovery(
@@ -948,6 +1063,7 @@ internal fun MeronMobileState.autodiscoverPasswordAccount(auto: Boolean = false)
                     smtpPortTouched,
                     discoveredSmtpPort,
                     preserveUserSettings = auto,
+                    discoveredSecurity = mailSecurityFromDiscovery(discovered.smtpSecurity),
                 )
             if ((!auto || !hostTouched) && discovered.imapHost.isNotBlank()) {
                 host = discovered.imapHost
@@ -972,6 +1088,13 @@ internal fun MeronMobileState.autodiscoverPasswordAccount(auto: Boolean = false)
             if (discovered.username.isNotBlank()) username = discovered.username
             status =
                 when {
+                    // Google and Microsoft mostly refuse passwords: point to
+                    // their sign-in buttons above the form.
+                    discovered.signIn.isNotBlank() -> {
+                        val provider = if (discovered.signIn == "outlook") "accounts.providers.outlookName" else "accounts.providers.googleName"
+                        trs("accounts.discovery.signInInstead", mapOf("provider" to trs(provider)))
+                    }
+
                     discovered.appPasswordProvider.isNotBlank() -> {
                         trs(
                             "mobile.ios.settingsFoundUseAppPassword",
@@ -1001,6 +1124,15 @@ internal fun MeronMobileState.autodiscoverPasswordAccount(auto: Boolean = false)
         }
     }
 }
+
+/** The security mode the core reports for a discovered server, if any. */
+internal fun mailSecurityFromDiscovery(security: String): MailSecurity? =
+    when (security) {
+        "tls" -> MailSecurity.TLS
+        "starttls" -> MailSecurity.STARTTLS
+        "none" -> MailSecurity.NONE
+        else -> null
+    }
 
 internal fun mailSecurityForPort(port: Int): MailSecurity =
     when (port) {
@@ -1037,17 +1169,22 @@ internal fun mailServerSelectionAfterDiscovery(
     portTouched: Boolean,
     discoveredPort: Int,
     preserveUserSettings: Boolean = true,
+    discoveredSecurity: MailSecurity? = null,
 ): MailServerSelection =
     if ((preserveUserSettings && (hostTouched || portTouched)) || discoveredPort <= 0) {
         MailServerSelection(currentPort, currentSecurity)
     } else {
         MailServerSelection(
             discoveredPort.toString(),
-            if (preserveUserSettings && securityTouched) currentSecurity else mailSecurityForPort(discoveredPort),
+            if (preserveUserSettings && securityTouched) {
+                currentSecurity
+            } else {
+                discoveredSecurity ?: mailSecurityForPort(discoveredPort)
+            },
         )
     }
 
-internal fun MeronMobileState.addRssAccount() {
+internal fun MeronMobileState.addRssAccount(settings: RssFeedSettings? = null) {
     if (rssAccountAdding) return
     if (!coreLoaded) {
         status = coreUnavailableMessage
@@ -1059,7 +1196,9 @@ internal fun MeronMobileState.addRssAccount() {
         runCatching {
             withContext(ioDispatcher) {
                 val client = MobileMailCommandClient(core)
-                client.addRssAccount(AddRssAccountParams(feedUrl = rssFeedUrl.trim(), displayName = rssDisplayName.trim()))
+                client.addRssAccount(
+                    AddRssAccountParams(feedUrl = rssFeedUrl.trim(), displayName = rssDisplayName.trim(), settings = settings),
+                )
                 client.listAccounts()
             }
         }.onSuccess { json ->
@@ -1077,12 +1216,10 @@ internal fun MeronMobileState.addRssAccount() {
             rssFeedUrl = ""
             screen = Screen.Mail
             status = trs("mobile.status.rssAccountAdded")
-            // account.addRss already fetched and stored the starter feed's items,
-            // so re-fetching here would be a redundant (and slow) network round-trip.
             syncCoreThreads(
                 accountOverride = selectedCoreAccountId,
                 folderOverride = INBOX_FOLDER,
-                syncFirst = false,
+                syncFirst = settings?.fetchFullArticle == true,
                 successStatus = trs("mobile.status.rssAccountAdded"),
             )
         }.onFailure {
@@ -1164,7 +1301,14 @@ internal fun MeronMobileState.saveAccountSettings(
             .filter { it.isNotBlank() }
             .map { line ->
                 val parts = line.split(",", limit = 2).map { it.trim() }
-                AccountAliasParams(email = parts[0], name = parts.getOrElse(1) { "" })
+                // The text field has no room for a linked sending account
+                // (desktop sets it), so an alias kept here keeps its link.
+                val sendVia =
+                    account.aliases
+                        .firstOrNull { it.email.equals(parts[0], ignoreCase = true) }
+                        ?.sendVia
+                        .orEmpty()
+                AccountAliasParams(email = parts[0], name = parts.getOrElse(1) { "" }, sendVia = sendVia)
             }.filter { it.email.isNotBlank() }
             .toList()
     scope.launch {

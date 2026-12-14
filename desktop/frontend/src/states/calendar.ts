@@ -3,12 +3,12 @@ import { invoke } from '../lib/bridge'
 import { firstDayOfWeek, gridRange, monthGrid, weekGrid } from '../lib/calendarGrid'
 import { errorMessage } from '../lib/errors'
 import { t } from '../lib/i18n'
+import type { CalendarItem as CoreCalendarItem } from '../generated/protocol'
 import type { Invite, InviteResponse, Message } from '../types'
 import { openThreadTabById } from './compose'
 import { compose$ } from './composeState'
 import { mail$ } from './mailState'
 import { persistedField } from '../lib/sessionPref'
-import { COLOR_PRESETS, normalizeHexColor } from '../lib/colorPresets'
 import { isNarrowWindow } from '../lib/useNarrowWindow'
 import { settings$ } from './settings'
 import { closeTasksPanel, openTasksPanel } from './tasks'
@@ -25,7 +25,8 @@ export type CalendarRepeat = string
 export type SyncedCalendar = {
   id: string
   name: string
-  /** `#RRGGBB`, or empty. */
+  /** `#rrggbb` its events are drawn in: its own, or a preset the core picks
+   *  by its id for one without (meron-core/src/app). */
   color: string
   writable: boolean
   account_id: string
@@ -82,6 +83,11 @@ export type CalendarItem = {
   /** This occurrence alone has been moved or resized away from its series. */
   occurrence_changed?: boolean
 }
+
+/** Compile-time check that the core's item, as generated, still fits the one
+ * the calendar reads: a field changed in the core fails the typecheck here. */
+type Fits<T extends true> = T
+export type CoreCalendarItemFits = Fits<CoreCalendarItem extends CalendarItem ? true : false>
 
 /** What the event editor sends, and what it was opened on. */
 export type EventInput = {
@@ -175,17 +181,7 @@ export function defaultEventCalendar(last: string, calendars: SyncedCalendar[], 
 export function toggleCalendarShown(key: string) {
   const hidden = calendar$.hiddenCalendars.peek()
   calendar$.hiddenCalendars.set(hidden.includes(key) ? hidden.filter((k) => k !== key) : [...hidden, key])
-}
-
-/** The colour a synced calendar's events are drawn in: its own, or for a
- * calendar without one a preset picked by its id, so it stays the same from
- * one session to the next and differs from its neighbours'. */
-export function calendarColor(calendar: Pick<SyncedCalendar, 'id' | 'color'>): string {
-  const own = normalizeHexColor(calendar.color)
-  if (own) return own
-  let hash = 0
-  for (const ch of calendar.id) hash = (hash * 31 + ch.charCodeAt(0)) | 0
-  return COLOR_PRESETS[Math.abs(hash) % COLOR_PRESETS.length].hex
+  if (calendarShowing()) void loadCalendar()
 }
 
 let loadSeq = 0
@@ -232,6 +228,7 @@ export function restoreCalendarSession(prefs: Record<string, unknown>) {
  * to them. */
 export function openCalendar() {
   if (isNarrowWindow()) ui$.contactsOpen.set(false)
+  ui$.scheduledOpen.set(false)
   ui$.calendarOpen.set(true)
   void loadCalendar()
 }
@@ -319,6 +316,7 @@ export async function loadCalendar() {
       from,
       to,
       include_tasks: settings$.tasksEnabled.peek(),
+      hidden_calendars: calendar$.hiddenCalendars.peek().map((key) => (key === LOCAL_CALENDAR ? '' : key)),
     })
     if (seq === loadSeq) calendar$.items.set(res?.events ?? [])
   } catch (error) {

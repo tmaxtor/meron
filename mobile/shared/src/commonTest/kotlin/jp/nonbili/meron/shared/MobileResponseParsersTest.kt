@@ -9,6 +9,22 @@ import kotlin.test.assertTrue
 
 class MobileResponseParsersTest {
     @Test
+    fun parsesAScheduledMessageForTheReader() {
+        val content =
+            parseScheduledContent(
+                """{"id":1,"result":{"attachments":[{"filename":"plan.pdf","mime":"application/pdf","size":2048}],"bcc":"","body":"See you","cc":"carol@example.com","from":"alice@example.com","html":"<p>See you</p>","subject":"Plan","to":"bob@example.com"}}""",
+            )
+        assertEquals("alice@example.com", content.from)
+        assertEquals("bob@example.com", content.to)
+        assertEquals("carol@example.com", content.cc)
+        assertEquals("Plan", content.subject)
+        assertEquals("See you", content.body)
+        assertEquals("<p>See you</p>", content.html)
+        assertEquals(listOf(ScheduledAttachment("plan.pdf", 2048)), content.attachments)
+        assertEquals("", parseScheduledContent("""{"id":1,"result":{"body":"plain","html":null,"attachments":[]}}""").html)
+    }
+
+    @Test
     fun parsesSearchFieldsAndBuiltQuery() {
         val fields =
             parseSearchFieldsResponse(
@@ -100,6 +116,16 @@ class MobileResponseParsersTest {
     }
 
     @Test
+    fun discoveryKeepsDefaultPortsAndSkipsUnknownHints() {
+        val settings = parseAutodiscoverResponse("""{"sign_in":"outlook","imap_host":"imap.example.com","imap_security":"future"}""")
+        assertEquals("outlook", settings.signIn)
+        assertEquals("imap.example.com", settings.imapHost)
+        assertEquals("", settings.imapSecurity)
+        assertEquals(993, settings.imapPort)
+        assertEquals(465, settings.smtpPort)
+    }
+
+    @Test
     fun parsesAutodiscoverEnvelope() {
         val discovered =
             parseAutodiscoverResponse(
@@ -115,13 +141,29 @@ class MobileResponseParsersTest {
         assertEquals("known", discovered.source)
         assertEquals("Gmail", discovered.appPasswordProvider)
         assertEquals("https://example.com/passwords", discovered.appPasswordUrl)
+        assertEquals("", discovered.imapSecurity)
+
+        val checked =
+            parseAutodiscoverResponse(
+                """{"imap_host":"mail.example.net","imap_port":1143,"imap_security":"starttls","smtp_host":"mail.example.net","smtp_port":465,"smtp_security":"tls","source":"srv"}""",
+            )
+        assertEquals("starttls", checked.imapSecurity)
+        assertEquals("tls", checked.smtpSecurity)
+    }
+
+    @Test
+    fun parsesFeedRetentionThatFollowsTheAccount() {
+        val follows = parseRssFeedSettingsResponse("""{"title_allowlist":"","title_blocklist":"","fetch_full_article":false,"retention_limit":null}""")
+        assertNull(follows.retentionLimit)
+        assertEquals(0L, parseRssFeedSettingsResponse("""{"retention_limit":0}""").retentionLimit)
+        assertEquals(3L, parseRetentionRemovedResponse("""{"ok":true,"limit":5,"removed":3}"""))
     }
 
     @Test
     fun parsesAccountPrefsAndAliases() {
         val accounts =
             parseAccountListResponse(
-                """{"accounts":[{"id":"acc1","email":"me@example.com","display_name":"Me","sender_name":"Sender","avatar_url":"https://example.com/avatar.png","load_remote_images":true,"included_in_unified":false,"muted":true,"paused":true,"conversation_html":false,"rss_sync_interval_minutes":30,"chat_wallpaper":{"kind":"preset","presetId":"grid"},"color":"#3b82f6","aliases":[{"email":"alias@example.com","name":"Alias"}]}]}""",
+                """{"accounts":[{"id":"acc1","email":"me@example.com","display_name":"Me","sender_name":"Sender","avatar_url":"https://example.com/avatar.png","load_remote_images":true,"included_in_unified":false,"muted":true,"paused":true,"conversation_html":false,"rss_sync_interval_minutes":30,"rss_retention_limit":200,"chat_wallpaper":{"kind":"preset","presetId":"grid"},"color":"#3b82f6","aliases":[{"email":"alias@example.com","name":"Alias","send_via":"acc2"}]}]}""",
             )
 
         val account = accounts.single()
@@ -133,8 +175,10 @@ class MobileResponseParsersTest {
         assertTrue(account.paused)
         assertFalse(account.conversationHtml)
         assertEquals(30, account.rssSyncIntervalMinutes)
+        assertEquals(200, account.rssRetentionLimit)
         assertEquals("alias@example.com", account.aliases.single().email)
         assertEquals("Alias", account.aliases.single().name)
+        assertEquals("acc2", account.aliases.single().sendVia)
         assertEquals("preset", account.chatWallpaperKind)
         assertEquals("grid", account.chatWallpaperPresetId)
         assertEquals("#3b82f6", account.color)
@@ -272,6 +316,17 @@ class MobileResponseParsersTest {
     }
 
     @Test
+    fun starredPageKeepsFeedAndLegacyRowsWhenAnotherItemIsInvalid() {
+        val page =
+            parseStarredItemsPage(
+                """{"items":[null,{"id":"bad"},{"id":"feed","thread_id":"rss","folder_id":"news","from_name":"News","date":22,"body_html":"article"},{"id":"old","thread_id":"t","folder":"Inbox","from":"Sender","date_epoch_seconds":10}]}""",
+            )
+        assertEquals(listOf("News", "Sender"), page.items.map { it.sender })
+        assertEquals(listOf("news", "Inbox"), page.items.map { it.folder })
+        assertEquals(listOf(22L, 10L), page.items.map { it.dateEpochSeconds })
+    }
+
+    @Test
     fun starredItemSenderFallsBackToAddressWhenNameIsEmpty() {
         val items =
             parseStarredItemsResponse(
@@ -406,7 +461,9 @@ class MobileResponseParsersTest {
                     BodyLink(0, 17, "https://x.example", "docs \"href\":\"https://evil.example\""),
                     BodyLink(18, 35, "https://y.example"),
                 ),
-                null,
+                // The core sends every message's links; a body's own text is
+                // never read as them.
+                emptyList(),
             ),
             page.messages.map { it.bodyLinks },
         )
@@ -999,6 +1056,17 @@ class MobileResponseParsersTest {
     }
 
     @Test
+    fun ruleRepliesKeepConflictsConditionOptionsAndLogDefaults() {
+        val response = """{"result":{"conflict":true,"rules":[{"conditions":[{"field":"body","regex":true,"ignore_accents":true,"skip_quoted":true}]}]}}"""
+        assertTrue(rulesSaveConflicted(response))
+        val condition = parseRulesResponse(response).single().conditions.single()
+        assertTrue(condition.regex && condition.ignoreAccents && condition.skipQuoted)
+        assertEquals(1, parseRuleStatusResponse("""{"log":[{"rule_id":"r"}]}""").log.single().count)
+        assertEquals(0, parseRuleStatusResponse("""{"log":[{"rule_id":"r","count":0}]}""").log.single().count)
+        assertFailsWith<IllegalArgumentException> { parseRulesResponse("""{"rules":[{},42]}""") }
+    }
+
+    @Test
     fun ruleTimingDefaultsAndRoundTrips() {
         val old = parseRulesResponse("""{"rules":[{"id":"old","query":"","star":true}]}""").single()
         assertEquals("arrival", old.trigger)
@@ -1048,11 +1116,36 @@ class MobileResponseParsersTest {
     fun calendarAlertsDistinguishDefaultNoneAndOwn() {
         val items =
             parseCalendarEventsResponse(
-                """{"events":[{"id":"a","alerts":null},{"id":"b","alerts":[]},{"id":"c","alerts":[60, 5]}]}""",
+                """{"events":[{"id":"a","source":"event","alerts":null},{"id":"b","source":"event","alerts":[]},{"id":"c","source":"event","alerts":[60, 5]}]}""",
             )
         assertEquals(listOf(null, emptyList(), listOf(60, 5)), items.map { it.alerts })
         val params = CalendarEventParams(title = "", start = 1, end = 2)
         assertTrue(params.toJson().contains(""""alerts":null"""))
         assertTrue(params.copy(alerts = listOf(30)).toJson().contains(""""alerts":[30]"""))
+    }
+
+    @Test
+    fun theRssAllFeedsCardTakesTheAppsName() {
+        val threads =
+            parseThreadListPage(
+                """{"threads":[
+                    {"id":"rss-a#rss#all","thread_id":"rss-a#rss#all","account_id":"rss-a","from_name":"All","subject":"All","all_feeds":true},
+                    {"id":"rss-a#rss#feed-1","thread_id":"rss-a#rss#feed-1","account_id":"rss-a","from_name":"Feed","subject":"Feed","feed_url":"https://example.com/feed"}
+                ]}""",
+            ).threads
+        assertTrue(threads[0].allFeeds)
+        assertFalse(threads[1].allFeeds)
+        assertTrue(threadIdIsAllFeeds(threads[0].id))
+        assertFalse(threadIdIsAllFeeds(threads[1].id))
+        // A folder's "All" card, but not an item of it.
+        assertTrue(threadIdIsAllFeeds("rss-a#rss#all.TmV3cw"))
+        assertFalse(threadIdIsAllFeeds("rss-a#rss#all.TmV3cw#feed-1#item"))
+
+        val labelled = threads.withAllFeedsLabel("All feeds")
+        assertEquals("All feeds", labelled[0].sender)
+        assertEquals("All feeds", labelled[0].subject)
+        assertEquals(threads[1], labelled[1])
+        val feeds = threads.drop(1)
+        assertTrue(feeds.withAllFeedsLabel("All feeds") === feeds)
     }
 }

@@ -18,6 +18,14 @@ A [Nix shell](shell.nix) is provided with these dependencies:
 nix-shell
 ```
 
+The pre-commit hook formats staged files and checks translations. Turn it on
+once, or run it by hand on what's staged:
+
+```sh
+bun run hooks:install
+bun run hooks
+```
+
 ## Develop
 
 Build the Rust core (rebuilds automatically on change):
@@ -69,10 +77,14 @@ and `WAILS_SERVER_PORT` change that. It keeps its accounts and mail in a
 profile of its own (`meron-web`), so it can run next to the desktop app
 without touching its data or its launcher entry.
 
-It is for one person and has no sign-in of its own, so keep it on localhost or
-behind a proxy that asks for one. Where no keychain is available,
-`MERON_KEYRING=off` keeps the mail database unencrypted. The tray and
-notifications aren't available.
+It is for one person, who signs in with the password set by
+`meron-web --set-password`. Wails's server lets its WebSockets skip the asset
+middleware, so `web_sign_in.go` listens on the public address itself and passes
+signed-in requests on to Wails on a private port. `MERON_WEB_ORIGINS` names the
+addresses it's reached by. As a server has no keychain to unlock, it keeps its
+secrets in the core's encrypted file keyring (`MERON_KEYRING=file`), unless
+`MERON_KEYRING` says otherwise. [docs/web.md](docs/web.md) describes where it's
+headed and how to try it.
 
 Files go through the browser: where the app would show a file dialog, the
 browser offers its file chooser or downloads the file instead. Choosing a
@@ -147,6 +159,41 @@ bun run test:frontend
 bun run test:i18n
 bun run test:integration   # tagged integration tests against a mail harness
 ```
+
+## Protocol types
+
+The shapes meron-core sends are Rust structs. Their TypeScript, Kotlin and Go
+twins are generated, not written by hand:
+[`desktop/frontend/src/generated/protocol.ts`](desktop/frontend/src/generated/protocol.ts),
+[`mobile/shared/.../protocol/Protocol.kt`](mobile/shared/src/commonMain/kotlin/jp/nonbili/meron/shared/protocol/Protocol.kt)
+and [`desktop/protocol_gen.go`](desktop/protocol_gen.go). Generating them takes
+Cargo, Bun and gofmt.
+To share a type, derive `schemars::JsonSchema` on it behind the `schema`
+feature (see `MessageReply` in `meron-core/src/reply.rs`), list it in
+[`meron-core/examples/protocol_schema.rs`](meron-core/examples/protocol_schema.rs),
+and after any change to a listed type run:
+
+```sh
+bun run protocol:generate
+```
+
+A field is either always sent (null when it has no value) or skipped when it
+has none (`skip_serializing_if`), never both: protocol types don't use
+`Option<Option<T>>`. Mobile reads leniently: a field the core always sends but
+left out takes its type's zero value in Kotlin, rather than losing the object.
+A command you add, or whose answer you change, answers with such a struct,
+built in the core, not with `json!` assembled by hand: the frontends decode
+it with the generated type (`decodeProtocol` in Go and Kotlin, the type from
+`generated/protocol` in TypeScript) instead of reading fields by name. Where
+a frontend keeps a hand-written type of its own for a screen, convert from
+the generated one, or check that the generated one still fits it (see
+`ThreadCardFitsMessage` in `desktop/frontend/src/types.ts`). Commands that
+still answer with untyped JSON move over when next changed.
+
+CI fails when the generated files are out of date. The generator knows only
+the shapes the protocol uses so far, and stops with an error on any other; teach
+[`scripts/protocol/generate.ts`](scripts/protocol/generate.ts) the new shape
+then.
 
 ## Localization
 

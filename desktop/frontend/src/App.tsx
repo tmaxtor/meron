@@ -19,6 +19,7 @@ import { TasksPanel } from './components/tasks/TasksPanel'
 import { SidePanelSlide } from './components/sidepanel/SidePanelSlide'
 import { MessagePane } from './components/chat/MessagePane'
 import { AboutDialog } from './components/dialog/AboutDialog'
+import { WebSignInDialog } from './components/dialog/WebSignInDialog'
 import { ChangelogDialog } from './components/dialog/ChangelogDialog'
 import { CommandPalette } from './components/palette/CommandPalette'
 import { ErrorBoundary } from './components/ErrorBoundary'
@@ -31,6 +32,7 @@ import { McpApprovalDialog } from './components/dialog/McpApprovalDialog'
 import { TranslationOptInDialog } from './components/chat/MessageTranslationControls'
 import { AppConfirm } from './components/dialog/AppConfirm'
 import { NewerSchemaDialog } from './components/dialog/NewerSchemaDialog'
+import { StoreInUseDialog } from './components/dialog/StoreInUseDialog'
 import { EnableEncryptionDialog } from './components/crypto/EnableEncryptionDialog'
 import { VerifyKeyDialog } from './components/crypto/VerifyKeyDialog'
 import { KeyLookupDialog } from './components/crypto/KeyLookupDialog'
@@ -48,6 +50,7 @@ import { AddFeedDialog } from './components/dialog/AddFeedDialog'
 import { FeedEditDialog } from './components/dialog/FeedEditDialog'
 import { TagDialog } from './components/dialog/TagDialog'
 import { ContactsView } from './components/contacts/ContactsView'
+import { ScheduledList, ScheduledReader } from './components/scheduled/ScheduledView'
 import { useNarrowWindow } from './lib/useNarrowWindow'
 
 export default function App() {
@@ -57,6 +60,7 @@ export default function App() {
   const activeBoardId = useValue(kanban$.activeBoardId)
   const tasksPanelOpen = useValue(ui$.tasksPanelOpen)
   const calendarOpen = useValue(ui$.calendarOpen)
+  const scheduledOpen = useValue(ui$.scheduledOpen)
   const contactsOpen = useValue(ui$.contactsOpen)
   const narrow = useNarrowWindow()
   const fullContacts = contactsOpen && narrow
@@ -100,6 +104,8 @@ export default function App() {
         </div>
         <QuitHotkey />
         <NewerSchemaDialog />
+        <StoreInUseDialog />
+        <WebSignInDialog />
       </div>
     )
   }
@@ -118,6 +124,10 @@ export default function App() {
           <ErrorBoundary label="thread list">
             {fullContacts ? (
               <ContactsView />
+            ) : scheduledOpen ? (
+              <ErrorBoundary label="scheduled">
+                <ScheduledList width={threadListWidth} onResizeStart={startThreadListResize} />
+              </ErrorBoundary>
             ) : calendarOpen ? (
               <ErrorBoundary label="calendar">
                 <CalendarView />
@@ -144,10 +154,18 @@ export default function App() {
           </ErrorBoundary>
           {/* On a board the conversation opens inside KanbanView, under its
           header; the calendar opens mail in a tab, over itself. */}
-          {!fullContacts && !activeBoardId && !calendarOpen && (
-            <ErrorBoundary label="conversation">
-              <MessagePane />
+          {!fullContacts && scheduledOpen ? (
+            <ErrorBoundary label="scheduled message">
+              <ScheduledReader />
             </ErrorBoundary>
+          ) : (
+            !fullContacts &&
+            !activeBoardId &&
+            !calendarOpen && (
+              <ErrorBoundary label="conversation">
+                <MessagePane />
+              </ErrorBoundary>
+            )
           )}
 
           {/* Tasks and the calendar panel share one slot to the right of
@@ -186,6 +204,7 @@ export default function App() {
         {settingsOpen && <SettingsDialog />}
         {setupOpen && <AccountDialog />}
         <GoogleCalendarSetupDialog />
+        <WebSignInDialog />
         <CaldavSetupDialog />
         {addFeedAccount && <AddFeedDialog />}
         {editFeed && <FeedEditDialog />}
@@ -202,6 +221,7 @@ export default function App() {
         <TranslationOptInDialog />
         <CertificateTrustDialog />
         <NewerSchemaDialog />
+        <StoreInUseDialog />
       </main>
     </div>
   )

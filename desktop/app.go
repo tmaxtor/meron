@@ -172,11 +172,6 @@ func (a *App) Startup(ctx context.Context) {
 	// way it is re-downloadable, so start clean.
 	sweepReplacedExecutable()
 	cleanupUpdateCache()
-	// Decrypted attachments a crash or kill left behind; the dir comes back
-	// owner-only.
-	if err := prepareSecureMedia(); err != nil {
-		a.logf("startup: secure media dir: %v", err)
-	}
 	if err := migrateUserMedia(); err != nil {
 		a.logf("startup: move avatars and wallpapers out of the cache: %v", err)
 	}
@@ -200,7 +195,9 @@ func (a *App) Startup(ctx context.Context) {
 		a.logf("core started")
 	}
 	_ = os.RemoveAll(filepath.Join(mediaDir(), "_eml"))
-	if !serverMode {
+	if serverMode {
+		go a.runReminders()
+	} else {
 		a.startDesktopIntegration(ctx)
 	}
 }
@@ -277,17 +274,23 @@ func (a *App) HandleSecondInstanceLaunch(args []string) {
 
 func (a *App) Shutdown(ctx context.Context) {
 	a.logf("shutdown")
+	// The core first: calls still waiting for it then fail at once instead
+	// of holding up whatever below waits on them (the core may never have
+	// started, waiting for another Meron app or for a choice).
+	if a.sidecar != nil {
+		a.sidecar.Close()
+	}
 	if a.mcp != nil {
 		a.mcp.close()
 	}
 	a.closeTranslate()
 	a.stopTray()
-	if a.sidecar != nil {
-		a.sidecar.Close()
-	}
 	a.releaseSyncFolderBookmark()
-	// Decrypted attachments exist only while Meron runs.
-	wipeSecureMedia()
+	// Decrypted attachments exist only while Meron runs. They are this app's
+	// only if its core had the store: otherwise another Meron app shows them.
+	if a.sidecar != nil && a.sidecar.HoldsStore() {
+		wipeSecureMedia()
+	}
 	_ = os.RemoveAll(filepath.Join(mediaDir(), "_eml"))
 	a.closeNotificationListener()
 	a.closeResumeListener()
@@ -307,6 +310,7 @@ var quietCommands = map[string]bool{
 	"mail.folderList":             true,
 	"mail.threadList":             true,
 	"mail.threadRead":             true,
+	"scheduled.list":              true,
 	"avatar.resolve":              true,
 	"tray.setUnread":              true,
 	"pgp.keys.forRecipients":      true,
@@ -375,6 +379,20 @@ func (a *App) invoke(ctx context.Context, command string, payload map[string]any
 		return a.systemCheck()
 	case "system.serverMode":
 		return serverMode, nil
+	case "notification.webSubscribe":
+		// A browser tab that may show notifications (notify_web.go).
+		if !serverMode {
+			return nil, fmt.Errorf("unknown command: %s", command)
+		}
+		latest, _ := payload["latest"].(bool)
+		webNotifications.subscribe(webNotificationClient(ctx, payload), latest)
+		return map[string]any{"ok": true}, nil
+	case "notification.webUnsubscribe":
+		if !serverMode {
+			return nil, fmt.Errorf("unknown command: %s", command)
+		}
+		webNotifications.unsubscribe(webNotificationClient(ctx, payload))
+		return map[string]any{"ok": true}, nil
 	case "system.appearance":
 		return a.systemAppearance()
 	case "system.pickImageFile":
@@ -403,8 +421,17 @@ func (a *App) invoke(ctx context.Context, command string, payload map[string]any
 			if newer := a.sidecar.NewerSchema(); newer != nil {
 				status["newerSchema"] = newer
 			}
+			if inUse := a.sidecar.InUse(); inUse != nil {
+				status["inUse"] = inUse
+			}
 		}
 		return status, nil
+	// From the dialog shown while another Meron app has the accounts open.
+	case "store.askOtherToQuit":
+		if a.sidecar == nil || !a.sidecar.Started() {
+			return nil, a.engineUnavailable()
+		}
+		return a.sidecar.Call("store.askOtherToQuit", map[string]any{})
 	case "store.openNewer":
 		if a.sidecar == nil || !a.sidecar.Started() {
 			return nil, a.engineUnavailable()
@@ -491,15 +518,19 @@ func (a *App) invoke(ctx context.Context, command string, payload map[string]any
 	case "account.addPassword":
 		return afterAccountAdded(a.accountAddPassword(payload))
 	case "account.autodiscover":
-		return a.autodiscover(payload)
+		// Server settings for an address; the core looks them up for every app.
+		if a.sidecar == nil || !a.sidecar.Started() {
+			return nil, a.engineUnavailable()
+		}
+		return a.sidecar.Call(command, payload)
 	case "account.probeCert":
 		return a.accountProbeCert(payload)
 	case "account.setCertPin":
 		return a.accountSetCertPin(payload)
 	case "account.addGmailOAuth", "oauth.gmailComplete":
-		return afterAccountAdded(a.accountAddGmailOAuth(payload))
+		return afterAccountAdded(a.accountAddOAuth("gmail", payload))
 	case "account.addOutlookOAuth", "oauth.outlookComplete":
-		return afterAccountAdded(a.accountAddOutlookOAuth(payload))
+		return afterAccountAdded(a.accountAddOAuth("outlook", payload))
 	case "account.addRSS":
 		return afterAccountAdded(a.accountAddRSS(payload))
 	case "account.addLocal":
@@ -518,6 +549,13 @@ func (a *App) invoke(ctx context.Context, command string, payload map[string]any
 		return a.feedMove(payload)
 	case "rss.renameFeed":
 		return a.feedRename(payload)
+	case "rss.feedSettings":
+		if a.sidecar == nil || !a.sidecar.Started() {
+			return nil, a.engineUnavailable()
+		}
+		return a.sidecar.Call("feed.settings", payload)
+	case "rss.setFeedFolder":
+		return a.feedSetFolder(payload)
 	case "rss.exportOpml":
 		return a.exportOpml(ctx, payload)
 	case "rss.importOpml":
@@ -563,6 +601,8 @@ func (a *App) invoke(ctx context.Context, command string, payload map[string]any
 		return a.accountSetAvatar(payload)
 	case "account.setAliases":
 		return a.accountSetAliases(payload)
+	case "account.setAliasSmtp":
+		return a.accountSetAliasSMTP(payload)
 	case "account.setSignature":
 		return a.accountSetSignature(payload)
 	case "account.setUnified":
@@ -577,24 +617,35 @@ func (a *App) invoke(ctx context.Context, command string, payload map[string]any
 		return a.accountSetInviteCalendar(payload)
 	case "account.setRSSSyncInterval":
 		return a.accountSetRSSSyncInterval(payload)
+	case "account.setRSSRetention":
+		return a.accountSetRSSRetention(payload)
 	case "account.reorder":
 		return a.accountReorder(payload)
 	case "oauth.gmailBegin":
-		return a.gmailBegin()
+		return a.beginOAuth(ctx, "gmail")
 	case "oauth.outlookBegin":
-		return a.outlookBegin()
+		return a.beginOAuth(ctx, "outlook")
+	case "oauth.completeRedirect", "oauth.cancelRedirect":
+		// The web version's sign-in dialog (oauth_web.go).
+		if !serverMode {
+			return nil, fmt.Errorf("unknown command: %s", command)
+		}
+		if command == "oauth.cancelRedirect" {
+			return cancelWebOAuth(payload)
+		}
+		return a.completeWebOAuth(payload)
 	case "oauth.gmailPollProfile":
-		return a.oauthPollProfile("gmail"), nil
+		return a.oauthPollProfile("gmail", payload), nil
 	case "oauth.outlookPollProfile":
-		return a.oauthPollProfile("outlook"), nil
+		return a.oauthPollProfile("outlook", payload), nil
 	case "caldav.connectGoogle":
-		return a.connectGoogleCalendar(payload)
+		return a.connectGoogleCalendar(ctx, payload)
 	case "googleTasks.connect":
-		return a.connectGoogleService(payload, "google_tasks", "googleTasks.add")
+		return a.connectGoogleService(ctx, payload, "google_tasks", "googleTasks.add")
 	case "googleTasks.accounts", "googleTasks.sync", "googleTasks.remove":
 		return a.calendarInvoke(command, payload)
 	case "carddav.connectGoogle":
-		return a.connectGoogleService(payload, "google_contacts", "carddav.addGoogle")
+		return a.connectGoogleService(ctx, payload, "google_contacts", "carddav.addGoogle")
 	case "mail.sync":
 		return a.mailSync(payload)
 	case "watch.start", "watch.stop":
@@ -622,11 +673,18 @@ func (a *App) invoke(ctx context.Context, command string, payload map[string]any
 		if err != nil {
 			return nil, err
 		}
-		return threadsJSON("", "INBOX", res), nil
+		return threadsJSON(res), nil
 	case "mail.threadRead":
 		return a.threadRead(payload)
 	case "mail.send":
 		return a.mailSend(payload)
+	case "scheduled.create":
+		return a.mailSubmit(payload, true)
+	case "scheduled.list", "scheduled.reschedule", "scheduled.sendNow", "scheduled.cancel", "scheduled.read", "scheduled.dismiss":
+		if a.sidecar == nil || !a.sidecar.Started() {
+			return nil, a.engineUnavailable()
+		}
+		return a.sidecar.Call(command, payload)
 	case "mail.saveDraft":
 		return a.mailSaveDraft(payload)
 	case "mail.discardDraft":
@@ -818,8 +876,9 @@ func (a *App) systemCheck() (any, error) {
 			"available":   fileExists(coreBinaryPath()),
 			"server_path": coreBinaryPath(),
 		},
-		"gmail_oauth_configured":   gmailOAuthConfigured(),
-		"outlook_oauth_configured": outlookOAuthConfigured(),
+		// The core carries Meron's own Google and Microsoft sign-in clients.
+		"gmail_oauth_configured":   true,
+		"outlook_oauth_configured": true,
 		"database_path":            dbPath,
 		"log_path":                 filepath.Join(appConfigDir(), "meron.log"),
 	}, nil

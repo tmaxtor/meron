@@ -1,3 +1,4 @@
+import { testAccount } from '../../test/account'
 import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test'
 import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react'
 import { useValue } from '@legendapp/state/react'
@@ -12,9 +13,9 @@ import { CaldavSetupDialog } from './CaldavSetupDialog'
 import { GoogleCalendarSetupDialog } from './GoogleCalendarSetupDialog'
 import { useAccountDialog } from './useAccountDialog'
 
-const account: Account = {
-  id: 'legacy-user1-mail-localhost',
-  email: 'user1@mail.localhost',
+const account: Account = testAccount({
+  id: 'legacy-ada-example-com',
+  email: 'ada@example.com',
   display_name: 'Elena Rostova',
   provider: 'custom',
   auth_type: 'password',
@@ -24,7 +25,7 @@ const account: Account = {
   smtp_port: 1025,
   tls: false,
   needs_reconnect: true,
-}
+})
 
 describe('account setup, reconnect and edit', () => {
   let saved: any
@@ -231,6 +232,43 @@ describe('account setup, reconnect and edit', () => {
     expect(saved).toBeNull()
   })
 
+  it('ignores a poll from an earlier sign-in that answers after the next one began', async () => {
+    jest.useFakeTimers()
+    ui$.setupMode.set('gmail')
+    const invoke = (window as any).go.main.App.Invoke
+    const polls: { payload: any; answer: (value: unknown) => void }[] = []
+    let begins = 0
+    ;(window as any).go.main.App.Invoke = (command: string, payload: any) => {
+      if (command === 'oauth.gmailBegin')
+        return Promise.resolve({
+          url: 'https://example.com/oauth',
+          needs_external_browser: true,
+          state: `s${++begins}`,
+        })
+      if (command === 'oauth.gmailPollProfile') return new Promise((answer) => polls.push({ payload, answer }))
+      return invoke(command, payload)
+    }
+    const hook = renderHook(() => useAccountDialog())
+    await act(async () => {
+      await hook.result.current.beginOAuth('gmail')
+    })
+    await act(async () => {
+      jest.advanceTimersByTime(1000)
+    })
+    expect(polls.map((poll) => poll.payload)).toEqual([{ state: 's1' }])
+
+    await act(async () => {
+      await hook.result.current.beginOAuth('gmail')
+    })
+    await act(async () => polls[0].answer({ exchanged: false, error: "A newer sign-in took this one's place." }))
+    expect(hook.result.current.waitingForGoogle).toBe(true)
+    expect(hook.result.current.error).toBe('')
+    await act(async () => {
+      jest.advanceTimersByTime(1000)
+    })
+    expect(polls.slice(1).map((poll) => poll.payload)).toEqual([{ state: 's2' }])
+  })
+
   function prepareGmailSetup() {
     jest.useFakeTimers()
     accounts$.set([])
@@ -271,7 +309,7 @@ describe('account setup, reconnect and edit', () => {
     const email = 'mailbox@example.test'
     accounts$.set([])
     ui$.reconnectAccountId.set('')
-    listedAccounts = [{ ...account, id: email, email, needs_reconnect: false }]
+    listedAccounts = [{ ...account, id: email, email, username: email, needs_reconnect: false }]
     render(<CaldavSetupDialog />)
     const hook = renderHook(() => useAccountDialog())
     await act(async () => hook.result.current.setForm((form) => ({ ...form, email, password: 'mail-only' })))

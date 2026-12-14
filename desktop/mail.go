@@ -2,7 +2,6 @@ package meron
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -68,10 +67,6 @@ func (a *App) folderList(payload map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	// RSS folders arrive already in final bridge shape; mail returns raw rows.
-	if isRSSAccountID(req.AccountID) {
-		return res, nil
-	}
 	return foldersJSON(req.AccountID, res), nil
 }
 
@@ -90,15 +85,16 @@ func (a *App) folderCreate(payload map[string]any) (any, error) {
 	if strings.TrimSpace(req.Name) == "" {
 		return nil, errors.New("Folder name is required")
 	}
-	if isRSSAccountID(req.AccountID) {
-		return nil, errors.New("RSS accounts do not support folders")
-	}
 	if a.sidecar == nil || !a.sidecar.Started() {
 		return nil, a.engineUnavailable()
 	}
 	res, err := a.sidecar.Call("folders.create", map[string]any{"account": req.AccountID, "name": req.Name})
 	if err != nil {
 		return nil, err
+	}
+	// A feed folder comes back already in final bridge shape.
+	if isRSSAccountID(req.AccountID) {
+		return res, nil
 	}
 	return foldersJSON(req.AccountID, res), nil
 }
@@ -152,9 +148,6 @@ func (a *App) folderDelete(payload map[string]any) (any, error) {
 	if strings.TrimSpace(req.FolderID) == "" {
 		return nil, errors.New("folder_id is required")
 	}
-	if isRSSAccountID(req.AccountID) {
-		return nil, errors.New("RSS accounts do not support folders")
-	}
 	if req.AccountID == "unified" {
 		return nil, errors.New("Pick a single account to delete a folder")
 	}
@@ -164,6 +157,11 @@ func (a *App) folderDelete(payload map[string]any) (any, error) {
 	res, err := a.sidecar.Call("folders.delete", map[string]any{"account": req.AccountID, "folder": req.FolderID})
 	if err != nil {
 		return nil, err
+	}
+	// A feed folder goes by leaving its feeds in no folder; the folders it
+	// returns are already in final bridge shape.
+	if isRSSAccountID(req.AccountID) {
+		return res, nil
 	}
 	out := map[string]any{"ok": true, "folder": req.FolderID}
 	if m, isMap := res.(map[string]any); isMap {
@@ -204,9 +202,6 @@ func (a *App) folderRename(payload map[string]any) (any, error) {
 	if strings.TrimSpace(req.Name) == "" {
 		return nil, errors.New("Folder name is required")
 	}
-	if isRSSAccountID(req.AccountID) {
-		return nil, errors.New("RSS accounts do not support folders")
-	}
 	if req.AccountID == "unified" {
 		return nil, errors.New("Pick a single account to rename a folder")
 	}
@@ -216,6 +211,11 @@ func (a *App) folderRename(payload map[string]any) (any, error) {
 	res, err := a.sidecar.Call("folders.rename", map[string]any{"account": req.AccountID, "folder": req.FolderID, "name": req.Name})
 	if err != nil {
 		return nil, err
+	}
+	// A feed folder is renamed by moving its feeds; the folders it returns are
+	// already in final bridge shape.
+	if isRSSAccountID(req.AccountID) {
+		return res, nil
 	}
 	out := map[string]any{"ok": true, "folder": req.FolderID}
 	if m, isMap := res.(map[string]any); isMap {
@@ -241,7 +241,8 @@ func (a *App) threadList(payload map[string]any) (any, error) {
 		req.FolderID = "inbox"
 	}
 	if a.sidecar == nil || !a.sidecar.Started() {
-		return map[string]any{"threads": []Message{}}, nil
+		// No page: no folder_unread either, so the cached badge stays.
+		return map[string]any{"threads": []ThreadCard{}}, nil
 	}
 	if req.Filter == "starred" {
 		a.logf("threadList starred: account=%s folder=%s query=%t refresh=%t", req.AccountID, req.FolderID, req.Query != "", req.Refresh)
@@ -279,27 +280,9 @@ func (a *App) threadList(payload map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	// RSS threads arrive already in final bridge shape; mail returns raw rows.
-	if isRSSAccountID(req.AccountID) {
-		return res, nil
-	}
-	out := threadsJSON(req.AccountID, req.FolderID, res)
+	out := threadsJSON(res)
 	if req.Filter == "starred" {
-		rawCount := 0
-		if obj, ok := res.(map[string]any); ok {
-			if list, ok := obj["cards"].([]any); ok {
-				rawCount = len(list)
-			}
-		}
-		threadCount := 0
-		if obj, ok := out.(map[string]any); ok {
-			if list, ok := obj["threads"].([]Message); ok {
-				threadCount = len(list)
-			} else if list, ok := obj["threads"].([]any); ok {
-				threadCount = len(list)
-			}
-		}
-		a.logf("threadList starred: raw_messages=%d grouped_threads=%d", rawCount, threadCount)
+		a.logf("threadList starred: threads=%d", len(out.Threads))
 	}
 	return out, nil
 }
@@ -308,22 +291,20 @@ func (a *App) threadList(payload map[string]any) (any, error) {
 // bridge only decodes it into its typed transport struct.
 func (a *App) starredItems(payload map[string]any) (any, error) {
 	if a.sidecar == nil || !a.sidecar.Started() {
-		return map[string]any{"items": []Message{}}, nil
+		return &StarredPage{Items: []StarredItem{}}, nil
 	}
 	res, err := a.sidecar.Call("starred.items", payload)
 	if err != nil {
 		return nil, err
 	}
-	object, _ := res.(map[string]any)
-	rows, _ := object["items"].([]any)
-	encoded, _ := json.Marshal(rows)
-	items := make([]Message, 0, len(rows))
-	_ = json.Unmarshal(encoded, &items)
-	out := map[string]any{"items": items}
-	if cursor, _ := object["next_cursor"].(string); cursor != "" {
-		out["next_cursor"] = cursor
+	page := decodeProtocol[StarredPage](res)
+	if page == nil {
+		return nil, errors.New("invalid starred page")
 	}
-	return out, nil
+	if page.Items == nil {
+		page.Items = []StarredItem{}
+	}
+	return page, nil
 }
 
 func (a *App) threadRead(payload map[string]any) (any, error) {
@@ -1065,6 +1046,10 @@ func imapUIDsFromPayload(threadID string, payload map[string]any) []uint32 {
 }
 
 func (a *App) mailSend(payload map[string]any) (any, error) {
+	return a.mailSubmit(payload, false)
+}
+
+func (a *App) mailSubmit(payload map[string]any, scheduled bool) (any, error) {
 	var req SendMailRequest
 	if err := decode(payload, &req); err != nil {
 		return nil, err
@@ -1099,24 +1084,33 @@ func (a *App) mailSend(payload map[string]any) (any, error) {
 	if req.Sign != nil {
 		params["sign"] = *req.Sign
 	}
+	if scheduled {
+		params["id"] = payload["id"]
+		params["send_at"] = payload["send_at"]
+		params["source_draft_id"] = req.DraftID
+		return a.sidecar.Call("scheduled.create", params)
+	}
 	res, err := a.sidecar.Call("send", params)
 	if err != nil {
 		return nil, err
 	}
 	composerFiles.sent(req.SentPreview, composerKeys(req.Attachments))
 	out := map[string]any{"ok": true, "queued": false}
-	// Encrypted mail goes out as one copy per Bcc: some can be refused after
-	// the rest went out. That is not a failure (a retry would duplicate it),
-	// but the caller should say who didn't get it.
+	// Encrypted mail goes out as one copy per Bcc: some can be refused, or
+	// lost unconfirmed, after the rest went out. That is not a failure (a
+	// retry would duplicate it), but the caller should say who didn't get it,
+	// and who may have it already.
 	if m, ok := res.(map[string]any); ok {
-		if list, ok := m["undelivered"].([]any); ok && len(list) > 0 {
-			undelivered := make([]string, 0, len(list))
-			for _, addr := range list {
-				if s, ok := addr.(string); ok {
-					undelivered = append(undelivered, s)
+		for _, key := range []string{"undelivered", "unconfirmed"} {
+			if list, ok := m[key].([]any); ok && len(list) > 0 {
+				addrs := make([]string, 0, len(list))
+				for _, addr := range list {
+					if s, ok := addr.(string); ok {
+						addrs = append(addrs, s)
+					}
 				}
+				out[key] = addrs
 			}
-			out["undelivered"] = undelivered
 		}
 	}
 	return out, nil

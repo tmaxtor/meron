@@ -1,3 +1,4 @@
+import { testAccount } from '../../test/account'
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { cleanup, fireEvent, render } from '@testing-library/react'
 import { accounts$ } from '../../states/accounts'
@@ -34,7 +35,7 @@ function openDetails(message: Message) {
 describe('MessageBubble details', () => {
   beforeEach(() => {
     accounts$.set([
-      {
+      testAccount({
         id: 'acc-1',
         email: 'me@example.com',
         display_name: 'Me',
@@ -45,7 +46,7 @@ describe('MessageBubble details', () => {
         smtp_host: 'smtp.example.com',
         smtp_port: 465,
         tls: true,
-      },
+      }),
     ])
   })
 
@@ -76,21 +77,27 @@ describe('MessageBubble long messages', () => {
     settings$.chatFullMessages.set(false)
   })
 
+  // happy-dom has no layout: give every element the height of a long mail.
   function bodyBox() {
-    const view = render(<MessageBubble message={sent} galleryOffset={0} />)
-    return view.getByText('Body').closest('div')!
+    const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight')
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+      configurable: true,
+      get: () => 5000,
+    })
+    try {
+      const view = render(<MessageBubble message={sent} galleryOffset={0} />)
+      return view.getByText('Body').closest('[style]') as HTMLElement | null
+    } finally {
+      if (original) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', original)
+    }
   }
 
-  it('caps a long body and scrolls it inside the bubble by default', () => {
-    const box = bodyBox()
-    expect(box.classList.contains('overflow-y-auto')).toBe(true)
-    expect(box.style.maxHeight).toBe('360px')
+  it("folds a long body to the bubble's cap by default", () => {
+    expect(bodyBox()?.style.maxHeight).toBe('360px')
   })
 
   it('shows the body in full when full message content is on', () => {
     settings$.chatFullMessages.set(true)
-    const box = bodyBox()
-    expect(box.classList.contains('overflow-y-auto')).toBe(false)
-    expect(box.style.maxHeight).toBe('')
+    expect(bodyBox()?.style.maxHeight ?? '').toBe('')
   })
 })

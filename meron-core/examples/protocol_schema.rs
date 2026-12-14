@@ -1,0 +1,47 @@
+//! Prints the JSON Schemas of the protocol types the frontends share, keyed by
+//! type name, for scripts/protocol/generate.ts to turn into TypeScript,
+//! Kotlin and Go. Run through that script:
+//! `cargo run --features schema --example protocol_schema`.
+
+use schemars::generate::SchemaSettings;
+
+fn main() {
+    // The core always writes every field it serializes, so describe what it
+    // sends rather than what it would accept back.
+    let mut generator = SchemaSettings::draft2020_12()
+        .for_serialize()
+        .into_generator();
+    // Every type the frontends read. A type one of these refers to joins it on
+    // its own, as a definition of its own.
+    generator.subschema_for::<meron_core::reply::MessageReply>();
+    generator.subschema_for::<meron_core::store::AccountList>();
+    generator.subschema_for::<meron_core::parse::Attachment>();
+    generator.subschema_for::<meron_core::calendar::MessageInvite>();
+    generator.subschema_for::<meron_core::thread_read::ThreadPage>();
+    generator.subschema_for::<meron_core::thread_list::ThreadList>();
+    generator.subschema_for::<meron_core::mail_model::UnreadCounts>();
+    generator.subschema_for::<meron_core::calendar::events::CalendarItems>();
+    generator.subschema_for::<meron_core::tasks::TaskLists>();
+    generator.subschema_for::<meron_core::tasks::TaskPage>();
+    generator.subschema_for::<meron_core::mail_model::FolderList>();
+    generator.subschema_for::<meron_core::store::ContactList>();
+    generator.subschema_for::<meron_core::engine::scheduled::ScheduledList>();
+    generator.subschema_for::<meron_core::engine::scheduled::ScheduledContent>();
+    generator.subschema_for::<meron_core::mail_model::StarredPage>();
+    generator.subschema_for::<meron_core::protocol::DiscoveredMailSettings>();
+    generator.subschema_for::<meron_core::tls::CertificateProbe>();
+    generator.subschema_for::<meron_core::search_query::SearchFields>();
+    generator.subschema_for::<meron_core::search_query::BuiltSearch>();
+    generator.subschema_for::<meron_core::store::RuleList>();
+    generator.subschema_for::<meron_core::store::RuleSource>();
+    generator.subschema_for::<meron_core::store::RuleCount>();
+    generator.subschema_for::<meron_core::store::RuleStatus>();
+    generator.subschema_for::<meron_core::backup::BackupExport>();
+    generator.subschema_for::<meron_core::backup::BackupImport>();
+    generator.subschema_for::<meron_core::protocol::StorageUsage>();
+    let schemas = generator.definitions();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(schemas).expect("schemas serialize")
+    );
+}

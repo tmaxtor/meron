@@ -3,6 +3,7 @@ import { externalThreadDrafts$ } from '../lib/windowSession'
 import { externalComposeDraft$ } from '../lib/composeWindow'
 import type { ComposerAttachment, Message } from '../types'
 import { contextualErrorMessage } from '../lib/errors'
+import { draftSaveErrorMessage } from '../lib/draftSaveErrors'
 import { t } from '../lib/i18n'
 import { decryptFailed } from '../lib/crypto'
 import { showToast, ui$ } from './ui'
@@ -15,14 +16,22 @@ import { threadData$ } from './threadData'
 import { isDraftFolder } from './mailFolders'
 import { discardSavedDraftCopy } from './mailMoves'
 import { getPendingSend, getUnsentRescue, unsentRescues } from './pendingSends'
-import { quickReplyDraftSignature, signatureForms, textWithTrailingSignature, type Signature } from '../lib/signature'
+import {
+  quickReplyDraftSignatureAmong,
+  signatureForms,
+  signatureHasImage,
+  textWithTrailingSignature,
+  type Signature,
+} from '../lib/signature'
 import { settings$ } from './settings'
 import {
   draftIdOfFailedSave,
   newestMessage,
+  chosenSignatureFor,
   readComposerAttachments,
   resolveSignatureFor,
   saveComposedDraft,
+  signatureOptionsFor,
 } from './compose'
 import {
   buildReplyRecipients,
@@ -66,21 +75,50 @@ ui$.selectedThread.onChange(({ value }) => {
   // Selection also changes outside the tab strip: triage advances to a neighbour,
   // folder changes clear it, and board navigation selects another card. Show that
   // selection in Current so the displayed conversation and action target agree.
+  if (!activeTab || activeTab.kind === 'thread') {
+    // A conversation kept in a tab of its own shows there, never twice (see
+    // spec/tabs.json): keyboard steps and triage land on it like a click.
+    const kept = value ? compose$.tabs.peek().find((tab) => tab.kind === 'thread' && tab.threadId === value) : undefined
+    if (kept) {
+      compose$.activeTab.set(kept.id)
+      return
+    }
+  }
   if (activeTab?.kind === 'thread' && activeTab.threadId !== value) compose$.activeTab.set('')
   if (compose$.activeTab.peek() === '') compose$.conversationThread.set(value)
 })
 
-/**
- * The signature the quick reply goes out with: the replying account's, as it
- * is now. It is not in the box: the box holds only what the user writes, and
- * the signature is added below it when the reply is saved or sent, unless the
- * user switched it off for this reply (`compose$.quickReplySignatureOff`).
- * Accounts that can't send have none.
- */
-export function quickReplySignature(thread = getActiveThread()): Signature {
+function quickReplyAccount(thread = getActiveThread()) {
   const accountId = thread?.account_id || ui$.selectedAccount.peek()
   const account = accounts$.peek().find((acc) => acc.id === accountId)
-  return isSendableAccount(account) ? resolveSignatureFor(account) : signatureForms('')
+  return isSendableAccount(account) ? account : undefined
+}
+
+/**
+ * The signature the quick reply goes out with: the replying account's, as it
+ * is now — the one picked for this reply (`compose$.quickReplySignatureKey`),
+ * else the one it starts with. It is not in the box: the box holds only what
+ * the user writes, and the signature is added below it when the reply is saved
+ * or sent, unless the user switched it off for this reply
+ * (`compose$.quickReplySignatureOff`). Accounts that can't send have none.
+ */
+export function quickReplySignature(thread = getActiveThread()): Signature {
+  const account = quickReplyAccount(thread)
+  return account ? chosenSignatureFor(account, compose$.quickReplySignatureKey.peek()) : signatureForms('')
+}
+
+/** The signatures the quick reply can send as text or with inline images. */
+export function quickReplySignatureOptions(thread = getActiveThread()) {
+  const account = quickReplyAccount(thread)
+  return signatureOptionsFor(account).filter((option) => {
+    const signature = signatureForms(option.html)
+    return signature.text || signatureHasImage(signature)
+  })
+}
+
+/** The signature the replying account starts a reply with. */
+export function quickReplyDefaultSignature(thread = getActiveThread()): Signature {
+  return resolveSignatureFor(quickReplyAccount(thread))
 }
 
 /**
@@ -98,6 +136,7 @@ export function startFreshQuickReply() {
   compose$.composerAttachments.set([])
   compose$.quickReplySignatureOff.set(false)
   compose$.quickReplySignatureUnmanaged.set(false)
+  compose$.quickReplySignatureKey.set(null)
   // The OpenPGP switches are per reply too: back to the defaults.
   compose$.quickReplySign.set(null)
   compose$.quickReplyEncrypt.set(null)
@@ -138,6 +177,20 @@ export function quickReplyOutgoingText(thread?: Message): string {
   const text = compose$.composer.peek()
   if (compose$.quickReplySignatureOff.peek()) return text
   return textWithTrailingSignature(text, quickReplySignature(thread).text)
+}
+
+/**
+ * Send this reply with another of the account's signatures (an option key, or
+ * null for the one it starts with), switching the signature on; a saved draft
+ * follows.
+ */
+export function setQuickReplySignatureKey(key: string | null) {
+  const off = compose$.quickReplySignatureOff.peek()
+  if (!off && compose$.quickReplySignatureKey.peek() === key) return
+  compose$.quickReplySignatureKey.set(key)
+  compose$.quickReplySignatureOff.set(false)
+  hydratedWithoutSignature = null
+  if (!isQuickReplyBlank()) scheduleQuickReplyDraftSave()
 }
 
 /** Switch the signature on or off for this reply; a saved draft follows. */
@@ -224,6 +277,9 @@ type LoadingQuickReplyAttachments = { files: Promise<ComposerAttachment[]>; take
 let loadingQuickReplyAttachments: LoadingQuickReplyAttachments | null = null
 
 let writingQuickReplyDraft: DraftIdentity | null = null
+// Whether the last save of the reply in the box failed, leaving it unsaved. A
+// reply left behind in another thread has its own `failed`.
+let quickReplySaveFailed = false
 // Keep the outgoing editor for the next visit. The tab can replay its cached
 // draft before the thread read returns, even after the newer save succeeds.
 type DepartingQuickReply = {
@@ -433,11 +489,13 @@ async function performQuickReplyDraftSave(snapshot: DraftSaveSnapshot) {
     savedDraftId = await saveComposedDraft({ ...args, draftMessageId: draftId, attachments })
     unconfirmedDraftIds.delete(normalizeMessageId(savedDraftId))
     identity.failed = false
+    if (ui$.selectedThread.peek() === threadId) quickReplySaveFailed = false
   } catch (error) {
     console.error('Quick reply draft autosave failed:', error)
     identity.failed = true
+    if (ui$.selectedThread.peek() === threadId) quickReplySaveFailed = true
     if (departingQuickReplies.get(threadId)?.snapshot.identity === identity) {
-      showToast(contextualErrorMessage(error, t('composer.status.draftAutosaveFailed')), 'error')
+      showToast(draftSaveErrorMessage(error), 'error')
     }
     const attemptedId = draftIdOfFailedSave(error)
     if (!attemptedId || attemptedId === draftId) return
@@ -724,6 +782,31 @@ export async function saveQuickReplyDraftNow(): Promise<void> {
   await previous
 }
 
+/** Save the quick replies' unsaved edits and wait for them to land, for signing
+ * out. False when they couldn't be saved. */
+export async function settleQuickReplyDrafts(): Promise<boolean> {
+  const box = await settleQuickReplyBox()
+  while (quickReplyDraftSaveInFlight) await quickReplyDraftSaveInFlight
+  // Replies left in other threads whose save failed get another try.
+  const unsaved = () => [...departingQuickReplies.values()].filter((reply) => reply.snapshot.identity.failed)
+  for (const { snapshot } of unsaved())
+    await queueQuickReplyDraftSave({ threadId: snapshot.threadId, outgoing: snapshot })
+  return box && unsaved().length === 0
+}
+
+async function settleQuickReplyBox(): Promise<boolean> {
+  const pending = quickReplyDraftSaveTimer !== null
+  cancelQuickReplyDraftSave()
+  if (isQuickReplyBlank() && !loadingQuickReplyAttachments) {
+    if (pending) await discardQuickReplyDraftIfEmpty()
+    else await quickReplyDraftSaveInFlight
+    return true
+  }
+  if (pending || quickReplySaveFailed) await saveQuickReplyDraft()
+  else await quickReplyDraftSaveInFlight
+  return !quickReplySaveFailed
+}
+
 /** Copy one of the people Reply all reaches on the quick reply (picked from
  * its recipient line). A reply in progress is saved again, so its draft is
  * addressed the same way. */
@@ -759,6 +842,8 @@ ui$.selectedThread.onChange(({ value, getPrevious }) => {
     (request) => request.threadId === outgoingThread && !request.outgoing && !request.superseded,
   )
   const outgoing = snapshotQuickReplyDraft(outgoingThread)
+  if (outgoing && quickReplySaveFailed) outgoing.identity.failed = true
+  quickReplySaveFailed = false
   if (outgoing) {
     rememberDepartingQuickReply(outgoing)
     if (pending || queued.length > 0) {
@@ -793,6 +878,7 @@ function rememberDepartingQuickReply(snapshot: DraftSaveSnapshot) {
   const added = compose$.quickReplyAdded.peek()
   const signatureOff = compose$.quickReplySignatureOff.peek()
   const signatureUnmanaged = compose$.quickReplySignatureUnmanaged.peek()
+  const signatureKey = compose$.quickReplySignatureKey.peek()
   const encrypt = compose$.quickReplyEncrypt.peek()
   const sign = compose$.quickReplySign.peek()
   const row =
@@ -811,6 +897,7 @@ function rememberDepartingQuickReply(snapshot: DraftSaveSnapshot) {
         compose$.quickReplyAdded.peek().join('\u001f') === added.join('\u001f') &&
         compose$.quickReplySignatureOff.peek() === signatureOff &&
         compose$.quickReplySignatureUnmanaged.peek() === signatureUnmanaged &&
+        compose$.quickReplySignatureKey.peek() === signatureKey &&
         compose$.quickReplyEncrypt.peek() === encrypt &&
         compose$.quickReplySign.peek() === sign &&
         attachments.length === snapshot.args.attachments.length &&
@@ -826,6 +913,7 @@ function rememberDepartingQuickReply(snapshot: DraftSaveSnapshot) {
       compose$.quickReplyAdded.set(added)
       compose$.quickReplySignatureOff.set(signatureOff)
       compose$.quickReplySignatureUnmanaged.set(signatureUnmanaged)
+      compose$.quickReplySignatureKey.set(signatureKey)
       compose$.quickReplyEncrypt.set(encrypt)
       compose$.quickReplySign.set(sign)
       if (snapshot.loading) loadQuickReplyAttachments(snapshot.loading)
@@ -1213,26 +1301,40 @@ function restoreUnsentRescueBubbles(messages: Message[]) {
 
 /**
  * Put a saved draft's body in the box. The body is the reply as it would go
- * out, so it may end in a signature: when that is the replying account's
- * signature, exactly and as the last block, it is taken off and the switch is
- * on, so sending adds the same signature back where it was. Anything else is
- * left as written with the switch off: switchable when the draft holds no
- * trace of the signature (it was saved with it off), not when it holds an
- * edited or older copy, which switching on would put a second one under
- * (#149; quickReplyDraftSignature).
+ * out, so it may end in a signature: when that is one of the replying
+ * account's signatures, exactly and as the last block, it is taken off and the
+ * switch is on with that one picked, so sending adds it back where it was.
+ * Anything else is left as written with the switch off: switchable when the
+ * draft holds no trace of the signature (it was saved with it off), not when it
+ * holds an edited or older copy, which switching on would put a second one
+ * under (#149; quickReplyDraftSignature).
  */
 function loadDraftBodyIntoQuickReply(threadId: string, body: string) {
   watchQuickReplySignatureSources()
-  const signature = quickReplySignature()
-  const { text, state } = quickReplyDraftSignature(body, signature.text, signature.html)
+  const { text, state, key } = recognisedDraftSignature(body)
   compose$.composer.set(text)
-  setHydratedSignatureState(state)
+  setHydratedSignatureState(state, key)
   hydratedWithoutSignature = state === 'on' ? null : { threadId, body }
 }
 
-function setHydratedSignatureState(state: 'on' | 'off' | 'unmanaged') {
+/**
+ * Which of the account's signatures a saved quick reply ends in, if any: the
+ * one it starts with first, so a draft holding that one keeps following it.
+ */
+function recognisedDraftSignature(body: string) {
+  const candidates: { key: string | null; signature: Signature }[] = [
+    { key: null, signature: quickReplyDefaultSignature() },
+    ...quickReplySignatureOptions().map((option) => ({ key: option.key, signature: signatureForms(option.html) })),
+  ]
+  const signatures = candidates.map((candidate) => candidate.signature)
+  const { text, state, index } = quickReplyDraftSignatureAmong(body, signatures)
+  return { text, state, key: index === undefined ? null : candidates[index].key }
+}
+
+function setHydratedSignatureState(state: 'on' | 'off' | 'unmanaged', key: string | null) {
   compose$.quickReplySignatureOff.set(state !== 'on')
   compose$.quickReplySignatureUnmanaged.set(state === 'unmanaged')
+  compose$.quickReplySignatureKey.set(key)
 }
 
 // A draft loaded with no signature recognised, while the box still holds it as
@@ -1248,9 +1350,8 @@ function recheckHydratedDraftSignature() {
     hydratedWithoutSignature = null
     return
   }
-  const signature = quickReplySignature()
-  const { text, state } = quickReplyDraftSignature(hydrated.body, signature.text, signature.html)
-  setHydratedSignatureState(state)
+  const { text, state, key } = recognisedDraftSignature(hydrated.body)
+  setHydratedSignatureState(state, key)
   if (state !== 'on') return
   hydratedWithoutSignature = null
   compose$.composer.set(text)

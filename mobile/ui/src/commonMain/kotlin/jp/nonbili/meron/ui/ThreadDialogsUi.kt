@@ -35,7 +35,7 @@ import jp.nonbili.meron.shared.ThreadSummary
 
 @Composable
 internal fun MoveThreadDialog(
-    thread: ThreadSummary,
+    threads: List<ThreadSummary>,
     folders: List<FolderSummary>,
     accounts: List<AccountSummary> = emptyList(),
     recentTransfers: List<RecentThreadTransferItem> = emptyList(),
@@ -44,7 +44,7 @@ internal fun MoveThreadDialog(
     onDismiss: () -> Unit,
 ) {
     ThreadDestinationDialog(
-        thread,
+        threads,
         folders,
         accounts,
         recentTransfers.forAction("move"),
@@ -57,7 +57,7 @@ internal fun MoveThreadDialog(
 
 @Composable
 internal fun CopyThreadDialog(
-    thread: ThreadSummary,
+    threads: List<ThreadSummary>,
     folders: List<FolderSummary>,
     accounts: List<AccountSummary> = emptyList(),
     recentTransfers: List<RecentThreadTransferItem> = emptyList(),
@@ -65,7 +65,7 @@ internal fun CopyThreadDialog(
     onDismiss: () -> Unit,
 ) {
     ThreadDestinationDialog(
-        thread,
+        threads,
         folders,
         accounts,
         recentTransfers.forAction("copy"),
@@ -83,13 +83,14 @@ private data class DestinationAccount(
 )
 
 /**
- * Recent targets of this action first, then one row per account (the thread's
- * own first) that expands to that account's folders. A lone account's folders
- * are listed directly.
+ * Recent targets of this action first, then one row per account (the first
+ * thread's own first) that expands to that account's folders. A lone account's
+ * folders are listed directly. A folder is left out only when every thread is
+ * already in it.
  */
 @Composable
 private fun ThreadDestinationDialog(
-    thread: ThreadSummary,
+    threads: List<ThreadSummary>,
     folders: List<FolderSummary>,
     accounts: List<AccountSummary>,
     recents: List<RecentThreadTransferItem>,
@@ -98,6 +99,7 @@ private fun ThreadDestinationDialog(
     onPick: (FolderSummary) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val thread = threads.first()
     val foldersByAccount = folders.groupBy { it.accountId.ifBlank { thread.accountId } }
     val accountGroups =
         if (accounts.isNotEmpty()) {
@@ -112,8 +114,7 @@ private fun ThreadDestinationDialog(
         foldersByAccount[accountId]
             .orEmpty()
             .filterNot { folder ->
-                accountId == thread.accountId &&
-                    folder.name.equals(thread.folder, ignoreCase = true)
+                threads.all { accountId == it.accountId && folder.name.equals(it.folder, ignoreCase = true) }
             }
     val inlineAccount = accountGroups.singleOrNull()
     val targetCount = accountGroups.sumOf { targetFolders(it.id).size }
@@ -126,11 +127,13 @@ private fun ThreadDestinationDialog(
             LazyColumn(
                 Modifier.heightIn(max = 420.dp).appScrollbar(listState),
                 state = listState,
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                // Each row is already a 48dp touch target; no gap is needed between them.
+                verticalArrangement = Arrangement.spacedBy(0.dp),
             ) {
                 item {
                     Text(
-                        thread.subject.ifBlank { tr("threads.noSubject") },
+                        threads.singleOrNull()?.let { it.subject.ifBlank { tr("threads.noSubject") } }
+                            ?: tr("mobile.mail.selectedCount", mapOf("count" to threads.size)),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall,
                         maxLines = 2,
@@ -148,13 +151,25 @@ private fun ThreadDestinationDialog(
                     }
                     return@LazyColumn
                 }
+                // Named, so a recent folder isn't taken for a duplicate of the same
+                // folder in the full list below the divider.
+                if (recents.isNotEmpty()) {
+                    item(key = "recent-heading") {
+                        Text(
+                            tr("threads.recentDestinations"),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.padding(top = 8.dp, bottom = 2.dp),
+                        )
+                    }
+                }
                 items(recents, key = { "recent:${it.transfer.targetAccountId}\n${it.folder.name}" }) { recent ->
                     DestinationAction({ DestinationIcon(Icons.Filled.History) }, recent.destination) {
                         onPick(recent.folder.copy(accountId = recent.transfer.targetAccountId))
                     }
                 }
                 if (recents.isNotEmpty() && accountGroups.isNotEmpty()) {
-                    item(key = "recent-divider") { HorizontalDivider(Modifier.padding(vertical = 4.dp)) }
+                    item(key = "recent-divider") { HorizontalDivider(Modifier.padding(vertical = 8.dp), thickness = 1.dp, color = MaterialTheme.colorScheme.outline) }
                 }
                 if (inlineAccount != null) {
                     val accountFolders = targetFolders(inlineAccount.id)

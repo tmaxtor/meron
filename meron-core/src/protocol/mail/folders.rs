@@ -1,12 +1,15 @@
 use super::super::*;
 use super::canon_folder;
+use crate::mail_model::{FolderItem, FolderList};
 
 pub(crate) fn list_mobile_folders(data_dir: &str, params: &Value) -> Result<Value, String> {
     let account_id = req_str(params, "account_id")?;
     with_mobile_db(data_dir, |conn| {
         if is_rss_account(&conn, &account_id)? {
             let folders = rss::folders(&conn, &account_id).map_err(|err| format!("{err:#}"))?;
-            return Ok(json!({ "folders": folders }));
+            return Ok(json!(FolderList {
+                folders: folders.iter().map(FolderItem::feed).collect(),
+            }));
         }
         let folders = store::get_folders(&conn, &account_id).map_err(|err| err.to_string())?;
         let live = store::notify_folder_plan(&conn, &account_id)
@@ -15,32 +18,16 @@ pub(crate) fn list_mobile_folders(data_dir: &str, params: &Value) -> Result<Valu
         let folders = folders
             .into_iter()
             .map(|folder| {
-                let role = folder.role.clone();
-                // `name` stays the wire name — mobile addresses mailboxes by it
-                // (SELECT, sync, cached rows) — and `display_name` carries the
-                // modified-UTF-7-decoded label for rendering.
-                let display_name = if folder.display_name.is_empty() {
-                    folder.name.clone()
-                } else {
-                    folder.display_name.clone()
-                };
-                json!({
-                    "id": folder.name,
-                    "account_id": account_id,
-                    "name": folder.name,
-                    "display_name": display_name,
-                    "role": role,
-                    "special_use": folder.special_use,
-                    "delimiter": folder.delimiter.unwrap_or_default(),
-                    "unread": folder.unread,
-                    "notify": folder.notify,
-                    // Opted in and holding one of the account's IDLE slots;
-                    // the host's live push watches these, core polls the rest.
-                    "notify_live": live.contains(&folder.name),
-                })
+                // Opted in and holding one of the account's IDLE slots; the
+                // host's live push watches these, core polls the rest.
+                let notify_live = live.contains(&folder.name);
+                FolderItem {
+                    notify_live: Some(notify_live),
+                    ..FolderItem::mail(&account_id, folder)
+                }
             })
-            .collect::<Vec<_>>();
-        Ok(json!({ "folders": folders }))
+            .collect();
+        Ok(json!(FolderList { folders }))
     })
 }
 
@@ -79,7 +66,11 @@ pub(crate) fn create_mobile_folder(data_dir: &str, params: &Value) -> Result<Val
     let engine = crate::ffi::engine_for(data_dir)?;
     with_mobile_db(data_dir, |conn| {
         if is_rss_account(&conn, &account_id)? {
-            return Err("RSS accounts do not support folders".to_string());
+            let folder = rss::create_feed_folder(&conn, &account_id, &display_name)
+                .map_err(|err| format!("{err:#}"))?;
+            return Ok(json!(FolderList {
+                folders: vec![FolderItem::feed(&folder)]
+            }));
         }
         let creds = load_mobile_account_creds(&conn, &account_id)?;
         if account_needs_reconnect(&creds) {
@@ -105,6 +96,9 @@ pub(crate) fn create_mobile_folder(data_dir: &str, params: &Value) -> Result<Val
 // trusted from the caller: the delete takes the folders' mail with it.
 pub(crate) fn delete_mobile_folder(data_dir: &str, params: &Value) -> Result<Value, String> {
     let account_id = req_account_id(params)?;
+    if let Some(response) = delete_rss_folder(data_dir, &account_id, params)? {
+        return Ok(response);
+    }
     let folder = params
         .get("folder_id")
         .or_else(|| params.get("folder"))
@@ -178,6 +172,9 @@ pub(crate) fn delete_mobile_folder(data_dir: &str, params: &Value) -> Result<Val
 // here rather than trusted from the caller, like a delete.
 pub(crate) fn rename_mobile_folder(data_dir: &str, params: &Value) -> Result<Value, String> {
     let account_id = req_account_id(params)?;
+    if let Some(response) = rename_rss_folder(data_dir, &account_id, params)? {
+        return Ok(response);
+    }
     let folder = params
         .get("folder_id")
         .or_else(|| params.get("folder"))
@@ -314,8 +311,7 @@ pub(crate) fn mark_mobile_folder_all_read(data_dir: &str, params: &Value) -> Res
             .map_err(|err| format!("{err:#}"))?;
         let mut updated = 0_u64;
         let mut failures = Vec::new();
-        let mut folder_unreads = serde_json::Map::new();
-        let mut folder_counts = Vec::new();
+        let mut counts = crate::mail_model::UnreadCounts::default();
         for (account, account_folder) in account_folders {
             let account_params = json!({ "account_id": account, "folder_id": account_folder });
             match mark_mobile_folder_all_read(data_dir, &account_params) {
@@ -324,30 +320,18 @@ pub(crate) fn mark_mobile_folder_all_read(data_dir: &str, params: &Value) -> Res
                         .get("updated")
                         .and_then(Value::as_u64)
                         .unwrap_or_default();
-                    if let Some(counts) = result
-                        .get("folder_unreads")
-                        .and_then(|all| all.get(&account))
-                    {
-                        folder_unreads.insert(account.clone(), counts.clone());
-                    }
-                    folder_counts.extend(
-                        result
-                            .get("folder_counts")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default(),
-                    );
+                    counts.absorb(crate::mail_model::UnreadCounts::of(&result));
                 }
                 Err(message) => failures.push(json!({ "account_id": account, "message": message })),
             }
         }
-        return Ok(json!({
+        let mut result = json!({
             "ok": failures.is_empty(),
             "updated": updated,
             "failures": failures,
-            "folder_unreads": folder_unreads,
-            "folder_counts": folder_counts,
-        }));
+        });
+        counts.write(&mut result);
+        return Ok(result);
     }
 
     let engine = crate::ffi::engine_for(data_dir)?;
@@ -358,6 +342,10 @@ pub(crate) fn mark_mobile_folder_all_read(data_dir: &str, params: &Value) -> Res
         let uids =
             store::get_unseen_uids(&conn, &account_id, &folder).map_err(|err| err.to_string())?;
         let updated = uids.len();
+        let noted_uids = uids.clone();
+        let _noted = engine
+            .local_flag_writes
+            .writing(&account_id, &folder, &noted_uids);
         if !uids.is_empty() {
             let creds = load_mobile_account_creds(&conn, &account_id)?;
             if account_needs_reconnect(&creds) {
@@ -454,4 +442,68 @@ pub(crate) fn empty_mobile_folder(data_dir: &str, params: &Value) -> Result<Valu
         )
         .map_err(|err| err.to_string())
     })
+}
+
+/// A feed folder as mobile reads one: addressed by `name`, which is its id
+/// (the Inbox's "inbox" under any name it goes by), and shown by `display_name`.
+/// The folder a folder call names, as given: a feed folder's id is its name.
+fn raw_folder_param(params: &Value) -> Result<String, String> {
+    params
+        .get("folder_id")
+        .or_else(|| params.get("folder"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "folder_id is required".to_string())
+}
+
+/// Remove a feed folder, leaving its feeds in no folder, when `account_id` is
+/// an RSS account; `None` for any other.
+fn delete_rss_folder(
+    data_dir: &str,
+    account_id: &str,
+    params: &Value,
+) -> Result<Option<Value>, String> {
+    let is_rss = with_mobile_db(data_dir, |conn| {
+        Ok(json!(is_rss_account(&conn, account_id)?))
+    })?;
+    if is_rss != json!(true) {
+        return Ok(None);
+    }
+    let folder = raw_folder_param(params)?;
+    with_mobile_db(data_dir, |conn| {
+        rss::delete_feed_folder(&conn, account_id, &folder).map_err(|err| format!("{err:#}"))
+    })?;
+    let mut response = list_mobile_folders(data_dir, params)?;
+    response["ok"] = json!(true);
+    response["folder"] = json!(folder);
+    response["removed"] = json!([folder]);
+    response["deleted"] = json!(1);
+    response["warning"] = Value::Null;
+    Ok(Some(response))
+}
+
+/// Rename a feed folder when `account_id` is an RSS account; `None` for any
+/// other.
+fn rename_rss_folder(
+    data_dir: &str,
+    account_id: &str,
+    params: &Value,
+) -> Result<Option<Value>, String> {
+    let is_rss = with_mobile_db(data_dir, |conn| {
+        Ok(json!(is_rss_account(&conn, account_id)?))
+    })?;
+    if is_rss != json!(true) {
+        return Ok(None);
+    }
+    let folder = raw_folder_param(params)?;
+    let name = opt_str(params, "name");
+    let renamed = with_mobile_db(data_dir, |conn| {
+        rss::rename_feed_folder(&conn, account_id, &folder, &name).map_err(|err| format!("{err:#}"))
+    })?;
+    let mut response = list_mobile_folders(data_dir, params)?;
+    response["ok"] = json!(true);
+    response["folder"] = json!(folder);
+    response["renamed"] = renamed["renamed"].clone();
+    Ok(Some(response))
 }

@@ -123,7 +123,7 @@ export function QuickReplyComposer() {
             the recipients sit against the send button, and the send-as address
             follows the buttons on the left, where it is the first to truncate
             when the pane narrows — recipients change from thread to thread. */}
-        <div className="-mb-1 flex w-full min-w-0 items-center gap-1">
+        <div data-tooltip-delay="150" className="-mb-1 flex w-full min-w-0 items-center gap-1">
           <button
             onClick={() => void pickAttachmentFiles()}
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-secondary hover:bg-active hover:text-primary transition-colors cursor-pointer"

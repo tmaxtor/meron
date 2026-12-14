@@ -3,8 +3,10 @@ use super::*;
 pub(crate) fn add_mobile_rss_account(data_dir: &str, params: &Value) -> Result<Value, String> {
     let feed_url = opt_str(params, "feed_url");
     let display_name = opt_str(params, "display_name");
+    let settings = rss::FeedSettings::from_params(params).map_err(|err| format!("{err:#}"))?;
     with_mobile_db_mutex(data_dir, |db| {
-        let account = rss::add(&db, &feed_url, &display_name).map_err(|err| format!("{err:#}"))?;
+        let account =
+            rss::add(&db, &feed_url, &display_name, settings).map_err(|err| format!("{err:#}"))?;
         Ok(json!({ "account": account }))
     })
 }
@@ -12,8 +14,10 @@ pub(crate) fn add_mobile_rss_account(data_dir: &str, params: &Value) -> Result<V
 pub(crate) fn add_mobile_rss_feed(data_dir: &str, params: &Value) -> Result<Value, String> {
     let account = req_account_id(params)?;
     let feed_url = req_str(params, "feed_url")?;
+    let folder = params.get("folder").and_then(Value::as_str);
+    let settings = rss::FeedSettings::from_params(params).map_err(|err| format!("{err:#}"))?;
     with_mobile_db_mutex(data_dir, |db| {
-        rss::add_feed(&db, &account, &feed_url).map_err(|err| format!("{err:#}"))
+        rss::add_feed(&db, &account, &feed_url, folder, settings).map_err(|err| format!("{err:#}"))
     })
 }
 
@@ -28,8 +32,9 @@ pub(crate) fn move_mobile_rss_feed(data_dir: &str, params: &Value) -> Result<Val
     let thread_id = req_str(params, "thread_id")?;
     let target_account =
         req_str(params, "target_account").or_else(|_| req_str(params, "target_account_id"))?;
+    let folder = params.get("folder").and_then(Value::as_str);
     with_mobile_db(data_dir, |conn| {
-        rss::move_feed(&conn, &thread_id, &target_account).map_err(|err| format!("{err:#}"))
+        rss::move_feed(&conn, &thread_id, &target_account, folder).map_err(|err| format!("{err:#}"))
     })
 }
 
@@ -38,6 +43,14 @@ pub(crate) fn rename_mobile_rss_feed(data_dir: &str, params: &Value) -> Result<V
     let title = opt_str(params, "title");
     with_mobile_db(data_dir, |conn| {
         rss::rename_feed(&conn, &thread_id, &title).map_err(|err| format!("{err:#}"))
+    })
+}
+
+pub(crate) fn set_mobile_rss_feed_folder(data_dir: &str, params: &Value) -> Result<Value, String> {
+    let thread_id = req_str(params, "thread_id")?;
+    let folder = opt_str(params, "folder");
+    with_mobile_db(data_dir, |conn| {
+        rss::set_feed_folder(&conn, &thread_id, &folder).map_err(|err| format!("{err:#}"))
     })
 }
 
@@ -76,6 +89,8 @@ pub(crate) fn sync_mobile_rss_with_conn(
     let muted = crate::store::account_muted(&conn, &account_id).unwrap_or(false);
     let db = Mutex::new(conn);
     let new_items = rss::sync_account(&db, &account_id).map_err(|err| format!("{err:#}"))?;
+    // Read after the fetch, which can take long enough to cross a range's edge.
+    let quiet = crate::quiet_hours::active(&db.lock().unwrap());
     let mut response = json!({
         "ok": true,
         "account": account_id,
@@ -86,7 +101,9 @@ pub(crate) fn sync_mobile_rss_with_conn(
     // notify for feed arrivals from the sync response alone — it has no live
     // event listener, and periodic refresh is the only thing that syncs feeds on
     // mobile (an RSS account has nothing to IDLE on).
-    if let Some(detail) = rss::new_items_detail(&account_id, &account_name, muted, &new_items) {
+    if let Some(detail) =
+        rss::new_items_detail(&account_id, &account_name, muted, quiet, &new_items)
+    {
         response["new_messages"] = detail;
     }
     Ok(response)
@@ -103,13 +120,11 @@ pub(crate) fn read_mobile_rss_thread(data_dir: &str, params: &Value) -> Result<V
         let (messages, next_cursor) =
             rss::read_thread_page(&conn, &thread_id, before_cursor, limit)
                 .map_err(|err| format!("{err:#}"))?;
-        let mut out = json!({ "messages": messages });
-        if let Some(cursor) = next_cursor {
-            out.as_object_mut()
-                .unwrap()
-                .insert("next_cursor".to_string(), Value::String(cursor));
+        Ok(crate::thread_read::ThreadPage {
+            messages,
+            next_cursor,
         }
-        Ok(out)
+        .to_json())
     })
 }
 

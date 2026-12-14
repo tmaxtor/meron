@@ -39,8 +39,10 @@ Install from Microsoft Store, Flathub, Snap Store, Google Play, App Store, F-Dro
 
 The Linux AppImage and tarball use the system WebKit, so they need
 `webkitgtk-6.0` installed (`libwebkitgtk-6.0-4` on Debian/Ubuntu,
-`webkitgtk6.0` on Fedora, `webkitgtk-6.0` on Arch). The Flatpak and snap
-bundle their own and need nothing extra.
+`webkitgtk6.0` on Fedora, `webkitgtk-6.0` on Arch). They also need GTK 4.14
+or newer and glibc 2.38 or newer, e.g. Debian 13, Ubuntu 24.04, Fedora 40 or
+later; on older systems such as Debian 12, use the Flatpak or snap. The Flatpak
+and snap bundle their own and need nothing extra.
 
 The AppImage carries update information and ships an accompanying
 `meron-linux-amd64.AppImage.zsync`, so AppImageUpdate, AppImageLauncher, AM and
@@ -67,14 +69,15 @@ updater works as well and always fetches the full image.
 
 - Unified Inbox, kanban and chat views
 - Tags that sync as IMAP keywords, with tag columns
-- [Rules](docs/rules.md) that tag, mark read, star, archive, move or trash matching mail after arrival, reading, or a chosen message age
-- IMAP/SMTP email and RSS/Atom feeds ([Exchange via DavMail](docs/exchange-davmail.md))
+- [Rules](https://meron.im/docs/mail-rules) that tag, mark read, star, archive, move or trash matching mail after arrival, reading, or a chosen message age
+- IMAP/SMTP email and RSS/Atom feeds ([Exchange via DavMail](https://meron.im/docs/exchange-davmail))
 - Threaded conversations with rich-text composing and media galleries
 - Easy setup with OAuth or automatic mailbox discovery
 - End-to-end OpenPGP encryption with automatic WKD and keyserver lookup
 - Encrypted local storage with credentials kept in the OS keyring
 - Optional local desktop MCP access for AI clients, with per-client account permissions
 - Themes and 20+ languages
+- A [web version](docs/web.md) for hosted webmail, in the works
 
 ## Architecture
 

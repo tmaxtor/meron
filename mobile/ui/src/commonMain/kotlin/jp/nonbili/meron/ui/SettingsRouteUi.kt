@@ -250,6 +250,7 @@ internal fun SettingsRouteContent(
             inviteCalendars = if (calendarEnabled) syncedCalendars.filter { it.writable } else emptyList(),
             appInviteCalendar = inviteCalendar,
             onSaveAccountInviteCalendar = ::saveAccountInviteCalendar,
+            onSaveAccountRssRetention = ::saveAccountRssRetention,
             onSaveAccountProxy = ::saveAccountProxy,
             onSaveAccountServerSettings = ::saveAccountServerSettings,
             foldersByAccount = foldersByAccount,
@@ -288,6 +289,8 @@ internal fun SettingsRouteContent(
                 notificationActions = next
                 prefs.putStringSet(NOTIFICATION_ACTIONS_PREF, next)
             },
+            quietHours = quietHours.takeIf { quietHoursLoaded },
+            onSaveQuietHours = ::saveQuietHours,
             backgroundSyncEnabled = backgroundSyncEnabled,
             onToggleBackgroundSync = {
                 val next = !backgroundSyncEnabled

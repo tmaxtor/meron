@@ -1,3 +1,5 @@
+import { compose$ } from '../states/composeState'
+import { testAccount } from '../test/account'
 import { beforeEach, describe, expect, it } from 'bun:test'
 import { accounts$ } from '../states/accounts'
 import { t } from './i18n'
@@ -47,18 +49,19 @@ import {
   syncKanbanColumn,
 } from './kanbanData'
 
-const account = (id: string): Account => ({
-  id,
-  email: `${id}@example.com`,
-  display_name: id,
-  provider: 'imap',
-  auth_type: 'password',
-  imap_host: '',
-  imap_port: 993,
-  smtp_host: '',
-  smtp_port: 465,
-  tls: true,
-})
+const account = (id: string): Account =>
+  testAccount({
+    id,
+    email: `${id}@example.com`,
+    display_name: id,
+    provider: 'imap',
+    auth_type: 'password',
+    imap_host: '',
+    imap_port: 993,
+    smtp_host: '',
+    smtp_port: 465,
+    tls: true,
+  })
 
 beforeEach(() => {
   accounts$.set([])
@@ -827,6 +830,52 @@ describe('kanban column loading filters', () => {
     }
   })
 
+  it('shows the next card in its own tab when a column reload drops the open card', async () => {
+    ;(window as any).go = {
+      main: {
+        App: {
+          Invoke: async () => ({
+            threads: [
+              message({ id: 't1', thread_id: 't1', date: 200 }),
+              message({ id: 't2', thread_id: 't2', date: 100 }),
+            ],
+            next_cursor: '',
+          }),
+        },
+      },
+    }
+    const column = { accountId: 'acc1', folderId: 'INBOX' }
+    kanban$.activeBoardId.set('board')
+    kanban$.paneColumnKey.set('board\nacc1\nINBOX')
+    compose$.tabs.set([{ id: 'thread-t2', kind: 'thread', threadId: 't2' } as never])
+    compose$.activeTab.set('')
+    kanban$.paneThreadId.set('t1')
+    ui$.selectedThread.set('t1')
+    compose$.conversationThread.set('t1')
+    kanban$.threads['acc1\nINBOX'].set([
+      message({ id: 't1', thread_id: 't1', date: 200 }),
+      message({ id: 't2', thread_id: 't2', date: 100 }),
+    ])
+    await loadKanbanColumn(column, false)
+    const undo = suppressRemovedThread('t1')
+    try {
+      await loadKanbanColumn(column, false)
+      expect(kanban$.paneThreadId.get()).toBe('')
+      expect(compose$.activeTab.get()).toBe('thread-t2')
+      expect(compose$.conversationThread.get()).toBe('')
+    } finally {
+      undo()
+      releaseRemovedThread('t1')
+      kanban$.activeBoardId.set('')
+      kanban$.paneThreadId.set('')
+      kanban$.paneColumnKey.set('')
+      ui$.selectedThread.set('')
+      compose$.tabs.set([])
+      compose$.activeTab.set('')
+      compose$.conversationThread.set('')
+    }
+  })
+
   it('does not resurrect read threads when the column filter is All', async () => {
     ;(window as any).go = {
       main: { App: { Invoke: async () => ({ threads: [], next_cursor: '' }) } },
@@ -1159,6 +1208,21 @@ describe('subscribeKanbanMailReloads', () => {
     }
   })
 
+  it("reloads a feed account's folder columns for its sync, which names its inbox", async () => {
+    const { calls, cleanup, handlers } = setup()
+    try {
+      settings$.kanbanBoards.set([{ id: 'board-a', name: 'A', columns: [{ accountId: 'rss-a', folderId: 'News' }] }])
+      handlers.get('mail.newMessages')?.({ account: 'rss-a', folder: 'inbox' })
+      await Bun.sleep(275)
+
+      expect(calls.filter((call) => call.command === 'mail.threadList').map((call) => call.payload.folder_id)).toEqual([
+        'News',
+      ])
+    } finally {
+      cleanup()
+    }
+  })
+
   it("reloads the account's columns for a sent copy, which names no folder", async () => {
     const { calls, cleanup, handlers } = setup()
     try {
@@ -1364,6 +1428,14 @@ describe('resolveKanbanMove', () => {
     expect(resolveKanbanMove(unified, { accountId: 'acc1', folderId: 'inbox' }, thread, mailAccounts).kind).toBe('noop')
     const source = { accountId: 'acc1', folderId: 'INBOX' }
     expect(resolveKanbanMove(source, { accountId: 'acc1', folderId: 'INBOX' }, thread, mailAccounts).kind).toBe('noop')
+  })
+
+  it('does nothing when a card is dropped back on the unified or saved search column it came from', () => {
+    const search = { accountId: 'acc1', folderId: 'INBOX', query: 'invoice' }
+    for (const column of [unified, search]) {
+      expect(resolveKanbanMove(column, { ...column }, message({}), mailAccounts)).toEqual({ kind: 'noop' })
+      expect(resolveKanbanMove(column, { ...column }, message({}), mailAccounts, true)).toEqual({ kind: 'noop' })
+    }
   })
 
   it('refuses a unified column as the drop target', () => {

@@ -1,6 +1,9 @@
 package meron
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+)
 
 // The UI reads each account's signature override back from account.list, so a
 // field missing from the Account struct reads as "setting lost on restart".
@@ -21,8 +24,8 @@ func TestAccountListKeepsSignatureOverride(t *testing.T) {
 	if len(accounts) != 1 {
 		t.Fatalf("accounts = %#v, want one", accounts)
 	}
-	signature, _ := accounts[0].Signature.(map[string]any)
-	if signature["mode"] != "custom" || signature["html"] != "<p>Ping</p>" {
+	signature := accounts[0].Signature
+	if signature == nil || signature.Mode != SignatureModeCustom || signature.HTML != "<p>Ping</p>" {
 		t.Fatalf("signature = %#v, want the stored override", accounts[0].Signature)
 	}
 }
@@ -50,20 +53,20 @@ func TestAccountSetSaveSentCopyMapsNullableValue(t *testing.T) {
 func TestAccountAddPasswordReconnectKeepsExistingID(t *testing.T) {
 	app, writer := newMailHandlerTestApp(t,
 		sidecarResponsePlan{Result: map[string]any{"accounts": []any{map[string]any{
-			"id": "legacy-user1-mail-localhost", "email": "user1@mail.localhost",
+			"id": "legacy-ada-example-com", "email": "ada@example.com",
 		}}}},
 		sidecarResponsePlan{Result: map[string]any{"ok": true}},
 		sidecarResponsePlan{Result: map[string]any{"ok": true}},
 	)
 	result, err := app.accountAddPassword(map[string]any{
-		"id": "legacy-user1-mail-localhost", "email": "user1@mail.localhost",
+		"id": "legacy-ada-example-com", "email": "ada@example.com",
 		"imap_host": "127.0.0.1", "smtp_host": "127.0.0.1",
-		"username": "user1@mail.localhost", "password": "secret",
+		"username": "ada@example.com", "password": "secret",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	const want = "legacy-user1-mail-localhost"
+	const want = "legacy-ada-example-com"
 	if got := writer.calls[1].Params["id"]; got != want {
 		t.Fatalf("account.connect id = %#v, want %q", got, want)
 	}
@@ -230,6 +233,7 @@ func TestAccountOAuthReconnectID(t *testing.T) {
 			t.Run(provider+"/"+email, func(t *testing.T) {
 				app, writer := newMailHandlerTestApp(t,
 					sidecarResponsePlan{Result: map[string]any{"accounts": []any{map[string]any{"id": "legacy", "email": "user@example.com"}}}},
+					oauthMailboxPlan(provider),
 					sidecarResponsePlan{Result: map[string]any{"ok": true}},
 					sidecarResponsePlan{Result: map[string]any{"ok": true}},
 				)
@@ -237,9 +241,9 @@ func TestAccountOAuthReconnectID(t *testing.T) {
 				var result any
 				var err error
 				if provider == "gmail" {
-					result, err = app.accountAddGmailOAuth(payload)
+					result, err = app.accountAddOAuth("gmail", payload)
 				} else {
-					result, err = app.accountAddOutlookOAuth(payload)
+					result, err = app.accountAddOAuth("outlook", payload)
 				}
 				if err != nil {
 					t.Fatal(err)
@@ -248,14 +252,28 @@ func TestAccountOAuthReconnectID(t *testing.T) {
 				if accountID(email) != "user@example.com" {
 					want = accountID(email)
 				}
-				if got := writer.calls[1].Params["id"]; got != want {
+				if got := writer.calls[1]; got.Method != "oauth.mailbox" || got.Params["provider"] != provider {
+					t.Fatalf("mailbox call = %#v", got)
+				}
+				if got := writer.calls[2].Params["id"]; got != want {
 					t.Fatalf("connect id = %v, want %v", got, want)
 				}
-				if got := writer.calls[2].Params["account"]; got != want {
+				box := oauthMailboxPlan(provider).Result.(map[string]any)
+				for _, key := range []string{"auth_type", "host", "port", "smtp_host", "smtp_port", "smtp_tls", "smtp_starttls"} {
+					if got := writer.calls[2].Params[key]; fmt.Sprint(got) != fmt.Sprint(box[key]) {
+						t.Fatalf("connect %s = %v, want %v", key, got, box[key])
+					}
+				}
+				if got := writer.calls[3].Params["account"]; got != want {
 					t.Fatalf("watch account = %v, want %v", got, want)
 				}
-				if got := result.(map[string]any)["account"].(Account).ID; got != want {
-					t.Fatalf("returned id = %v, want %v", got, want)
+				account := result.(map[string]any)["account"].(Account)
+				if account.ID != want {
+					t.Fatalf("returned id = %v, want %v", account.ID, want)
+				}
+				gotBox := map[string]any{"auth_type": account.AuthType, "host": account.IMAPHost, "port": account.IMAPPort, "smtp_host": account.SMTPHost, "smtp_port": account.SMTPPort, "smtp_tls": deref(account.SMTPTLS), "smtp_starttls": deref(account.SMTPStartTLS)}
+				if fmt.Sprint(gotBox) != fmt.Sprint(box) {
+					t.Fatalf("returned servers = %v, want %v", gotBox, box)
 				}
 			})
 		}
@@ -304,9 +322,9 @@ func TestAccountSaveRejectsAnotherExistingMailbox(t *testing.T) {
 func addAccountForTest(app *App, provider string, payload map[string]any) (any, error) {
 	switch provider {
 	case "gmail":
-		return app.accountAddGmailOAuth(payload)
+		return app.accountAddOAuth("gmail", payload)
 	case "outlook":
-		return app.accountAddOutlookOAuth(payload)
+		return app.accountAddOAuth("outlook", payload)
 	default:
 		return app.accountAddPassword(payload)
 	}

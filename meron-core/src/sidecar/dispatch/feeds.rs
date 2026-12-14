@@ -21,10 +21,12 @@ pub(crate) async fn dispatch(
         "account.addRss" => {
             let feed_url = req_str(p, "feed_url")?;
             let display_name = req_str(p, "display_name").unwrap_or_default();
+            let settings = rss::FeedSettings::from_params(p)?;
             let engine = engine.clone();
-            let account =
-                tokio::task::spawn_blocking(move || rss::add(&engine.db, &feed_url, &display_name))
-                    .await??;
+            let account = tokio::task::spawn_blocking(move || {
+                rss::add(&engine.db, &feed_url, &display_name, settings)
+            })
+            .await??;
             Ok(json!({ "account": account }))
         }
 
@@ -32,12 +34,18 @@ pub(crate) async fn dispatch(
         "feed.add" => {
             let account = req_str(p, "account")?;
             let feed_url = req_str(p, "feed_url")?;
+            // The folder to file it in; absent keeps a re-added feed's own.
+            let folder = p.get("folder").and_then(Value::as_str).map(str::to_string);
+            let settings = rss::FeedSettings::from_params(p)?;
             let engine = engine.clone();
-            let res =
-                tokio::task::spawn_blocking(move || rss::add_feed(&engine.db, &account, &feed_url))
-                    .await??;
+            let res = tokio::task::spawn_blocking(move || {
+                rss::add_feed(&engine.db, &account, &feed_url, folder.as_deref(), settings)
+            })
+            .await??;
             Ok(res)
         }
+
+        "feed.settings" => rss::feed_settings(&engine.db.lock().unwrap(), p),
 
         // Remove a single feed (subscription) and its items from an RSS account.
         "feed.remove" => {
@@ -51,7 +59,15 @@ pub(crate) async fn dispatch(
         "feed.move" => {
             let thread_id = req_str(p, "thread_id")?;
             let target_account = req_str(p, "target_account")?;
-            let res = rss::move_feed(&engine.db.lock().unwrap(), &thread_id, &target_account)?;
+            // Absent: the feed keeps its folder within the account, and has
+            // none in another.
+            let folder = p.get("folder").and_then(Value::as_str);
+            let res = rss::move_feed(
+                &engine.db.lock().unwrap(),
+                &thread_id,
+                &target_account,
+                folder,
+            )?;
             Ok(res)
         }
 
@@ -64,6 +80,18 @@ pub(crate) async fn dispatch(
                 .unwrap_or_default()
                 .to_string();
             let res = rss::rename_feed(&engine.db.lock().unwrap(), &thread_id, &title)?;
+            Ok(res)
+        }
+
+        // File a feed under a folder of its account; an empty one for none.
+        "feed.setFolder" => {
+            let thread_id = req_str(p, "thread_id")?;
+            let folder = p
+                .get("folder")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let res = rss::set_feed_folder(&engine.db.lock().unwrap(), &thread_id, &folder)?;
             Ok(res)
         }
 
@@ -101,13 +129,11 @@ pub(crate) async fn dispatch(
                 before_cursor,
                 limit,
             )?;
-            let mut out = json!({ "messages": messages });
-            if let Some(cursor) = next_cursor {
-                out.as_object_mut()
-                    .unwrap()
-                    .insert("next_cursor".into(), Value::String(cursor));
+            Ok(meron_core::thread_read::ThreadPage {
+                messages,
+                next_cursor,
             }
-            Ok(out)
+            .to_json())
         }
 
         "rss.markRead" => {
@@ -136,11 +162,11 @@ pub(crate) async fn dispatch(
         "rss.markAllRead" => {
             let account = req_str(p, "account")?;
             let updated = rss::mark_account_read(&engine.db.lock().unwrap(), &account)?;
-            Ok(json!({
-                "ok": true,
-                "updated": updated,
-                "folder_unreads": { (account): { "inbox": 0 } },
-            }))
+            let mut result = json!({ "ok": true, "updated": updated });
+            let mut counts = meron_core::mail_model::UnreadCounts::default();
+            counts.add(&account, "inbox", 0);
+            counts.write(&mut result);
+            Ok(result)
         }
 
         "rss.markStarred" => {

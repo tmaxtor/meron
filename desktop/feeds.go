@@ -16,10 +16,14 @@ func (a *App) accountAddRSS(payload map[string]any) (any, error) {
 	if a.sidecar == nil || !a.sidecar.Started() {
 		return nil, a.engineUnavailable()
 	}
-	res, err := a.sidecar.Call("account.addRss", map[string]any{
+	params := map[string]any{
 		"feed_url":     feedURL,
 		"display_name": displayName,
-	})
+	}
+	if settings, ok := payload["settings"]; ok {
+		params["settings"] = settings
+	}
+	res, err := a.sidecar.Call("account.addRss", params)
 	if err != nil {
 		return nil, err
 	}
@@ -34,7 +38,15 @@ func (a *App) feedAdd(payload map[string]any) (any, error) {
 	if a.sidecar == nil || !a.sidecar.Started() {
 		return nil, a.engineUnavailable()
 	}
-	res, err := a.sidecar.Call("feed.add", map[string]any{"account": accountID, "feed_url": feedURL})
+	params := map[string]any{"account": accountID, "feed_url": feedURL}
+	// The folder to file it in, when given; absent keeps a re-added feed's own.
+	if folder, ok := payload["folder"].(string); ok {
+		params["folder"] = folder
+	}
+	if settings, ok := payload["settings"]; ok {
+		params["settings"] = settings
+	}
+	res, err := a.sidecar.Call("feed.add", params)
 	if err != nil {
 		return nil, err
 	}
@@ -64,7 +76,12 @@ func (a *App) feedMove(payload map[string]any) (any, error) {
 	if a.sidecar == nil || !a.sidecar.Started() {
 		return nil, a.engineUnavailable()
 	}
-	res, err := a.sidecar.Call("feed.move", map[string]any{"thread_id": threadID, "target_account": targetAccount})
+	params := map[string]any{"thread_id": threadID, "target_account": targetAccount}
+	// The folder to file it in there, when given; absent keeps the default.
+	if folder, ok := payload["folder"].(string); ok {
+		params["folder"] = folder
+	}
+	res, err := a.sidecar.Call("feed.move", params)
 	if err != nil {
 		return nil, err
 	}
@@ -84,6 +101,22 @@ func (a *App) feedRename(payload map[string]any) (any, error) {
 		return nil, err
 	}
 	a.logf("rss.renameFeed: renamed feed thread=%s", threadID)
+	return res, nil
+}
+
+// feedSetFolder files a feed under a folder of its RSS account; an empty folder
+// leaves it in none.
+func (a *App) feedSetFolder(payload map[string]any) (any, error) {
+	threadID, _ := payload["thread_id"].(string)
+	folder, _ := payload["folder"].(string)
+	if a.sidecar == nil || !a.sidecar.Started() {
+		return nil, a.engineUnavailable()
+	}
+	res, err := a.sidecar.Call("feed.setFolder", map[string]any{"thread_id": threadID, "folder": folder})
+	if err != nil {
+		return nil, err
+	}
+	a.logf("rss.setFeedFolder: filed feed thread=%s", threadID)
 	return res, nil
 }
 

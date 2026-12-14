@@ -1,3 +1,4 @@
+import { testAccount } from '../test/account'
 import { externalComposeDraft$, STANDALONE_COMPOSE_KEY } from '../lib/composeWindow'
 import { beforeEach, describe, expect, it } from 'bun:test'
 import type { Message, MessageTab } from '../types'
@@ -56,7 +57,7 @@ describe('openThreadTabById', () => {
     mail$.messagesLoadingMore.set(false)
     mail$.threadLoading.set(false)
     accounts$.set([
-      {
+      testAccount({
         id: 'acc-notification',
         email: 'me@example.com',
         display_name: 'Me',
@@ -67,7 +68,7 @@ describe('openThreadTabById', () => {
         smtp_host: 'smtp.example.com',
         smtp_port: 465,
         tls: true,
-      },
+      }),
     ])
     ui$.selectedAccount.set('acc-current')
     ui$.selectedFolder.set('work')
@@ -514,7 +515,7 @@ describe('tab navigation', () => {
     compose$.conversationThread.set('')
     ui$.selectedThread.set('')
     accounts$.set([
-      {
+      testAccount({
         id: 'acc-notification',
         email: 'me@example.com',
         display_name: 'Me',
@@ -525,7 +526,7 @@ describe('tab navigation', () => {
         smtp_host: 'smtp.example.com',
         smtp_port: 465,
         tls: true,
-      },
+      }),
     ])
   })
 
@@ -571,7 +572,7 @@ describe('tab navigation', () => {
     openMessageTab(message({ id: 'msg-late', body: '', body_missing: true }))
     expect(compose$.tabs.get()[0].message?.body_missing).toBe(true)
 
-    const attachment = { filename: 'a.pdf', mime: 'application/pdf', size: 3, key: 'k', url: null }
+    const attachment = { filename: 'a.pdf', mime: 'application/pdf', size: 3, key: 'k' }
     mail$.messages.set([message({ id: 'msg-late', body: 'Full body', attachments: [attachment] })])
 
     // The bottom bar forwards from the snapshot, so it has to carry what the

@@ -92,9 +92,9 @@ func (a *App) accountAddPassword(payload map[string]any) (any, error) {
 		SMTPHost:          req.SMTPHost,
 		SMTPPort:          req.SMTPPort,
 		TLS:               imapTLS,
-		StartTLS:          imapStartTLS,
-		SMTPTLS:           smtpTLS,
-		SMTPStartTLS:      smtpStartTLS,
+		StartTLS:          &imapStartTLS,
+		SMTPTLS:           &smtpTLS,
+		SMTPStartTLS:      &smtpStartTLS,
 	}
 	return map[string]any{"account": account}, nil
 }
@@ -369,6 +369,31 @@ func (a *App) accountSetAliases(payload map[string]any) (any, error) {
 	return map[string]any{"ok": true}, nil
 }
 
+// accountSetAliasSMTP gives one alias its own SMTP server, or takes it away
+// with a nil "smtp". The engine signs in with the password before saving it
+// to the secret store; an empty password keeps the saved one for an unchanged
+// server.
+func (a *App) accountSetAliasSMTP(payload map[string]any) (any, error) {
+	id, _ := payload["id"].(string)
+	if id == "" {
+		id, _ = payload["account_id"].(string)
+	}
+	email, _ := payload["email"].(string)
+	if id == "" || strings.TrimSpace(email) == "" {
+		return nil, errors.New("account id and alias email required")
+	}
+	if a.sidecar == nil || !a.sidecar.Started() {
+		return nil, a.engineUnavailable()
+	}
+	password, _ := payload["password"].(string)
+	params := map[string]any{"account": id, "email": email, "smtp": payload["smtp"], "password": password}
+	if _, err := a.sidecar.Call("account.setAliasSmtp", params); err != nil {
+		return nil, err
+	}
+	a.logf("account.setAliasSmtp: account=%s", id)
+	return map[string]any{"ok": true}, nil
+}
+
 // accountSetSignature sets or clears one account's signature override. A nil
 // "signature" clears it, so the account follows the app-wide signature; the
 // engine validates the shape.
@@ -536,6 +561,32 @@ func (a *App) accountSetRSSSyncInterval(payload map[string]any) (any, error) {
 	}
 	a.logf("account.setRSSSyncInterval: account=%s minutes=%d", id, minutes)
 	return map[string]any{"ok": true, "minutes": minutes}, nil
+}
+
+// accountSetRSSRetention sets how many articles an RSS account's feeds keep
+// unless they set their own (0 keeps all). The core prunes at once and reports
+// how many articles that removed.
+func (a *App) accountSetRSSRetention(payload map[string]any) (any, error) {
+	id, _ := payload["id"].(string)
+	if id == "" {
+		id, _ = payload["account_id"].(string)
+	}
+	if id == "" {
+		return nil, errors.New("account id required")
+	}
+	limit, ok := numberPayload(payload["limit"])
+	if !ok || limit < 0 {
+		return nil, errors.New("limit required")
+	}
+	if a.sidecar == nil || !a.sidecar.Started() {
+		return nil, a.engineUnavailable()
+	}
+	res, err := a.sidecar.Call("account.setRSSRetention", map[string]any{"account": id, "limit": limit})
+	if err != nil {
+		return nil, err
+	}
+	a.logf("account.setRSSRetention: account=%s limit=%d", id, limit)
+	return res, nil
 }
 
 func numberPayload(v any) (int, bool) {

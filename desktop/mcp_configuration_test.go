@@ -67,7 +67,7 @@ func TestMCPSignaturesSanitizedBeforePersistence(t *testing.T) {
 					t.Fatal("lossy signature was accepted")
 				}
 			}
-			safe := `<p>Hello <strong>world</strong> <a href="https://example.com">safe</a></p>`
+			safe := `<p>Hello <strong>world</strong> <a href="https://example.com">safe</a> <a href="tel:+12025550100">Call</a></p>`
 			args["value"] = safe
 			if account {
 				args["value"] = map[string]any{"mode": "custom", "html": safe}
@@ -322,5 +322,148 @@ func TestMCPDisableSignaturePreservesHTMLAndAuditsAccount(t *testing.T) {
 	defer s.activityMu.Unlock()
 	if len(s.activity) != 1 || s.activity[0].Account != "other" {
 		t.Fatal(s.activity)
+	}
+}
+
+func TestMCPNamedSignaturesAreValidatedAndForwarded(t *testing.T) {
+	named := func(html string) map[string]any {
+		return map[string]any{
+			"mode": "custom",
+			"signatures": []any{
+				map[string]any{"id": "en", "name": "English", "html": "<p>Ping</p>"},
+				map[string]any{"id": "es", "name": "Español", "html": html},
+			},
+			"defaultId": "es",
+		}
+	}
+	for _, bad := range []any{
+		named(`<div style="color:red">Ping</div>`),
+		named(strings.Repeat("x", 256*1024+1)),
+		map[string]any{"mode": "custom", "signatures": "nope"},
+		map[string]any{"mode": "custom", "signatures": []any{map[string]any{"name": "No id"}}},
+		map[string]any{"mode": "custom", "signatures": []any{map[string]any{"id": "a"}}, "defaultId": 1},
+		map[string]any{"mode": "global"},
+	} {
+		if mcpValidateSetting(mcpAccountSettings, "signature", bad) == nil {
+			t.Fatalf("accepted %v", bad)
+		}
+	}
+	for _, good := range []any{
+		named("<p>Ping (ES)</p>"),
+		map[string]any{"mode": "global", "signatures": []any{}},
+		map[string]any{"mode": "none", "signatures": []any{map[string]any{"id": "a", "html": "<p>A</p>"}}},
+	} {
+		if err := mcpValidateSetting(mcpAccountSettings, "signature", good); err != nil {
+			t.Fatalf("%v: %v", good, err)
+		}
+	}
+
+	app, writer := newMailHandlerTestApp(t,
+		sidecarResponsePlan{Result: map[string]any{"accounts": []any{map[string]any{"id": "a"}}}},
+		sidecarResponsePlan{Result: map[string]any{"ok": true}},
+	)
+	s := testMCPService(t, app, false)
+	s.config.Clients[0].ManageAccounts = true
+	result := callMCP(t, connectTestMCP(t, s), "set_account_setting", map[string]any{"account_id": "a", "key": "signature", "value": named("<p>Ping (ES)</p>")})
+	if result.IsError {
+		t.Fatal(result)
+	}
+	signature := writer.calls[1].Params["signature"].(map[string]any)
+	list := signature["signatures"].([]any)
+	if signature["defaultId"] != "es" || len(list) != 2 || list[1].(map[string]any)["html"] != "<p>Ping (ES)</p>" || list[1].(map[string]any)["name"] != "Español" {
+		t.Fatal(signature)
+	}
+}
+
+func TestMCPAliasesTakeAnOptionalSendingAccount(t *testing.T) {
+	alias := func(fields map[string]any) any { return []any{fields} }
+	for _, good := range []any{
+		alias(map[string]any{"email": "contact@example.com"}),
+		alias(map[string]any{"email": "contact@example.com", "name": "Contact", "send_via": "acc2"}),
+	} {
+		if err := mcpValidateSetting(mcpAccountSettings, "aliases", good); err != nil {
+			t.Fatalf("%v: %v", good, err)
+		}
+	}
+	for _, bad := range []any{
+		alias(map[string]any{"email": "contact@example.com", "send_via": 2}),
+		alias(map[string]any{"email": "contact@example.com", "name": false}),
+	} {
+		if mcpValidateSetting(mcpAccountSettings, "aliases", bad) == nil {
+			t.Fatalf("accepted %v", bad)
+		}
+	}
+	// The account list keeps the link, for the composer and for list_accounts.
+	acc := accountFromMap(map[string]any{"id": "acc1", "aliases": []any{
+		map[string]any{"email": "contact@example.com", "send_via": "acc2"},
+		map[string]any{"email": "news@example.com", "smtp": map[string]any{"host": "smtp.relay.example", "port": 587, "security": "starttls", "user": "news"}},
+	}})
+	if len(acc.Aliases) != 2 || deref(acc.Aliases[0].SendVia) != "acc2" {
+		t.Fatalf("aliases = %+v", acc.Aliases)
+	}
+	if smtp := acc.Aliases[1].SMTP; smtp == nil || smtp.Host != "smtp.relay.example" || smtp.Port != 587 || smtp.User != "news" {
+		t.Fatalf("smtp = %+v", acc.Aliases[1].SMTP)
+	}
+}
+
+func TestMCPCannotLinkAnAliasToAnAccountItCannotUse(t *testing.T) {
+	client := mcpClient{ManageAccounts: true, Accounts: []string{"a", "b"}}
+	account := Account{ID: "a", Aliases: []Alias{{Email: "kept@example.com", SendVia: ptr("secret")}}}
+	link := func(email, via string) any {
+		return []any{map[string]any{"email": email, "send_via": via}}
+	}
+	if err := mcpCheckAliasLinks(client, account, link("new@example.com", "secret")); err == nil {
+		t.Fatal("linked an alias to an account the client can't use")
+	}
+	for _, ok := range []any{
+		link("new@example.com", "b"),
+		link("new@example.com", ""),
+		link("new@example.com", "a"),
+		// A link the user made stays when the client resaves the list.
+		link("KEPT@example.com", "secret"),
+	} {
+		if err := mcpCheckAliasLinks(client, account, ok); err != nil {
+			t.Fatalf("%v: %v", ok, err)
+		}
+	}
+	if err := mcpCheckAliasLinks(mcpClient{AllAccounts: true}, account, link("new@example.com", "secret")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMCPSignatureTelephoneLinks(t *testing.T) {
+	safe := `<p><a href="tel:+1-202-555-0100">Call</a> <a href="tel:+12025550100;ext=42">Office</a> <a href="mailto:contact@example.com">Email</a> <a href="https://example.com">Website</a></p>`
+	for _, tc := range []struct {
+		name  string
+		specs map[string]mcpSettingSpec
+		value any
+	}{
+		{"app", mcpAppSettings, safe},
+		{"account", mcpAccountSettings, map[string]any{"mode": "custom", "html": safe}},
+		{"named", mcpAccountSettings, map[string]any{"mode": "custom", "defaultId": "office", "signatures": []any{map[string]any{"id": "office", "name": "Office", "html": safe}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := mcpValidateSetting(tc.specs, "signature", tc.value); err != nil {
+				t.Fatalf("telephone link rejected: %v", err)
+			}
+			for _, html := range mcpSignatureHTMLs(mcpSanitizeSetting("signature", tc.value)) {
+				if html != safe {
+					t.Fatalf("signature changed: %s", html)
+				}
+			}
+		})
+	}
+	for _, html := range []string{
+		`<a href="javascript:alert(1)">Call</a>`,
+		`<a href="jav&#x61;script:alert(1)">Call</a>`,
+		`<a href="data:text/html,hello">Call</a>`,
+		`<a href="file:///secret">Call</a>`,
+		`<a href="tel:+12025550100" onclick="alert(1)">Call</a>`,
+		`<img src="data:image/png;base64,aGVsbG8=" alt="Logo">`,
+		`<p style="color:red"><a href="tel:+12025550100">Call</a></p>`,
+	} {
+		if err := mcpValidateSetting(mcpAppSettings, "signature", html); err == nil {
+			t.Errorf("unsupported HTML was accepted: %s", html)
+		}
 	}
 }

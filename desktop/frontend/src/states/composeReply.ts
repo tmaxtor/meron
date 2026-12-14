@@ -1,6 +1,6 @@
 import type { Account, Alias, Message } from '../types'
 import { ui$ } from './ui'
-import { accounts$, isSendableAccount, accountIdentities } from './accounts'
+import { accounts$, isSendableAccount, accountIdentities, sendsThrough } from './accounts'
 import { mail$, getActiveThread } from './mail'
 import { isDraftFolder, isInboxFolder } from './mailFolders'
 import { bareAddr, splitAddressList } from '../lib/address'
@@ -46,9 +46,9 @@ export function replySubject(subject: string, target?: Message): string {
  * matches. */
 export function pickReplyTarget(activeT: Message, excludedId = ''): Message {
   const messages = mail$.messages.get()
-  const ownAddrs = ownAddressSet(accounts$.get())
+  const accounts = accounts$.get()
   const inThread = messages.filter((m) => m.thread_id === activeT.thread_id && m.id !== excludedId)
-  const received = inThread.filter((m) => !sentByUs(m, ownAddrs))
+  const received = inThread.filter((m) => !sentByUs(m, accounts))
   const replyable = received.filter((m) => m.reply?.accepts_replies !== false)
   return replyable[replyable.length - 1] ?? received[received.length - 1] ?? inThread[inThread.length - 1] ?? activeT
 }
@@ -61,7 +61,7 @@ export function pickReplyTarget(activeT: Message, excludedId = ''): Message {
 export function actionBarTarget(): Message | null {
   const thread = getActiveThread()
   if (!thread) return null
-  const ownAddrs = ownAddressSet(accounts$.get())
+  const accounts = accounts$.get()
   const inThread = mail$.messages.get().filter(
     (m) =>
       m.thread_id === thread.thread_id &&
@@ -69,7 +69,7 @@ export function actionBarTarget(): Message | null {
       m.folder_role !== 'drafts' &&
       !isDraftFolder(m.folder_id, m.account_id),
   )
-  const received = inThread.filter((m) => !sentByUs(m, ownAddrs))
+  const received = inThread.filter((m) => !sentByUs(m, accounts))
   const replyable = received.filter((m) => m.reply?.accepts_replies !== false)
   return replyable[replyable.length - 1] ?? received[received.length - 1] ?? inThread[inThread.length - 1] ?? null
 }
@@ -79,25 +79,22 @@ export function actionBarTarget(): Message | null {
  * the body cached. Until then `outgoing` — like the address fallback kept here
  * for rows shaped before that flag existed — falls back to matching From against
  * our identities, which also fires for a colleague's mail from a shared alias;
- * sitting in the inbox vetoes that match. An optimistic send (`send_status`) is
- * ours whatever folder it claims. */
-function sentByUs(m: Message, ownAddrs: Set<string>): boolean {
+ * sitting in the inbox vetoes that match. Only an address of the message's own
+ * account that no other account has (or its primary) counts, as in the core's reply rule: mail
+ * another of the user's accounts sent is received mail here, and answered like
+ * any other. An optimistic send (`send_status`) is ours whatever folder it
+ * claims. */
+function sentByUs(m: Message, accounts: Account[]): boolean {
   if (m.send_status) return true
   if (isInboxFolder(m.folder_id, m.account_id)) return false
-  return m.outgoing === true || ownAddrs.has((m.from_addr || '').trim().toLowerCase())
-}
-
-/** Every address the user owns across all accounts (primary + aliases),
- * lowercased — used to keep our own addresses out of reply recipients. */
-export function ownAddressSet(accounts: Account[]): Set<string> {
-  const out = new Set<string>()
-  for (const acc of accounts) {
-    for (const id of accountIdentities(acc)) {
-      const addr = id.email.trim().toLowerCase()
-      if (addr) out.add(addr)
-    }
-  }
-  return out
+  if (m.outgoing === true) return true
+  const from = (m.from_addr || '').trim().toLowerCase()
+  if (!from) return false
+  const has = (acc: Account) => accountIdentities(acc).some((id) => id.email.trim().toLowerCase() === from)
+  const own = accounts.find((acc) => acc.id === m.account_id)
+  if (!own || !has(own)) return false
+  // The account's primary stays its own even when another account can send as it.
+  return own.email.trim().toLowerCase() === from || !accounts.some((acc) => acc.id !== m.account_id && has(acc))
 }
 
 /** Pick the send-as address for a reply: if the original was delivered to one of
@@ -147,7 +144,7 @@ export function detectSenderFrom(message: Message, acc: Account): string {
 function detectRecentThreadFrom(target: Message, acc: Account): string | null {
   const identities = accountIdentities(acc)
   const byEmail = new Map(identities.map((identity) => [identity.email.trim().toLowerCase(), identity.email]))
-  const ownAddrs = ownAddressSet(accounts$.get())
+  const accounts = accounts$.get()
   const messages = mail$.messages.get()
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]
@@ -157,7 +154,7 @@ function detectRecentThreadFrom(target: Message, acc: Account): string | null {
       isDraftFolder(message.folder_id, message.account_id)
     )
       continue
-    if (!sentByUs(message, ownAddrs)) continue
+    if (!sentByUs(message, accounts)) continue
     const email = byEmail.get((message.from_addr || '').trim().toLowerCase())
     if (!email) continue
     return email.toLowerCase() === acc.email.toLowerCase() ? '' : email
@@ -180,20 +177,27 @@ export function resolveQuickReplyFrom(target: Message, acc: Account | null | und
   return detectAliasFrom(target, acc)
 }
 
+/** A From the quick reply offers, with where it goes out when not through the
+ * account's own server: another account's name, or the alias's SMTP host. */
+export type QuickReplyIdentity = Alias & { via?: string }
+
 /** Backs the quick reply's From indicator: the identities the active thread's
  * account can send as, plus the one currently resolved. `identities` is empty
  * when there is nothing to choose between (no thread, an unsendable account, or
  * a single identity) — the indicator hides itself in that case rather than
  * stating the obvious. Reactive: safe to read from a component. */
-export function quickReplyFromState(): { identities: Alias[]; selected: Alias | null } {
-  const none = { identities: [] as Alias[], selected: null }
+export function quickReplyFromState(): { identities: QuickReplyIdentity[]; selected: QuickReplyIdentity | null } {
+  const none = { identities: [] as QuickReplyIdentity[], selected: null }
   const thread = getActiveThread()
   if (!thread) return none
   const accounts = accounts$.get()
   const accountId = thread.account_id || ui$.selectedAccount.get()
   const acc = accounts.find((a) => a.id === accountId) ?? accounts[0] ?? null
   if (!isSendableAccount(acc) || !acc) return none
-  const identities = accountIdentities(acc)
+  const identities: QuickReplyIdentity[] = accountIdentities(acc).map((identity) => {
+    const via = sendsThrough(acc, identity.email, accounts)
+    return via ? { ...identity, via } : identity
+  })
   if (identities.length < 2) return none
   const override = compose$.quickReplyFrom.get()
   const target = pickReplyTarget(thread)

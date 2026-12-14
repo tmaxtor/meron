@@ -30,7 +30,7 @@ import { folderLabel } from '../../lib/kanbanData'
 import { accountOwning, accounts$, isSendableAccount } from '../../states/accounts'
 import { beginThreadListRead, onThreadRemoval } from '../../states/mail'
 import { openComposeTab, openThreadTab } from '../../states/compose'
-import type { Contact, Message } from '../../types'
+import type { Contact, Message, ThreadListPage } from '../../types'
 import { Avatar } from '../avatar/Avatar'
 import { ThreadListItem } from '../threads/ThreadListItem'
 import {
@@ -430,7 +430,7 @@ export function ContactsView() {
     const read = beginThreadListRead()
     setLoading(true)
     setError(false)
-    void invoke<{ threads: Message[]; next_cursor?: string }>('mail.contactThreads', {
+    void invoke<ThreadListPage>('mail.contactThreads', {
       addr: selected.addr,
       before_cursor: page?.addr === selected.addr ? page.cursor : '',
       limit: CONTACT_HISTORY_PAGE,
@@ -498,7 +498,7 @@ export function ContactsView() {
     let cancelled = false
     const id = ++historyRead.current
     const read = beginThreadListRead()
-    void invoke<{ threads: Message[]; next_cursor?: string }>('mail.contactThreads', {
+    void invoke<ThreadListPage>('mail.contactThreads', {
       addr,
       before_cursor: '',
       limit: Math.min(Math.max(threadsRef.current.length, CONTACT_HISTORY_PAGE), CONTACT_HISTORY_MAX),
@@ -1002,6 +1002,8 @@ export function ContactsView() {
                   <ThreadListItem
                     key={thread.thread_id}
                     thread={thread}
+                    // Full width across the panel's padding, as in the thread list.
+                    className="-mx-2 border-b border-border/40"
                     badgeAccount={accounts.find((account) => account.id === thread.account_id)}
                     // History spans folders, so each row names where it lives.
                     folderLabel={folderLabel(
@@ -1129,7 +1131,7 @@ function BookSection({
       }
     >
       {others.length > 0 && (
-        <ul className="mb-2 space-y-0.5">
+        <ul className="mb-2 stack-y-0.5">
           {others.map((email) => (
             <li key={email} className="flex min-w-0 items-center gap-1.5 text-xs text-secondary">
               <Mail size={12} aria-hidden className="shrink-0" />

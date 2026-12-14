@@ -1,14 +1,15 @@
+import type { StarredPage } from '../generated/protocol'
 import { threadWindowSession } from '../lib/windowSession'
 import { ensureThreadData, messageRenderKey, setSentCopyRenderKey, threadData$, threadRequests } from './threadData'
 import { attachmentSaveFilename } from '../lib/attachmentFilename'
-import type { Folder, Message, MessageTab } from '../types'
+import type { Folder, Message, MessageTab, ThreadListPage } from '../types'
 import { invoke } from '../lib/bridge'
 import { t } from '../lib/i18n'
 import { ui$, showToast, type BulkSelectionItem, type SearchScope } from './ui'
 import { accounts$, unifiedAccounts } from './accounts'
 import { kanban$, getKanbanColumns, kanbanColumnKey } from './kanban'
 import { columnSearchActive, loadKanbanColumn } from '../lib/kanbanData'
-import { filterThreads, isRssAccount } from '../lib/threadActions'
+import { filterThreads, isRssAccount, labelThreads, newestThreadFirst } from '../lib/threadActions'
 import { isUnifiedStarred, unifiedFolderRole } from '../lib/unifiedFolders'
 import { isLocalSendId } from './pendingSends'
 import { releaseComposerFiles } from '../lib/composerMedia'
@@ -18,6 +19,7 @@ import { decrementFolderUnread, isDraftFolder, updateCachedFolderUnread } from '
 import { mail$ } from './mailState'
 import { compose$ } from './composeState'
 import { beginQuickReplyDraftRead } from './quickReply'
+import { readStamp, withLocalReadChanges } from './localReadChanges'
 
 export function threadFromTab(tab: MessageTab, fallback: Message | null): Message {
   if (fallback?.thread_id === tab.threadId) return fallback
@@ -515,7 +517,7 @@ export function mergeRefreshedThreadPage(
   })
   const updated = kept.map((thread) => fetchedById.get(thread.thread_id) ?? thread)
   const merged = brandNew.length > 0 ? [...brandNew, ...updated] : updated
-  return merged.length < 2 ? merged : merged.sort((a, b) => b.date - a.date)
+  return merged.length < 2 ? merged : merged.sort(newestThreadFirst)
 }
 
 // The open conversation left the list this refresh just wrote. Follow it to the
@@ -680,7 +682,7 @@ async function loadThreadsWithRead(refresh: boolean, searchStage: ThreadSearchSt
   // rows are ordinary thread cards, so only the fetch is special-cased.
   if (isUnifiedStarred(selectedAcc, selectedFol)) {
     try {
-      const res = await invoke<{ items: Message[]; next_cursor?: string }>('mail.starredItems', {
+      const res = await invoke<StarredPage>('mail.starredItems', {
         query: q,
         filter,
         // Hidden in the starred view (no menu offers it), so a toggle left on
@@ -708,13 +710,7 @@ async function loadThreadsWithRead(refresh: boolean, searchStage: ThreadSearchSt
   } else if (selectedAcc === 'unified') {
     const role = unifiedFolderRole(selectedFol)
     try {
-      const result = await invoke<{
-        threads: Message[]
-        next_cursor?: string
-        folder_unreads?: Record<string, number>
-        failures?: Array<{ account_id: string; message: string }>
-        search_incomplete?: boolean
-      }>('mail.threadList', {
+      const result = await invoke<ThreadListPage>('mail.threadList', {
         account_id: 'unified',
         folder_id: role,
         folder_role: role,
@@ -725,7 +721,7 @@ async function loadThreadsWithRead(refresh: boolean, searchStage: ThreadSearchSt
         refresh,
       })
       if (superseded()) return
-      allThreads = result.threads || []
+      allThreads = labelThreads(result.threads)
       // Only the Inbox totals feed the side-nav badges; the other unified
       // folders have no badge to keep in sync.
       if (role === 'inbox') {
@@ -761,12 +757,7 @@ async function loadThreadsWithRead(refresh: boolean, searchStage: ThreadSearchSt
     }
   } else {
     try {
-      const result = await invoke<{
-        threads: Message[]
-        next_cursor?: string
-        folder_unread?: number
-        search_incomplete?: boolean
-      }>('mail.threadList', {
+      const result = await invoke<ThreadListPage>('mail.threadList', {
         account_id: selectedAcc,
         folder_id: selectedFol,
         query: q,
@@ -779,7 +770,7 @@ async function loadThreadsWithRead(refresh: boolean, searchStage: ThreadSearchSt
       if (typeof result.folder_unread === 'number') {
         updateCachedFolderUnread(selectedAcc, selectedFol, result.folder_unread)
       }
-      allThreads = result.threads || []
+      allThreads = labelThreads(result.threads)
       mail$.threadsCursor.set(result.next_cursor ?? '')
       mail$.threadAccountCursors.set({})
       // The server half of the search failed; say the list is only what this
@@ -866,7 +857,13 @@ async function loadThreadsWithRead(refresh: boolean, searchStage: ThreadSearchSt
     !activeThreadTabOwns(selectedNow)
   ) {
     const nextSelected = nextSelectedAfterRefresh(previousThreads, allThreads, selectedNow)
-    if (nextSelected !== selectedNow) ui$.selectedThread.set(nextSelected)
+    if (nextSelected !== selectedNow) {
+      ui$.selectedThread.set(nextSelected)
+      // A replacement kept in a tab shows there and leaves Current be (see
+      // quickReply's selection observer): Current must not keep offering the
+      // conversation that left the list.
+      if (compose$.conversationThread.peek() === selectedNow) compose$.conversationThread.set('')
+    }
   }
   // These rows now stand for this view — but only a load that went to the server
   // for them may say so, which is what `refresh` marks. The two cache-only kinds
@@ -971,7 +968,7 @@ export async function loadMoreThreads() {
     if (isUnifiedStarred(selectedAcc, selectedFol)) {
       const cursor = mail$.threadsCursor.get()
       if (!cursor) return
-      const res = await invoke<{ items: Message[]; next_cursor?: string }>('mail.starredItems', {
+      const res = await invoke<StarredPage>('mail.starredItems', {
         // The cursor walks the *filtered* set, so later pages must repeat the
         // query or they'd page through items the first page never showed.
         query: q,
@@ -989,12 +986,7 @@ export async function loadMoreThreads() {
       const cursor = mail$.threadsCursor.get()
       if (!cursor) return
       const role = unifiedFolderRole(selectedFol)
-      const res = await invoke<{
-        threads: Message[]
-        next_cursor?: string
-        folder_unreads?: Record<string, number>
-        search_incomplete?: boolean
-      }>('mail.threadList', {
+      const res = await invoke<ThreadListPage>('mail.threadList', {
         account_id: 'unified',
         folder_id: role,
         folder_role: role,
@@ -1011,19 +1003,14 @@ export async function loadMoreThreads() {
           updateCachedFolderUnread(accountId, 'inbox', unread)
         }
       }
-      moreThreads = res.threads || []
+      moreThreads = labelThreads(res.threads)
       mail$.threadAccountCursors.set({})
       mail$.threadsCursor.set(res.next_cursor ?? '')
       if (res.search_incomplete) showToast(t('threads.searchServerUnavailable'))
     } else {
       const cursor = mail$.threadsCursor.get()
       if (!cursor) return
-      const res = await invoke<{
-        threads: Message[]
-        next_cursor?: string
-        folder_unread?: number
-        search_incomplete?: boolean
-      }>('mail.threadList', {
+      const res = await invoke<ThreadListPage>('mail.threadList', {
         account_id: selectedAcc,
         folder_id: selectedFol,
         query: q,
@@ -1035,7 +1022,7 @@ export async function loadMoreThreads() {
       })
       if (!stillCurrent(cursor)) return
       if (typeof res.folder_unread === 'number') updateCachedFolderUnread(selectedAcc, selectedFol, res.folder_unread)
-      moreThreads = res.threads || []
+      moreThreads = labelThreads(res.threads)
       mail$.threadsCursor.set(res.next_cursor ?? '')
       // Older server matches could not be fetched; the list ends at what is cached.
       if (res.search_incomplete) showToast(t('threads.searchServerUnavailable'))
@@ -1071,6 +1058,7 @@ export async function loadThread(threadId: string) {
     mail$.messagesLoadingMore.set(data.loadingMore.peek())
   }
   const validateDraft = beginQuickReplyDraftRead(threadId)
+  const stamp = readStamp()
   try {
     const result = await invoke<{ messages: Message[]; next_cursor?: string }>('mail.threadRead', {
       thread_id: threadId,
@@ -1081,7 +1069,9 @@ export async function loadThread(threadId: string) {
       await validateDraft(result.messages)
       if (threadRequests.get(threadId) !== request) return
     }
-    const refreshed = result.messages.filter((message) => !message.body_missing)
+    // A read change made while this was on its way stays on screen.
+    const read = withLocalReadChanges(result.messages, stamp)
+    const refreshed = read.filter((message) => !message.body_missing)
     const current = data.messages.peek()
     // A refresh reads the newest page. Keep history already paged in, including
     // its cursor, so activating a tab never removes the reader's scroll anchor.
@@ -1110,7 +1100,7 @@ export async function loadThread(threadId: string) {
       mail$.messagesCursorThread.set(threadId)
       mail$.messagesLoadingMore.set(data.loadingMore.peek())
     }
-    reconcileThreadUnreadFromLoadedMessages(threadId, result.messages, result.next_cursor)
+    reconcileThreadUnreadFromLoadedMessages(threadId, read, result.next_cursor)
     if (threadWindowSession && !result.messages.length && ui$.selectedThread.peek() === threadId) {
       mail$.threads.set(mail$.threads.peek().filter((thread) => thread.thread_id !== threadId))
       ui$.selectedThread.set('')
@@ -1268,6 +1258,7 @@ export async function loadMoreMessages(threadId: string) {
   if (!cursor || data.loadingMore.peek() || ui$.selectedThread.peek() !== threadId) return
   data.loadingMore.set(true)
   mail$.messagesLoadingMore.set(true)
+  const stamp = readStamp()
   try {
     const result = await invoke<{ messages: Message[]; next_cursor?: string }>('mail.threadRead', {
       thread_id: threadId,
@@ -1277,7 +1268,8 @@ export async function loadMoreMessages(threadId: string) {
     if (data.peek() !== instance) return
     const existing = data.messages.peek()
     const seen = new Set(existing.map((m) => m.id))
-    const messages = [...result.messages.filter((m) => !seen.has(m.id) && !m.body_missing), ...existing]
+    const older = withLocalReadChanges(result.messages, stamp, { olderPage: true })
+    const messages = [...older.filter((m) => !seen.has(m.id) && !m.body_missing), ...existing]
     data.assign({ messages, cursor: result.next_cursor ?? '' })
     if (ui$.selectedThread.peek() === threadId) {
       mail$.messages.set(messages)
