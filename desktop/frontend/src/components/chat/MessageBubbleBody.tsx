@@ -345,7 +345,7 @@ export function MessageBubbleBody({
 
 // A long body in a capped box that scrolls inside the bubble, for readers who
 // chose that over folding: no fold, so a quote or a search opens nothing around it.
-function ScrollingBody({ boxRef, className = '', children }: Parameters<typeof FoldableBody>[0]) {
+function ScrollingBody({ boxRef, bodyStyle, className = '', children }: Parameters<typeof FoldableBody>[0]) {
   // The bottom fades out while there is more to scroll to, as a folded body's
   // does: an overlay scrollbar shows nothing until the reader scrolls.
   const ownRef = useRef<HTMLDivElement | null>(null)
@@ -383,7 +383,7 @@ function ScrollingBody({ boxRef, className = '', children }: Parameters<typeof F
         ...(more ? { maskImage: FOLDED_BODY_MASK, WebkitMaskImage: FOLDED_BODY_MASK } : {}),
       }}
     >
-      <div>{children}</div>
+      <div style={bodyStyle}>{children}</div>
     </div>
   )
 }

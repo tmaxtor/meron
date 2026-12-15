@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { cleanup, fireEvent, render } from '@testing-library/react'
 import { accounts$ } from '../../states/accounts'
 import { mail$ } from '../../states/mail'
-import { settings$ } from '../../states/settings'
+import { DEFAULT_CONVERSATION_TOOLBAR, settings$ } from '../../states/settings'
 import { ui$ } from '../../states/ui'
 import type { Message } from '../../types'
 import { MessageBubble } from './MessageBubble'
@@ -76,6 +76,8 @@ describe('MessageBubble long messages', () => {
     cleanup()
     settings$.chatFullMessages.set(false)
     settings$.chatScrollLongMessages.set(false)
+    settings$.conversationToolbar.set(DEFAULT_CONVERSATION_TOOLBAR)
+    settings$.messageBodyAppearance.set(null)
   })
 
   // happy-dom has no layout: give every element the height of a long mail.
@@ -108,6 +110,17 @@ describe('MessageBubble long messages', () => {
     expect(box?.style.maxHeight).toBe('360px')
     expect(box?.classList.contains('overflow-y-auto')).toBe(true)
     expect(document.body.textContent).not.toContain('more lines')
+  })
+
+  it('applies the selected message background when the body scrolls inside the bubble', () => {
+    settings$.chatScrollLongMessages.set(true)
+    settings$.conversationToolbar.set([...DEFAULT_CONVERSATION_TOOLBAR, 'messageBodyAppearance'])
+    settings$.messageBodyAppearance.set('dark')
+
+    const view = render(<MessageBubble message={sent} galleryOffset={0} />)
+    const body = view.getByText('Body').closest('div')!
+    expect(body.style.colorScheme).toBe('dark')
+    expect(body.style.backgroundColor).not.toBe('')
   })
 
   it('fades the bottom of a scrolling body while there is more below, and not at its end', () => {
