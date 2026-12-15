@@ -1,0 +1,1179 @@
+{
+  "cases": [
+    {
+      "error": "offline",
+      "name": "whole thread",
+      "params": {
+        "thread_id": "grace@example.org#INBOX#t.PG0xMEBleGFtcGxlLmNvbT4jR3JlZW5ob3VzZSBwbGFucw"
+      },
+      "result": null,
+      "state": {
+        "grace@example.org INBOX 10": [
+          false,
+          false
+        ],
+        "grace@example.org INBOX 11": [
+          true,
+          true
+        ],
+        "grace@example.org INBOX 12": [
+          true,
+          false
+        ],
+        "grace@example.org INBOX 13": [
+          false,
+          false
+        ],
+        "grace@example.org Sent 1": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-bulbs": [
+          false,
+          true
+        ],
+        "rss-news feed-garden item-compost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-frost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-mulch": [
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "error": "offline",
+      "name": "whole thread unread",
+      "params": {
+        "seen": false,
+        "thread_id": "grace@example.org#INBOX#t.PG0xMEBleGFtcGxlLmNvbT4jR3JlZW5ob3VzZSBwbGFucw"
+      },
+      "result": null,
+      "state": {
+        "grace@example.org INBOX 10": [
+          false,
+          false
+        ],
+        "grace@example.org INBOX 11": [
+          true,
+          true
+        ],
+        "grace@example.org INBOX 12": [
+          true,
+          false
+        ],
+        "grace@example.org INBOX 13": [
+          false,
+          false
+        ],
+        "grace@example.org Sent 1": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-bulbs": [
+          false,
+          true
+        ],
+        "rss-news feed-garden item-compost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-frost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-mulch": [
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "name": "no thread",
+      "params": {},
+      "result": {
+        "ok": true
+      },
+      "state": {
+        "grace@example.org INBOX 10": [
+          false,
+          false
+        ],
+        "grace@example.org INBOX 11": [
+          true,
+          true
+        ],
+        "grace@example.org INBOX 12": [
+          true,
+          false
+        ],
+        "grace@example.org INBOX 13": [
+          false,
+          false
+        ],
+        "grace@example.org Sent 1": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-bulbs": [
+          false,
+          true
+        ],
+        "rss-news feed-garden item-compost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-frost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-mulch": [
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "name": "malformed thread id",
+      "params": {
+        "thread_id": "nonsense"
+      },
+      "result": {
+        "ok": true
+      },
+      "state": {
+        "grace@example.org INBOX 10": [
+          false,
+          false
+        ],
+        "grace@example.org INBOX 11": [
+          true,
+          true
+        ],
+        "grace@example.org INBOX 12": [
+          true,
+          false
+        ],
+        "grace@example.org INBOX 13": [
+          false,
+          false
+        ],
+        "grace@example.org Sent 1": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-bulbs": [
+          false,
+          true
+        ],
+        "rss-news feed-garden item-compost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-frost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-mulch": [
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "error": "offline",
+      "name": "one message by its id",
+      "params": {
+        "message_ids": [
+          "grace@example.org#INBOX#t.PG0xMEBleGFtcGxlLmNvbT4jR3JlZW5ob3VzZSBwbGFucw#11"
+        ],
+        "thread_id": "grace@example.org#INBOX#t.PG0xMEBleGFtcGxlLmNvbT4jR3JlZW5ob3VzZSBwbGFucw"
+      },
+      "result": null,
+      "state": {
+        "grace@example.org INBOX 10": [
+          false,
+          false
+        ],
+        "grace@example.org INBOX 11": [
+          true,
+          true
+        ],
+        "grace@example.org INBOX 12": [
+          true,
+          false
+        ],
+        "grace@example.org INBOX 13": [
+          false,
+          false
+        ],
+        "grace@example.org Sent 1": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-bulbs": [
+          false,
+          true
+        ],
+        "rss-news feed-garden item-compost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-frost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-mulch": [
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "error": "offline",
+      "name": "one message by its mail id",
+      "params": {
+        "message_ids": [
+          "grace@example.org#INBOX#11"
+        ],
+        "thread_id": "grace@example.org#INBOX#t.PG0xMEBleGFtcGxlLmNvbT4jR3JlZW5ob3VzZSBwbGFucw"
+      },
+      "result": null,
+      "state": {
+        "grace@example.org INBOX 10": [
+          false,
+          false
+        ],
+        "grace@example.org INBOX 11": [
+          true,
+          true
+        ],
+        "grace@example.org INBOX 12": [
+          true,
+          false
+        ],
+        "grace@example.org INBOX 13": [
+          false,
+          false
+        ],
+        "grace@example.org Sent 1": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-bulbs": [
+          false,
+          true
+        ],
+        "rss-news feed-garden item-compost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-frost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-mulch": [
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "name": "unparseable message ids",
+      "params": {
+        "message_ids": [
+          "bogus",
+          "grace@example.org#INBOX#t.PG0xMEBleGFtcGxlLmNvbT4jR3JlZW5ob3VzZSBwbGFucw#x"
+        ],
+        "thread_id": "grace@example.org#INBOX#t.PG0xMEBleGFtcGxlLmNvbT4jR3JlZW5ob3VzZSBwbGFucw"
+      },
+      "result": {
+        "change": {
+          "account_id": "grace@example.org",
+          "removed": false,
+          "source_folder": "INBOX",
+          "source_role": "inbox",
+          "starred": null,
+          "target_folder": null,
+          "target_role": null,
+          "thread_id": "",
+          "unread": false
+        },
+        "folder_counts": [
+          {
+            "account_id": "grace@example.org",
+            "folder_id": "INBOX",
+            "unread": 2
+          }
+        ],
+        "folder_unreads": {
+          "grace@example.org": {
+            "INBOX": 2
+          }
+        },
+        "ok": true
+      },
+      "state": {
+        "grace@example.org INBOX 10": [
+          false,
+          false
+        ],
+        "grace@example.org INBOX 11": [
+          true,
+          true
+        ],
+        "grace@example.org INBOX 12": [
+          true,
+          false
+        ],
+        "grace@example.org INBOX 13": [
+          false,
+          false
+        ],
+        "grace@example.org Sent 1": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-bulbs": [
+          false,
+          true
+        ],
+        "rss-news feed-garden item-compost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-frost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-mulch": [
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "error": "offline",
+      "name": "blank message ids",
+      "params": {
+        "message_ids": [
+          ""
+        ],
+        "thread_id": "grace@example.org#INBOX#t.PG0xMEBleGFtcGxlLmNvbT4jR3JlZW5ob3VzZSBwbGFucw"
+      },
+      "result": null,
+      "state": {
+        "grace@example.org INBOX 10": [
+          false,
+          false
+        ],
+        "grace@example.org INBOX 11": [
+          true,
+          true
+        ],
+        "grace@example.org INBOX 12": [
+          true,
+          false
+        ],
+        "grace@example.org INBOX 13": [
+          false,
+          false
+        ],
+        "grace@example.org Sent 1": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-bulbs": [
+          false,
+          true
+        ],
+        "rss-news feed-garden item-compost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-frost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-mulch": [
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "error": "offline",
+      "name": "some message ids parse",
+      "params": {
+        "message_ids": [
+          "bogus",
+          "grace@example.org#INBOX#t.PG0xMEBleGFtcGxlLmNvbT4jR3JlZW5ob3VzZSBwbGFucw#10"
+        ],
+        "thread_id": "grace@example.org#INBOX#t.PG0xMEBleGFtcGxlLmNvbT4jR3JlZW5ob3VzZSBwbGFucw"
+      },
+      "result": null,
+      "state": {
+        "grace@example.org INBOX 10": [
+          false,
+          false
+        ],
+        "grace@example.org INBOX 11": [
+          true,
+          true
+        ],
+        "grace@example.org INBOX 12": [
+          true,
+          false
+        ],
+        "grace@example.org INBOX 13": [
+          false,
+          false
+        ],
+        "grace@example.org Sent 1": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-bulbs": [
+          false,
+          true
+        ],
+        "rss-news feed-garden item-compost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-frost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-mulch": [
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "error": "offline",
+      "name": "explicit folder",
+      "params": {
+        "folder": "Archive",
+        "message_ids": [
+          "grace@example.org#INBOX#t.PG0xMEBleGFtcGxlLmNvbT4jR3JlZW5ob3VzZSBwbGFucw#11"
+        ],
+        "thread_id": "grace@example.org#INBOX#t.PG0xMEBleGFtcGxlLmNvbT4jR3JlZW5ob3VzZSBwbGFucw"
+      },
+      "result": null,
+      "state": {
+        "grace@example.org INBOX 10": [
+          false,
+          false
+        ],
+        "grace@example.org INBOX 11": [
+          true,
+          true
+        ],
+        "grace@example.org INBOX 12": [
+          true,
+          false
+        ],
+        "grace@example.org INBOX 13": [
+          false,
+          false
+        ],
+        "grace@example.org Sent 1": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-bulbs": [
+          false,
+          true
+        ],
+        "rss-news feed-garden item-compost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-frost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-mulch": [
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "error": "offline",
+      "name": "single message thread",
+      "params": {
+        "thread_id": "grace@example.org#INBOX#12"
+      },
+      "result": null,
+      "state": {
+        "grace@example.org INBOX 10": [
+          false,
+          false
+        ],
+        "grace@example.org INBOX 11": [
+          true,
+          true
+        ],
+        "grace@example.org INBOX 12": [
+          true,
+          false
+        ],
+        "grace@example.org INBOX 13": [
+          false,
+          false
+        ],
+        "grace@example.org Sent 1": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-bulbs": [
+          false,
+          true
+        ],
+        "rss-news feed-garden item-compost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-frost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-mulch": [
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "name": "feed item unread",
+      "params": {
+        "message_ids": [
+          "rss-news#rss#feed-garden#item-frost"
+        ],
+        "seen": false,
+        "thread_id": "rss-news#rss#feed-garden"
+      },
+      "result": {
+        "ok": true
+      },
+      "state": {
+        "grace@example.org INBOX 10": [
+          false,
+          false
+        ],
+        "grace@example.org INBOX 11": [
+          true,
+          true
+        ],
+        "grace@example.org INBOX 12": [
+          true,
+          false
+        ],
+        "grace@example.org INBOX 13": [
+          false,
+          false
+        ],
+        "grace@example.org Sent 1": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-bulbs": [
+          false,
+          true
+        ],
+        "rss-news feed-garden item-compost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-frost": [
+          false,
+          false
+        ],
+        "rss-news feed-garden item-mulch": [
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "name": "whole feed unread",
+      "params": {
+        "seen": false,
+        "thread_id": "rss-news#rss#feed-garden"
+      },
+      "result": {
+        "ok": true
+      },
+      "state": {
+        "grace@example.org INBOX 10": [
+          false,
+          false
+        ],
+        "grace@example.org INBOX 11": [
+          true,
+          true
+        ],
+        "grace@example.org INBOX 12": [
+          true,
+          false
+        ],
+        "grace@example.org INBOX 13": [
+          false,
+          false
+        ],
+        "grace@example.org Sent 1": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-bulbs": [
+          false,
+          true
+        ],
+        "rss-news feed-garden item-compost": [
+          false,
+          false
+        ],
+        "rss-news feed-garden item-frost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-mulch": [
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "name": "feed with unmatched message ids",
+      "params": {
+        "message_ids": [
+          "rss-news#rss#other#item-frost",
+          "item-frost"
+        ],
+        "seen": false,
+        "thread_id": "rss-news#rss#feed-garden"
+      },
+      "result": {
+        "ok": true
+      },
+      "state": {
+        "grace@example.org INBOX 10": [
+          false,
+          false
+        ],
+        "grace@example.org INBOX 11": [
+          true,
+          true
+        ],
+        "grace@example.org INBOX 12": [
+          true,
+          false
+        ],
+        "grace@example.org INBOX 13": [
+          false,
+          false
+        ],
+        "grace@example.org Sent 1": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-bulbs": [
+          false,
+          true
+        ],
+        "rss-news feed-garden item-compost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-frost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-mulch": [
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "name": "feed item read",
+      "params": {
+        "message_ids": [
+          "rss-news#rss#feed-garden#item-mulch"
+        ],
+        "thread_id": "rss-news#rss#feed-garden"
+      },
+      "result": {
+        "ok": true
+      },
+      "state": {
+        "grace@example.org INBOX 10": [
+          false,
+          false
+        ],
+        "grace@example.org INBOX 11": [
+          true,
+          true
+        ],
+        "grace@example.org INBOX 12": [
+          true,
+          false
+        ],
+        "grace@example.org INBOX 13": [
+          false,
+          false
+        ],
+        "grace@example.org Sent 1": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-bulbs": [
+          false,
+          true
+        ],
+        "rss-news feed-garden item-compost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-frost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-mulch": [
+          true,
+          true
+        ]
+      }
+    },
+    {
+      "name": "signed single message id",
+      "params": {
+        "seen": false,
+        "thread_id": "grace@example.org#INBOX#+12"
+      },
+      "result": {
+        "ok": true
+      },
+      "state": {
+        "grace@example.org INBOX 10": [
+          false,
+          false
+        ],
+        "grace@example.org INBOX 11": [
+          true,
+          true
+        ],
+        "grace@example.org INBOX 12": [
+          true,
+          false
+        ],
+        "grace@example.org INBOX 13": [
+          false,
+          false
+        ],
+        "grace@example.org Sent 1": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-bulbs": [
+          false,
+          true
+        ],
+        "rss-news feed-garden item-compost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-frost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-mulch": [
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "name": "feed with ids that are not strings",
+      "params": {
+        "message_ids": [
+          7
+        ],
+        "seen": false,
+        "thread_id": "rss-news#rss#feed-garden"
+      },
+      "result": {
+        "ok": true
+      },
+      "state": {
+        "grace@example.org INBOX 10": [
+          false,
+          false
+        ],
+        "grace@example.org INBOX 11": [
+          true,
+          true
+        ],
+        "grace@example.org INBOX 12": [
+          true,
+          false
+        ],
+        "grace@example.org INBOX 13": [
+          false,
+          false
+        ],
+        "grace@example.org Sent 1": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-bulbs": [
+          false,
+          true
+        ],
+        "rss-news feed-garden item-compost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-frost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-mulch": [
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "name": "thread with ids that are not a list",
+      "params": {
+        "message_ids": "10",
+        "seen": false,
+        "thread_id": "grace@example.org#INBOX#t.PG0xMEBleGFtcGxlLmNvbT4jR3JlZW5ob3VzZSBwbGFucw"
+      },
+      "result": {
+        "change": {
+          "account_id": "grace@example.org",
+          "removed": false,
+          "source_folder": "INBOX",
+          "source_role": "inbox",
+          "starred": null,
+          "target_folder": null,
+          "target_role": null,
+          "thread_id": "",
+          "unread": true
+        },
+        "folder_counts": [
+          {
+            "account_id": "grace@example.org",
+            "folder_id": "INBOX",
+            "unread": 2
+          }
+        ],
+        "folder_unreads": {
+          "grace@example.org": {
+            "INBOX": 2
+          }
+        },
+        "ok": true
+      },
+      "state": {
+        "grace@example.org INBOX 10": [
+          false,
+          false
+        ],
+        "grace@example.org INBOX 11": [
+          true,
+          true
+        ],
+        "grace@example.org INBOX 12": [
+          true,
+          false
+        ],
+        "grace@example.org INBOX 13": [
+          false,
+          false
+        ],
+        "grace@example.org Sent 1": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-bulbs": [
+          false,
+          true
+        ],
+        "rss-news feed-garden item-compost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-frost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-mulch": [
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "name": "zero single message id",
+      "params": {
+        "seen": false,
+        "thread_id": "grace@example.org#INBOX#0"
+      },
+      "result": {
+        "ok": true
+      },
+      "state": {
+        "grace@example.org INBOX 10": [
+          false,
+          false
+        ],
+        "grace@example.org INBOX 11": [
+          true,
+          true
+        ],
+        "grace@example.org INBOX 12": [
+          true,
+          false
+        ],
+        "grace@example.org INBOX 13": [
+          false,
+          false
+        ],
+        "grace@example.org Sent 1": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-bulbs": [
+          false,
+          true
+        ],
+        "rss-news feed-garden item-compost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-frost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-mulch": [
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "name": "feed item by key",
+      "params": {
+        "item_keys": [
+          "item-frost"
+        ],
+        "seen": false,
+        "thread_id": "rss-news#rss#feed-garden"
+      },
+      "result": {
+        "ok": true
+      },
+      "state": {
+        "grace@example.org INBOX 10": [
+          false,
+          false
+        ],
+        "grace@example.org INBOX 11": [
+          true,
+          true
+        ],
+        "grace@example.org INBOX 12": [
+          true,
+          false
+        ],
+        "grace@example.org INBOX 13": [
+          false,
+          false
+        ],
+        "grace@example.org Sent 1": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-bulbs": [
+          false,
+          true
+        ],
+        "rss-news feed-garden item-compost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-frost": [
+          false,
+          false
+        ],
+        "rss-news feed-garden item-mulch": [
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "name": "feed with unmatched item keys",
+      "params": {
+        "item_keys": [
+          7
+        ],
+        "seen": false,
+        "thread_id": "rss-news#rss#feed-garden"
+      },
+      "result": {
+        "ok": true
+      },
+      "state": {
+        "grace@example.org INBOX 10": [
+          false,
+          false
+        ],
+        "grace@example.org INBOX 11": [
+          true,
+          true
+        ],
+        "grace@example.org INBOX 12": [
+          true,
+          false
+        ],
+        "grace@example.org INBOX 13": [
+          false,
+          false
+        ],
+        "grace@example.org Sent 1": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-bulbs": [
+          false,
+          true
+        ],
+        "rss-news feed-garden item-compost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-frost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-mulch": [
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "name": "feed item by full id and spaced key",
+      "params": {
+        "item_keys": [
+          "rss-news#rss#feed-garden#item-frost",
+          " item-compost "
+        ],
+        "seen": false,
+        "thread_id": "rss-news#rss#feed-garden"
+      },
+      "result": {
+        "ok": true
+      },
+      "state": {
+        "grace@example.org INBOX 10": [
+          false,
+          false
+        ],
+        "grace@example.org INBOX 11": [
+          true,
+          true
+        ],
+        "grace@example.org INBOX 12": [
+          true,
+          false
+        ],
+        "grace@example.org INBOX 13": [
+          false,
+          false
+        ],
+        "grace@example.org Sent 1": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-bulbs": [
+          false,
+          true
+        ],
+        "rss-news feed-garden item-compost": [
+          false,
+          false
+        ],
+        "rss-news feed-garden item-frost": [
+          false,
+          false
+        ],
+        "rss-news feed-garden item-mulch": [
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "name": "feed id under a mail account",
+      "params": {
+        "seen": false,
+        "thread_id": "grace@example.org#rss#INBOX"
+      },
+      "result": {
+        "ok": true
+      },
+      "state": {
+        "grace@example.org INBOX 10": [
+          false,
+          false
+        ],
+        "grace@example.org INBOX 11": [
+          true,
+          true
+        ],
+        "grace@example.org INBOX 12": [
+          true,
+          false
+        ],
+        "grace@example.org INBOX 13": [
+          false,
+          false
+        ],
+        "grace@example.org Sent 1": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-bulbs": [
+          false,
+          true
+        ],
+        "rss-news feed-garden item-compost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-frost": [
+          true,
+          false
+        ],
+        "rss-news feed-garden item-mulch": [
+          false,
+          true
+        ]
+      }
+    }
+  ],
+  "command": "mail.markRead"
+}

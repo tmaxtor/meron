@@ -300,6 +300,152 @@ func (a *App) Shutdown(ctx context.Context) {
 	}
 }
 
+// coreCommands are frontend commands the core answers itself, in the shape
+// the frontend reads (meron-core/src/commands), so the bridge passes them
+// through unchanged. Each gives what the frontend gets while the core is not
+// running.
+var coreCommands = map[string]func(a *App, payload map[string]any) (any, error){
+	"account.list":    answer(map[string]any{"accounts": []Account{}}),
+	"mail.folderList": answer(map[string]any{"folders": []Folder{}}),
+	// No page: no folder_unread either, so the cached badge stays.
+	"mail.threadList": answer(map[string]any{"threads": []ThreadCard{}}),
+	"mail.search":     answer(map[string]any{"threads": []ThreadCard{}}),
+	"mail.threadRead": answer(map[string]any{"messages": []Message{}}),
+	// Nothing to mark is done; anything else waits for the core.
+	"mail.markRead": func(a *App, payload map[string]any) (any, error) {
+		if threadID, _ := payload["thread_id"].(string); threadID == "" {
+			return map[string]any{"ok": true}, nil
+		}
+		return nil, a.engineUnavailable()
+	},
+	"mail.markStarred": answer(map[string]any{"ok": true}),
+	// The outbox is the core's: nothing to show or change without it.
+	"scheduled.list":       waitsForCore,
+	"scheduled.read":       waitsForCore,
+	"scheduled.reschedule": waitsForCore,
+	"scheduled.sendNow":    waitsForCore,
+	"scheduled.cancel":     waitsForCore,
+	"scheduled.dismiss":    waitsForCore,
+	// Folders are the core's: none to change without it. Nothing is marked
+	// read or emptied, and nothing is starred, while it is down.
+	"mail.folderCreate":    waitsForCore,
+	"mail.folderDelete":    waitsForCore,
+	"mail.folderRename":    waitsForCore,
+	"mail.folderSetNotify": waitsForCore,
+	"mail.emptyFolder":     answer(map[string]any{"ok": true}),
+	"mail.markAllRead":     answer(map[string]any{"ok": true}),
+	"mail.starredItems":    answer(map[string]any{"items": []any{}}),
+	// No picture without the core to look one up.
+	"avatar.resolve": answer(map[string]any{"src": "", "kind": ""}),
+	// Rules are the core's: none to show without it, and none to change or run.
+	"mail.rules":       answer(map[string]any{"rules": []any{}}),
+	"mail.ruleStatus":  answer(map[string]any{"log": []any{}, "running": map[string]any{}}),
+	"mail.parseRule":   waitsForCore,
+	"mail.ruleSource":  waitsForCore,
+	"mail.setRules":    waitsForCore,
+	"mail.ruleMatches": waitsForCore,
+	"mail.runRule":     waitsForCore,
+	"mail.stopRule":    waitsForCore,
+	// Settings read as none and are not kept without the core.
+	"app.prefsGet": answer(map[string]any{"prefs": map[string]any{}}),
+	"app.prefsSet": answer(map[string]any{"ok": true}),
+	// No correspondents to suggest without the core; their threads and
+	// notes wait for it.
+	"mail.suggestContacts": answer(map[string]any{"contacts": []any{}}),
+	"mail.contactThreads":  waitsForCore,
+	"contacts.noteGet":     waitsForCore,
+	"contacts.noteSet":     waitsForCore,
+	// So are the calendar and invitations.
+	"calendar.events":           waitsForCore,
+	"calendar.get":              waitsForCore,
+	"calendar.create":           waitsForCore,
+	"calendar.update":           waitsForCore,
+	"calendar.delete":           waitsForCore,
+	"calendar.restore":          waitsForCore,
+	"invite.addToCalendar":      waitsForCore,
+	"invite.removeFromCalendar": waitsForCore,
+	"invite.respond":            waitsForCore,
+	// So are a feed account's feeds.
+	"rss.addFeed":       waitsForCore,
+	"rss.removeFeed":    waitsForCore,
+	"rss.moveFeed":      waitsForCore,
+	"rss.renameFeed":    waitsForCore,
+	"rss.setFeedFolder": waitsForCore,
+	"rss.feedSettings":  waitsForCore,
+	// The boards are the core's too.
+	"tasks.lists":          waitsForCore,
+	"tasks.items":          waitsForCore,
+	"tasks.forThread":      waitsForCore,
+	"tasks.listCreate":     waitsForCore,
+	"tasks.listRename":     waitsForCore,
+	"tasks.listDelete":     waitsForCore,
+	"tasks.listReorder":    waitsForCore,
+	"tasks.create":         waitsForCore,
+	"tasks.update":         waitsForCore,
+	"tasks.setDone":        waitsForCore,
+	"tasks.delete":         waitsForCore,
+	"tasks.reorder":        waitsForCore,
+	"tasks.clearCompleted": waitsForCore,
+	"tasks.restore":        waitsForCore,
+	// Tags are the core's: none to list without it, and none to change.
+	"mail.tagList": answer(map[string]any{"tags": []any{}}),
+	"mail.setTags": func(a *App, payload map[string]any) (any, error) {
+		threadID, _ := payload["thread_id"].(string)
+		if _, ok := parseImapThreadID(threadID); !ok {
+			return nil, fmt.Errorf("not a mail thread: %s", threadID)
+		}
+		return waitsForCore(a, payload)
+	},
+	"mail.replaceTag": waitsForCore,
+	// Mail that names nothing to move stays put; any other waits.
+	"mail.delete":  movesNothingWithout("thread_id"),
+	"mail.archive": movesNothingWithout("thread_id"),
+	"mail.move":    movesNothingWithout("thread_id", "target_folder_id"),
+	"mail.copy":    movesNothingWithout("thread_id", "target_account_id", "target_folder_id"),
+	// Nothing synced: the frontend keeps what it shows.
+	"mail.sync": func(_ *App, payload map[string]any) (any, error) {
+		accountID, _ := payload["account_id"].(string)
+		engine := "meron_mail"
+		if isRSSAccountID(accountID) {
+			engine = "rss"
+		}
+		return map[string]any{"ok": true, "synced_at": "now", "engine": engine, "online": false}, nil
+	},
+}
+
+// movesNothingWithout is the offline answer of a command that moves mail:
+// done when any of fields is missing, as the core answers it; otherwise it
+// waits for the core.
+func movesNothingWithout(fields ...string) func(*App, map[string]any) (any, error) {
+	return func(a *App, payload map[string]any) (any, error) {
+		for _, field := range fields {
+			if value, _ := payload[field].(string); value == "" {
+				return map[string]any{"ok": true}, nil
+			}
+		}
+		return nil, a.engineUnavailable()
+	}
+}
+
+// waitsForCore is the offline answer of a core command that has none
+// without the core.
+func waitsForCore(a *App, _ map[string]any) (any, error) {
+	return nil, a.engineUnavailable()
+}
+
+// answer is a core command's offline answer that is always the same.
+func answer(result map[string]any) func(*App, map[string]any) (any, error) {
+	return func(*App, map[string]any) (any, error) { return result, nil }
+}
+
+// coreCommand passes one of the coreCommands to the core.
+func (a *App) coreCommand(command string, payload map[string]any) (any, error) {
+	if a.sidecar == nil || !a.sidecar.Started() {
+		return coreCommands[command](a, payload)
+	}
+	return a.sidecar.Call(command, payload)
+}
+
 // quietCommands are frequent reads and UI updates (the folder list alone is
 // refreshed per account every minute). They are logged only when they fail or
 // take longer than slowInvoke; otherwise they would drown out everything else.
@@ -367,6 +513,12 @@ func (a *App) InvokeContext(ctx context.Context, command string, payload map[str
 func (a *App) invoke(ctx context.Context, command string, payload map[string]any) (any, error) {
 	if payload == nil {
 		payload = map[string]any{}
+	}
+	if refusedInDemo(command, payload) {
+		return nil, errAccountsLocked
+	}
+	if _, ok := coreCommands[command]; ok {
+		return a.coreCommand(command, payload)
 	}
 	switch command {
 	case "mcp.status", "mcp.enable", "mcp.setPort", "mcp.clientSave", "mcp.clientRegenerate", "mcp.clientRevoke", "mcp.pending", "mcp.resolve":
@@ -445,19 +597,6 @@ func (a *App) invoke(ctx context.Context, command string, payload map[string]any
 	case "app.openNotificationSettings":
 		openSystemNotificationSettings()
 		return map[string]any{"ok": true}, nil
-	case "app.prefsGet":
-		return a.appPrefsGet(payload)
-	case "app.prefsSet":
-		return a.appPrefsSet(payload)
-	case "contacts.noteGet", "contacts.noteSet":
-		if a.sidecar == nil || !a.sidecar.Started() {
-			return nil, a.engineUnavailable()
-		}
-		method := "app.prefsGet"
-		if command == "contacts.noteSet" {
-			method = "app.prefsSet"
-		}
-		return a.sidecar.Call(method, payload)
 	case "tray.setUnread":
 		return a.traySetUnread(payload)
 	case "tray.getStyle":
@@ -513,8 +652,6 @@ func (a *App) invoke(ctx context.Context, command string, payload map[string]any
 		return a.storageUsage()
 	case "storage.clearCache":
 		return a.storageClearCache()
-	case "account.list":
-		return a.accountList()
 	case "account.addPassword":
 		return afterAccountAdded(a.accountAddPassword(payload))
 	case "account.autodiscover":
@@ -541,34 +678,10 @@ func (a *App) invoke(ctx context.Context, command string, payload map[string]any
 		return a.accountLocalBackup(ctx, payload)
 	case "account.localRestore":
 		return a.accountLocalRestore(ctx, payload)
-	case "rss.addFeed":
-		return a.feedAdd(payload)
-	case "rss.removeFeed":
-		return a.feedRemove(payload)
-	case "rss.moveFeed":
-		return a.feedMove(payload)
-	case "rss.renameFeed":
-		return a.feedRename(payload)
-	case "rss.feedSettings":
-		if a.sidecar == nil || !a.sidecar.Started() {
-			return nil, a.engineUnavailable()
-		}
-		return a.sidecar.Call("feed.settings", payload)
-	case "rss.setFeedFolder":
-		return a.feedSetFolder(payload)
 	case "rss.exportOpml":
 		return a.exportOpml(ctx, payload)
 	case "rss.importOpml":
 		return a.importOpml(ctx, payload)
-	case "tasks.lists", "tasks.listCreate", "tasks.listRename", "tasks.listDelete",
-		"tasks.listReorder", "tasks.items", "tasks.create", "tasks.update",
-		"tasks.setDone", "tasks.delete", "tasks.reorder", "tasks.clearCompleted",
-		"tasks.restore", "tasks.forThread":
-		return a.tasksInvoke(command, payload)
-	case "invite.respond", "calendar.events", "calendar.get", "calendar.create",
-		"calendar.update", "calendar.delete", "calendar.restore", "invite.removeFromCalendar",
-		"invite.addToCalendar":
-		return a.calendarInvoke(command, payload)
 	case "calendar.previewImport", "calendar.importIcs":
 		return a.importCalendarFile(ctx, command, payload)
 	case "calendar.exportIcs":
@@ -646,89 +759,21 @@ func (a *App) invoke(ctx context.Context, command string, payload map[string]any
 		return a.calendarInvoke(command, payload)
 	case "carddav.connectGoogle":
 		return a.connectGoogleService(ctx, payload, "google_contacts", "carddav.addGoogle")
-	case "mail.sync":
-		return a.mailSync(payload)
 	case "watch.start", "watch.stop":
 		return a.watchFolder(command, payload)
-	case "mail.folderList":
-		return a.folderList(payload)
-	case "mail.folderCreate":
-		return a.folderCreate(payload)
-	case "mail.threadList", "mail.search":
-		return a.threadList(payload)
-	case "mail.starredItems":
-		return a.starredItems(payload)
 	case "mail.allocateIdentity":
 		if a.sidecar == nil || !a.sidecar.Started() {
 			return nil, a.engineUnavailable()
 		}
 		return a.sidecar.Call("identity.allocate", payload)
-	case "mail.suggestContacts":
-		return a.suggestContacts(payload)
-	case "mail.contactThreads":
-		if a.sidecar == nil || !a.sidecar.Started() {
-			return nil, a.engineUnavailable()
-		}
-		res, err := a.sidecar.Call("contacts.threads", payload)
-		if err != nil {
-			return nil, err
-		}
-		return threadsJSON(res), nil
-	case "mail.threadRead":
-		return a.threadRead(payload)
 	case "mail.send":
 		return a.mailSend(payload)
 	case "scheduled.create":
-		return a.mailSubmit(payload, true)
-	case "scheduled.list", "scheduled.reschedule", "scheduled.sendNow", "scheduled.cancel", "scheduled.read", "scheduled.dismiss":
-		if a.sidecar == nil || !a.sidecar.Started() {
-			return nil, a.engineUnavailable()
-		}
-		return a.sidecar.Call(command, payload)
+		return a.mailSchedule(payload)
 	case "mail.saveDraft":
 		return a.mailSaveDraft(payload)
 	case "mail.discardDraft":
 		return a.mailDiscardDraft(payload)
-	case "mail.markRead":
-		return a.markRead(payload)
-	case "mail.markStarred":
-		return a.markStarred(payload)
-	case "mail.setTags":
-		return a.setTags(payload)
-	case "mail.tagList":
-		return a.tagList()
-	case "mail.replaceTag":
-		return a.replaceTag(payload)
-	case "mail.rules":
-		return a.rules()
-	case "mail.parseRule":
-		return a.parseRule(payload)
-	case "mail.ruleSource":
-		return a.ruleSource(payload)
-	case "mail.setRules":
-		return a.setRules(payload)
-	case "mail.ruleMatches":
-		return a.ruleMatches(payload)
-	case "mail.runRule":
-		return a.runRule(payload)
-	case "mail.ruleStatus":
-		return a.ruleStatus()
-	case "mail.stopRule":
-		return a.stopRule(payload)
-	case "mail.markAllRead":
-		return a.markAllRead(payload)
-	case "mail.emptyFolder":
-		return a.emptyFolder(payload)
-	case "mail.folderDelete":
-		return a.folderDelete(payload)
-	case "mail.folderRename":
-		return a.folderRename(payload)
-	case "mail.folderSetNotify":
-		return a.folderSetNotify(payload)
-	case "mail.move":
-		return a.mailMove(payload)
-	case "mail.copy":
-		return a.mailCopy(payload)
 	case "mail.dragAttachment":
 		return dragAttachment(payload)
 	case "mail.saveAttachment":
@@ -761,8 +806,6 @@ func (a *App) invoke(ctx context.Context, command string, payload map[string]any
 		return a.attachmentDigest(payload)
 	case "composer.openAttachment":
 		return a.openComposerAttachment(ctx, payload)
-	case "avatar.resolve":
-		return a.sidecar.Call("avatar.resolve", payload)
 	case "account.writeAvatarFile":
 		return a.writeAvatarFile(payload)
 	case "account.writeChatWallpaperFile":
@@ -773,10 +816,6 @@ func (a *App) invoke(ctx context.Context, command string, payload map[string]any
 		return a.claimComposerFiles(payload)
 	case "composer.sweepFiles":
 		return a.sweepComposerFiles(payload)
-	case "mail.archive":
-		return a.mailArchive(payload)
-	case "mail.delete":
-		return a.mailDelete(payload)
 	default:
 		// End-to-end encryption settings and keys go straight to the core;
 		// payloads (passphrases, key files) are never logged (Invoke logs
@@ -851,20 +890,6 @@ func (a *App) pgpExport(ctx context.Context, command string, payload map[string]
 	return map[string]any{"saved": true}, nil
 }
 
-func (a *App) appPrefsGet(payload map[string]any) (any, error) {
-	if a.sidecar == nil || !a.sidecar.Started() {
-		return map[string]any{"prefs": map[string]any{}}, nil
-	}
-	return a.sidecar.Call("app.prefsGet", payload)
-}
-
-func (a *App) appPrefsSet(payload map[string]any) (any, error) {
-	if a.sidecar == nil || !a.sidecar.Started() {
-		return map[string]any{"ok": true}, nil
-	}
-	return a.sidecar.Call("app.prefsSet", payload)
-}
-
 func (a *App) systemCheck() (any, error) {
 	dbPath := filepath.Join(appConfigDir(), "meron.db")
 	return map[string]any{
@@ -881,5 +906,6 @@ func (a *App) systemCheck() (any, error) {
 		"outlook_oauth_configured": true,
 		"database_path":            dbPath,
 		"log_path":                 filepath.Join(appConfigDir(), "meron.log"),
+		"accounts_locked":          accountsLocked(),
 	}, nil
 }

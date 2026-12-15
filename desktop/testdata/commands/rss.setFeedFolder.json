@@ -1,0 +1,159 @@
+{
+  "cases": [
+    {
+      "name": "a new folder",
+      "params": {
+        "folder": "Weekend",
+        "thread_id": "rss-news#rss#feed-garden"
+      },
+      "result": {
+        "folder": "Weekend",
+        "ok": true
+      },
+      "state": {
+        "feeds": [
+          [
+            "feed-garden",
+            "rss-news",
+            "Garden Notes",
+            "Weekend",
+            "{\"title_blocklist\":\"sale\"}"
+          ]
+        ],
+        "folders": [
+          [
+            "rss-news",
+            "[\"Outdoors\",\"Weekend\"]"
+          ],
+          [
+            "rss-reading",
+            "[\"Essays\"]"
+          ]
+        ],
+        "items": [
+          [
+            "rss-news",
+            "feed-garden",
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "name": "a folder named in another case",
+      "params": {
+        "folder": "outdoors",
+        "thread_id": "rss-news#rss#feed-garden"
+      },
+      "result": {
+        "folder": "Outdoors",
+        "ok": true
+      },
+      "state": {
+        "feeds": [
+          [
+            "feed-garden",
+            "rss-news",
+            "Garden Notes",
+            "Outdoors",
+            "{\"title_blocklist\":\"sale\"}"
+          ]
+        ],
+        "folders": [
+          [
+            "rss-news",
+            "[\"Outdoors\"]"
+          ],
+          [
+            "rss-reading",
+            "[\"Essays\"]"
+          ]
+        ],
+        "items": [
+          [
+            "rss-news",
+            "feed-garden",
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "name": "no folder",
+      "params": {
+        "folder": "",
+        "thread_id": "rss-news#rss#feed-garden"
+      },
+      "result": {
+        "folder": "",
+        "ok": true
+      },
+      "state": {
+        "feeds": [
+          [
+            "feed-garden",
+            "rss-news",
+            "Garden Notes",
+            "",
+            "{\"title_blocklist\":\"sale\"}"
+          ]
+        ],
+        "folders": [
+          [
+            "rss-news",
+            "[\"Outdoors\"]"
+          ],
+          [
+            "rss-reading",
+            "[\"Essays\"]"
+          ]
+        ],
+        "items": [
+          [
+            "rss-news",
+            "feed-garden",
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "error": "unknown feed: rss-news#rss#feed-gone",
+      "name": "an unknown feed",
+      "params": {
+        "folder": "Weekend",
+        "thread_id": "rss-news#rss#feed-gone"
+      },
+      "result": null,
+      "state": {
+        "feeds": [
+          [
+            "feed-garden",
+            "rss-news",
+            "Garden Notes",
+            "Outdoors",
+            "{\"title_blocklist\":\"sale\"}"
+          ]
+        ],
+        "folders": [
+          [
+            "rss-news",
+            "[\"Outdoors\"]"
+          ],
+          [
+            "rss-reading",
+            "[\"Essays\"]"
+          ]
+        ],
+        "items": [
+          [
+            "rss-news",
+            "feed-garden",
+            1
+          ]
+        ]
+      }
+    }
+  ],
+  "command": "rss.setFeedFolder"
+}

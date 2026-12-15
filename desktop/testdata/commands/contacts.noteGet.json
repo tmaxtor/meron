@@ -1,0 +1,52 @@
+{
+  "cases": [
+    {
+      "name": "a note",
+      "params": {
+        "keys": [
+          "contact_note:ada@example.com"
+        ]
+      },
+      "result": {
+        "prefs": {
+          "contact_note:ada@example.com": "Shares seedlings in spring"
+        }
+      },
+      "state": {
+        "contact_note:ada@example.com": "Shares seedlings in spring"
+      }
+    },
+    {
+      "name": "no note yet",
+      "params": {
+        "keys": [
+          "contact_note:linus@example.net"
+        ]
+      },
+      "result": {
+        "prefs": {}
+      },
+      "state": {
+        "contact_note:ada@example.com": "Shares seedlings in spring"
+      }
+    },
+    {
+      "name": "a key that is not a note",
+      "params": {
+        "keys": [
+          "theme_id",
+          "contact_note:ada@example.com"
+        ]
+      },
+      "result": {
+        "prefs": {
+          "contact_note:ada@example.com": "Shares seedlings in spring"
+        }
+      },
+      "state": {
+        "contact_note:ada@example.com": "Shares seedlings in spring"
+      }
+    }
+  ],
+  "command": "contacts.noteGet"
+}

@@ -1,0 +1,541 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html/template"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const sessionCookie = "meron_session"
+
+// allowedMethods are the frontend commands a browser may have a worker run:
+// those the core answers itself (meron-core/src/commands), listed one by one
+// as they move there. Everything else, account management above all, is the
+// gateway's to decide.
+//
+// The outbox (scheduled.*) is answered there too but not offered: a worker
+// runs no scheduler, so mail kept to send later would never go.
+// avatar.resolve is not offered yet either: it would have the server look
+// up its users' correspondents at Gravatar and DuckDuckGo.
+// Nor is mail.folderSetNotify: a worker watches no folder and notifies
+// nobody, so opting one in would promise live mail that never comes.
+var allowedMethods = map[string]bool{
+	"ping":              true,
+	"account.list":      true,
+	"mail.folderList":   true,
+	"mail.threadList":   true,
+	"mail.search":       true,
+	"mail.threadRead":   true,
+	"mail.markRead":     true,
+	"mail.markStarred":  true,
+	"mail.sync":         true,
+	"mail.send":         true,
+	"mail.saveDraft":    true,
+	"mail.discardDraft": true,
+	"mail.delete":       true,
+	"mail.move":         true,
+	"mail.copy":         true,
+	"mail.archive":      true,
+	"mail.setTags":      true,
+	"mail.tagList":      true,
+	"mail.replaceTag":   true,
+	"mail.rules":        true,
+	"mail.parseRule":    true,
+	"mail.ruleSource":   true,
+	"mail.setRules":     true,
+	"mail.ruleMatches":  true,
+	"mail.runRule":      true,
+	"mail.ruleStatus":   true,
+	"mail.stopRule":     true,
+	// Folders, and the commands over a whole one.
+	"mail.folderCreate": true,
+	"mail.folderDelete": true,
+	"mail.folderRename": true,
+	"mail.emptyFolder":  true,
+	"mail.markAllRead":  true,
+	"mail.starredItems": true,
+	// Boards: the user's own task lists. A worker has no CalDAV or Google
+	// account to sync them with.
+	"tasks.lists":          true,
+	"tasks.items":          true,
+	"tasks.forThread":      true,
+	"tasks.listCreate":     true,
+	"tasks.listRename":     true,
+	"tasks.listDelete":     true,
+	"tasks.listReorder":    true,
+	"tasks.create":         true,
+	"tasks.update":         true,
+	"tasks.setDone":        true,
+	"tasks.delete":         true,
+	"tasks.reorder":        true,
+	"tasks.clearCompleted": true,
+	"tasks.restore":        true,
+	// Settings. A worker refuses a proxy of the user's choosing.
+	"app.prefsGet": true,
+	"app.prefsSet": true,
+	// Contacts: correspondents from the user's own mail, and notes on them.
+	"mail.suggestContacts": true,
+	"mail.contactThreads":  true,
+	"contacts.noteGet":     true,
+	"contacts.noteSet":     true,
+	// The calendar and invitations in mail. Importing and exporting files
+	// stay the desktop's.
+	"calendar.events":           true,
+	"calendar.get":              true,
+	"calendar.create":           true,
+	"calendar.update":           true,
+	"calendar.delete":           true,
+	"calendar.restore":          true,
+	"invite.addToCalendar":      true,
+	"invite.removeFromCalendar": true,
+	"invite.respond":            true,
+}
+
+// callTimeout is how long the gateway waits for a worker's answer. A send
+// gets as long as the core may take: SMTP can't take a message back, so
+// giving up early would only report as failed (and invite a resend of) a
+// message the core goes on to deliver. The core bounds each SMTP step
+// itself (60s per command, 300s for DATA), and an encrypted send makes one
+// delivery per Bcc. An invitation reply is mailed the same way.
+func callTimeout(method string) time.Duration {
+	if delivers[method] {
+		return 30 * time.Minute
+	}
+	return 2 * time.Minute
+}
+
+// delivers are the commands that hand a message to SMTP, which can't take it
+// back once it starts.
+var delivers = map[string]bool{
+	"mail.send":      true,
+	"invite.respond": true,
+}
+
+// gatewayAnswers are the frontend commands the gateway answers itself: what
+// the desktop app learns from its own machine.
+var gatewayAnswers = map[string]func() any{
+	// Accounts come from sign-in: the page can't add, remove or reconnect
+	// them, and there is no local database, log or core binary to show.
+	"system.check": func() any {
+		return map[string]any{
+			"platform":    "web",
+			"mail_engine": "meron_mail",
+			"meron_mail": map[string]any{
+				"configured":  true,
+				"available":   true,
+				"server_path": "",
+			},
+			"gmail_oauth_configured":   false,
+			"outlook_oauth_configured": false,
+			"database_path":            "",
+			"accounts_locked":          true,
+		}
+	},
+}
+
+type Server struct {
+	cfg      Config
+	sessions *Sessions
+	pool     *Pool
+	events   *Hub
+	byEmail  *limiter
+	byClient *limiter
+	// login checks a sign-in against the mail server.
+	login func(ctx context.Context, email, password string) error
+}
+
+func newServer(cfg Config, sessions *Sessions, pool *Pool, events *Hub) *Server {
+	return &Server{
+		cfg:      cfg,
+		sessions: sessions,
+		pool:     pool,
+		events:   events,
+		byEmail:  newLimiter(10, 15*time.Minute),
+		byClient: newLimiter(30, 15*time.Minute),
+		login: func(ctx context.Context, email, password string) error {
+			return checkIMAPLogin(ctx, cfg.IMAP, email, password)
+		},
+	}
+}
+
+func (s *Server) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /sign-in", s.signInPage)
+	mux.HandleFunc("POST /sign-in", s.signIn)
+	mux.HandleFunc("POST /sign-out", s.signOut)
+	mux.HandleFunc("POST /api/call", s.call)
+	mux.HandleFunc("GET /api/events", s.eventStream)
+	mux.HandleFunc("GET /", s.app)
+	return headers(mux)
+}
+
+// headers keeps every gateway page out of other sites' frames and sniffing.
+func headers(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		// same-origin, not no-referrer: that makes a form post's Origin "null".
+		h.Set("Referrer-Policy", "same-origin")
+		h.Set("X-Frame-Options", "DENY")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) session(r *http.Request) (*Session, bool) {
+	cookie, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return nil, false
+	}
+	return s.sessions.get(cookie.Value)
+}
+
+// sameOrigin refuses a request another site's page sent: a browser names the
+// page's origin on every POST, and it has to be this gateway.
+func sameOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		// Browsers that leave it out of a same-origin request still send
+		// Sec-Fetch-Site; anything else isn't a browser carrying a cookie.
+		site := r.Header.Get("Sec-Fetch-Site")
+		return site == "" || site == "same-origin"
+	}
+	u, err := url.Parse(origin)
+	return err == nil && u.Host == r.Host
+}
+
+var signInTemplate = template.Must(template.New("sign-in").Parse(`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · Meron</title>
+<style>
+body{font:15px system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;background:#f6f6f4;color:#222}
+form{display:grid;gap:12px;width:min(320px,90vw);padding:28px;background:#fff;border-radius:12px;box-shadow:0 1px 4px #0002}
+h1{font-size:20px;margin:0 0 4px}
+input,button{font:inherit;padding:9px 10px;border-radius:8px;border:1px solid #ccc}
+button{background:#222;color:#fff;border:0;cursor:pointer}
+p{margin:0;color:#b00020}
+</style>
+</head>
+<body>
+<form method="post" action="/sign-in">
+<h1>Sign in to Meron</h1>
+{{if .Error}}<p role="alert">{{.Error}}</p>{{end}}
+<input name="email" type="email" autocomplete="username" placeholder="Email" value="{{.Email}}" required autofocus>
+<input name="password" type="password" autocomplete="current-password" placeholder="Password" required>
+<button type="submit">Sign in</button>
+</form>
+</body>
+</html>
+`))
+
+func (s *Server) signInPage(w http.ResponseWriter, r *http.Request) {
+	s.renderSignIn(w, http.StatusOK, "", "")
+}
+
+func (s *Server) renderSignIn(w http.ResponseWriter, status int, email, message string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = signInTemplate.Execute(w, struct{ Email, Error string }{email, message})
+}
+
+func (s *Server) signIn(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(r) {
+		http.Error(w, "cross-site request refused", http.StatusForbidden)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
+	email := strings.TrimSpace(r.PostFormValue("email"))
+	password := r.PostFormValue("password")
+	if email == "" || password == "" || len(email) > 320 || len(password) > 1024 {
+		s.renderSignIn(w, http.StatusBadRequest, email, "Enter your email and password.")
+		return
+	}
+	if !s.byClient.allow(s.clientIP(r)) || !s.byEmail.allow(normalizeEmail(email)) {
+		s.renderSignIn(w, http.StatusTooManyRequests, email, "Too many attempts. Try again later.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if err := s.login(ctx, email, password); err != nil {
+		if errors.Is(err, errBadCredentials) {
+			s.renderSignIn(w, http.StatusUnauthorized, email, "Wrong email or password.")
+			return
+		}
+		log.Printf("sign-in: %v", err)
+		s.renderSignIn(w, http.StatusBadGateway, email, "The mail server can't be reached. Try again later.")
+		return
+	}
+	id := s.sessions.create(userID(email), email, password)
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    id,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   !s.cfg.InsecureCookies,
+		SameSite: http.SameSiteLaxMode,
+	})
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *Server) signOut(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(r) {
+		http.Error(w, "cross-site request refused", http.StatusForbidden)
+		return
+	}
+	if cookie, err := r.Cookie(sessionCookie); err == nil {
+		s.sessions.remove(cookie.Value)
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   !s.cfg.InsecureCookies,
+		SameSite: http.SameSiteLaxMode,
+	})
+	http.Redirect(w, r, "/sign-in", http.StatusSeeOther)
+}
+
+// clientIP is the address a request came from, for rate limits: behind a
+// trusted proxy, the last address in X-Forwarded-For no trusted proxy added.
+func (s *Server) clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	if !s.trusted(host) {
+		return host
+	}
+	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+	for i := len(hops) - 1; i >= 0; i-- {
+		hop := strings.TrimSpace(hops[i])
+		if hop == "" {
+			continue
+		}
+		addr, ok := forwardedAddr(hop)
+		if !ok {
+			// Unreadable: count it against the last proxy that vouched for it.
+			return host
+		}
+		if !s.trusted(addr) {
+			return addr
+		}
+		host = addr
+	}
+	return host
+}
+
+// forwardedAddr reads an X-Forwarded-For entry, with or without a port, as a
+// canonical IP address.
+func forwardedAddr(hop string) (string, bool) {
+	if addrPort, err := netip.ParseAddrPort(hop); err == nil {
+		return addrPort.Addr().Unmap().String(), true
+	}
+	if inner, ok := strings.CutPrefix(hop, "["); ok {
+		if hop, ok = strings.CutSuffix(inner, "]"); !ok {
+			return "", false
+		}
+	}
+	addr, err := netip.ParseAddr(hop)
+	if err != nil {
+		return "", false
+	}
+	return addr.Unmap().String(), true
+}
+
+func (s *Server) trusted(host string) bool {
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, prefix := range s.cfg.TrustedProxies {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func apiError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]string{"error": message})
+}
+
+// call runs one core method for the signed-in user. It takes a custom header
+// a cross-site form can't send, and that a cross-site script can't send
+// without a CORS preflight this gateway never grants.
+func (s *Server) call(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Meron-Request") != "1" || !sameOrigin(r) {
+		apiError(w, http.StatusForbidden, "cross-site request refused")
+		return
+	}
+	session, ok := s.session(r)
+	if !ok {
+		apiError(w, http.StatusUnauthorized, "signed out")
+		return
+	}
+	var request struct {
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+		apiError(w, http.StatusBadRequest, "bad request")
+		return
+	}
+	if answer, ok := gatewayAnswers[request.Method]; ok {
+		writeJSON(w, http.StatusOK, map[string]any{"result": answer()})
+		return
+	}
+	if !allowedMethods[request.Method] {
+		apiError(w, http.StatusForbidden, "not available")
+		return
+	}
+	if len(request.Params) > 0 && request.Params[0] != '{' {
+		apiError(w, http.StatusBadRequest, "params must be an object")
+		return
+	}
+	parent := r.Context()
+	if delivers[request.Method] {
+		// A closed tab must not cut the wait short either: the worker would go
+		// idle and stop in the middle of the delivery.
+		parent = context.WithoutCancel(parent)
+	}
+	ctx, cancel := context.WithTimeout(parent, callTimeout(request.Method))
+	defer cancel()
+	result, err := s.pool.Call(ctx, session, request.Method, request.Params)
+	var coreErr *CoreError
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, map[string]json.RawMessage{"result": result})
+	case errors.As(err, &coreErr):
+		apiError(w, http.StatusUnprocessableEntity, coreErr.Message)
+	case errors.Is(err, errBusy):
+		apiError(w, http.StatusServiceUnavailable, err.Error())
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		apiError(w, http.StatusGatewayTimeout, "timed out")
+	default:
+		log.Printf("call %s: %v", request.Method, err)
+		apiError(w, http.StatusBadGateway, "worker failed")
+	}
+}
+
+// eventStream relays the user's worker events (sync progress, new mail) as
+// server-sent events while the page is open.
+func (s *Server) eventStream(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.session(r)
+	if !ok {
+		apiError(w, http.StatusUnauthorized, "signed out")
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		apiError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+	ch := s.events.subscribe(session.User)
+	defer s.events.unsubscribe(session.User, ch)
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+	heartbeat := time.NewTicker(25 * time.Second)
+	defer heartbeat.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-s.events.closed:
+			return
+		case <-session.Ended():
+			return
+		case line := <-ch:
+			if _, err := io.WriteString(w, "data: "+string(line)+"\n\n"); err != nil {
+				return
+			}
+		case <-heartbeat.C:
+			if _, err := io.WriteString(w, ": keep-alive\n\n"); err != nil {
+				return
+			}
+		}
+		flusher.Flush()
+	}
+}
+
+var signedInTemplate = template.Must(template.New("signed-in").Parse(`<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Meron</title></head>
+<body>
+<p>Signed in as {{.}}. The web app isn't installed on this server.</p>
+<form method="post" action="/sign-out"><button type="submit">Sign out</button></form>
+</body>
+</html>
+`))
+
+// app serves the built frontend to signed-in users, and sends everyone else
+// to sign in.
+func (s *Server) app(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.session(r)
+	if !ok {
+		// A page load goes to sign in; the app asking whether it is still
+		// signed in (lib/webSignOut.ts) gets its answer.
+		if r.Method == http.MethodGet && strings.Contains(r.Header.Get("Accept"), "text/html") {
+			http.Redirect(w, r, "/sign-in", http.StatusSeeOther)
+		} else {
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, "signed out", http.StatusUnauthorized)
+		}
+		return
+	}
+	if s.cfg.Static == "" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = signedInTemplate.Execute(w, session.Email)
+		return
+	}
+	name := path.Clean("/" + r.URL.Path)
+	file := filepath.Join(s.cfg.Static, filepath.FromSlash(name))
+	if info, err := os.Stat(file); err == nil && !info.IsDir() && name != "/index.html" {
+		http.ServeFile(w, r, file)
+		return
+	}
+	// A route of the app, not a file: the app itself, marked as the
+	// gateway's so it talks to /api rather than to a desktop app.
+	page, err := os.ReadFile(filepath.Join(s.cfg.Static, "index.html"))
+	if err != nil {
+		http.Error(w, "the web app isn't installed", http.StatusNotFound)
+		return
+	}
+	// It names the user, so the page clears what another left in the browser.
+	marker := fmt.Sprintf(`<head><meta name="meron-gateway" content="%s">`, session.User)
+	page = bytes.Replace(page, []byte("<head>"), []byte(marker), 1)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(page)
+}

@@ -123,53 +123,6 @@ type AddOAuthRequest struct {
 	ExpiresIn    int64  `json:"expires_in"`
 }
 
-type FolderListRequest struct {
-	AccountID string `json:"account_id"`
-	Refresh   bool   `json:"refresh"`
-}
-
-type FolderCreateRequest struct {
-	AccountID string `json:"account_id"`
-	Name      string `json:"name"`
-}
-
-type FolderDeleteRequest struct {
-	AccountID string `json:"account_id"`
-	FolderID  string `json:"folder_id"`
-}
-
-type FolderRenameRequest struct {
-	AccountID string `json:"account_id"`
-	FolderID  string `json:"folder_id"`
-	Name      string `json:"name"`
-}
-
-type FolderSetNotifyRequest struct {
-	AccountID string `json:"account_id"`
-	FolderID  string `json:"folder_id"`
-	Enabled   bool   `json:"enabled"`
-}
-
-type ThreadListRequest struct {
-	AccountID string `json:"account_id"`
-	FolderID  string `json:"folder_id"`
-	// Unified view only: the role each account answers from (its own Sent,
-	// Archive, …). Ignored for a single account, which names a real folder.
-	FolderRole string `json:"folder_role"`
-	Query      string `json:"query"`
-	// Scope restricts a search to "folder" (only the requested folder) or "all"
-	// (every folder in the account outside Trash/Junk; default when empty).
-	Scope  string `json:"scope"`
-	Filter string `json:"filter"`
-	// Attachments keeps only threads with attachments; it combines with Filter.
-	Attachments  bool   `json:"attachments"`
-	BeforeCursor string `json:"before_cursor"`
-	Refresh      bool   `json:"refresh"`
-	// Limit is the page size; a reload of a column the user has scrolled asks
-	// for every row it already shows. Zero means the default page.
-	Limit int `json:"limit"`
-}
-
 type AttachmentInput struct {
 	Filename string `json:"filename"`
 	Mime     string `json:"mime"`

@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     io::Read,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -17,7 +17,7 @@ const MAX_IMAGE_BYTES: usize = 1024 * 1024;
 const PLACEHOLDER_HASH: &str = "e5db88ea2322863ca17817b99d60006c625a31cff0dad49cf05d3c6d16a75c17";
 const CACHE_SUBDIR: &str = "_sender-avatars";
 #[cfg(target_os = "android")]
-static ANDROID_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
+static ANDROID_CACHE_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 
 #[derive(Clone, Default, Serialize)]
 pub struct SenderImage {
@@ -106,7 +106,7 @@ pub(crate) fn configure_android_cache(cache_dir: &str) {
 pub(crate) fn mobile_cache_dir() -> Option<&'static Path> {
     #[cfg(target_os = "android")]
     {
-        ANDROID_CACHE_DIR.get().map(PathBuf::as_path)
+        ANDROID_CACHE_DIR.get().map(std::path::PathBuf::as_path)
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -114,11 +114,11 @@ pub(crate) fn mobile_cache_dir() -> Option<&'static Path> {
     }
 }
 
-pub fn resolve_desktop(params: &serde_json::Value) -> SenderImage {
-    let cache = std::env::var_os("MERON_MEDIA_DIR")
-        .filter(|path| !path.is_empty())
-        .map(|path| PathBuf::from(path).join(CACHE_SUBDIR));
-    resolve_with_disk(params, cache.as_deref())
+/// [`resolve`] with its disk cache under `media_root`, the host's attachment
+/// folder; in memory only when that is empty (none set).
+pub fn resolve_in(params: &serde_json::Value, media_root: &Path) -> SenderImage {
+    let disk = (!media_root.as_os_str().is_empty()).then(|| media_root.join(CACHE_SUBDIR));
+    resolve_with_disk(params, disk.as_deref())
 }
 
 fn resolve_with_disk(params: &serde_json::Value, disk: Option<&Path>) -> SenderImage {

@@ -35,12 +35,21 @@ import { FontSettingsSection } from './FontSettingsSection'
 import { ConversationToolbarSettings } from './ConversationToolbarSettings'
 import { TagsSection } from './TagsSection'
 import { RemoteSendersDialog } from './RemoteSendersDialog'
+import { Form } from '../field/Form'
 
 const CONVERSATION_LAYOUT_OPTIONS = (
   t: ReturnType<typeof useTranslation>['t'],
 ): { value: ConversationLayout; label: string }[] => [
   { value: 'chat', label: t('settings.appearance.conversationLayoutChat') },
   { value: 'traditional', label: t('settings.appearance.conversationLayoutTraditional') },
+]
+
+type LongMessages = 'fold' | 'scroll' | 'full'
+
+const LONG_MESSAGES_OPTIONS = (t: ReturnType<typeof useTranslation>['t']): { value: LongMessages; label: string }[] => [
+  { value: 'fold', label: t('settings.appearance.chatLongMessagesFold') },
+  { value: 'scroll', label: t('settings.appearance.chatLongMessagesScroll') },
+  { value: 'full', label: t('settings.appearance.chatLongMessagesFull') },
 ]
 
 const CONVERSATION_FOOTER_OPTIONS = (
@@ -89,6 +98,8 @@ export function SettingsMessagesSection() {
   const markAsReadAfter = useValue(settings$.markAsReadAfter)
   const conversationLayout = useValue(settings$.conversationLayout)
   const chatFullMessages = useValue(settings$.chatFullMessages)
+  const chatScrollLongMessages = useValue(settings$.chatScrollLongMessages)
+  const longMessages: LongMessages = chatFullMessages ? 'full' : chatScrollLongMessages ? 'scroll' : 'fold'
   const darkMessageBodies = useValue(settings$.darkMessageBodies)
   const autoFitMessages = useValue(settings$.autoFitMessages)
   const conversationFooter = useValue(settings$.conversationFooter)
@@ -165,12 +176,18 @@ export function SettingsMessagesSection() {
           onChange={(value) => settings$.markAsReadAfter.set(Number(value))}
         />
         {conversationLayout === 'chat' && (
-          <ToggleRow
+          <SegmentedRow
             icon={<UnfoldVertical size={15} />}
-            title={t('settings.appearance.chatFullMessages')}
-            hint={t('settings.appearance.chatFullMessagesHint')}
-            checked={chatFullMessages}
-            onChange={() => settings$.chatFullMessages.set(!chatFullMessages)}
+            title={t('settings.appearance.chatLongMessages')}
+            hint={t('settings.appearance.chatLongMessagesHint')}
+            value={longMessages}
+            options={LONG_MESSAGES_OPTIONS(t)}
+            onChange={(value) => {
+              // Two settings, so versions that know only the first still
+              // show full messages to a reader who chose them.
+              settings$.chatFullMessages.set(value === 'full')
+              if (value !== 'full') settings$.chatScrollLongMessages.set(value === 'scroll')
+            }}
           />
         )}
         <ToggleRow
@@ -306,7 +323,7 @@ export function SettingsMessagesSection() {
                   {portError ?? meronpanPortHint(translationStatus, t)}
                 </div>
               </div>
-              <form onSubmit={handleSavePort} className="flex shrink-0 items-center gap-1.5">
+              <Form onSubmit={handleSavePort} className="flex shrink-0 items-center gap-1.5">
                 {translationStatus.portSource === 'manual' && (
                   <button
                     type="button"
@@ -336,7 +353,7 @@ export function SettingsMessagesSection() {
                 >
                   {t('buttons.save')}
                 </button>
-              </form>
+              </Form>
             </div>
           </div>
 

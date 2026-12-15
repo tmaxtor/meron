@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -107,346 +108,111 @@ func uint32sFromRPCParam(t *testing.T, value any) []uint32 {
 	}
 }
 
-// The sidecar splits branch-compound keys, filters the thread to the subject
-// branch itself, and shapes final bridge-ready message JSON; the bridge passes
-// the key (and the exact thread id, for the messages' id fields) through and
-// returns the response untouched.
-func TestThreadReadPassesBranchKeyThrough(t *testing.T) {
+// Folder commands, and those over a whole folder, are the core's: the bridge
+// hands them over as they are and their answers back.
+func TestFolderCommandsGoToTheCore(t *testing.T) {
+	for command, payload := range map[string]map[string]any{
+		"mail.folderCreate":    {"account_id": "acc", "name": "Plans"},
+		"mail.folderDelete":    {"account_id": "acc", "folder_id": "Plans"},
+		"mail.folderRename":    {"account_id": "acc", "folder_id": "Plans", "name": "Ideas"},
+		"mail.folderSetNotify": {"account_id": "acc", "folder_id": "Plans", "enabled": true},
+		"mail.emptyFolder":     {"account_id": "acc", "folder_id": "Trash"},
+		"mail.markAllRead":     {"account_id": "acc", "folder_id": "INBOX"},
+		"mail.starredItems":    {"filter": "mail"},
+	} {
+		reply := map[string]any{"ok": true, "folders": []any{}}
+		app, writer := newMailHandlerTestApp(t, sidecarResponsePlan{Result: reply})
+		out, err := app.InvokeContext(context.Background(), command, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(writer.calls) != 1 {
+			t.Fatalf("%s sidecar calls = %#v, want one", command, writer.calls)
+		}
+		assertCall(t, writer.calls[0], command, asJSON(t, payload).(map[string]any))
+		if !reflect.DeepEqual(asJSON(t, out), asJSON(t, reply)) {
+			t.Fatalf("%s = %#v, want the core's answer", command, out)
+		}
+	}
+}
+
+func TestMailPlacementGoesToTheCore(t *testing.T) {
 	threadID := formatImapThreadID("acc", "INBOX", "k1#Todo")
-	app, writer := newMailHandlerTestApp(t, sidecarResponsePlan{Result: map[string]any{
-		"messages": []any{
-			map[string]any{
-				"id":        threadID + "#11",
-				"thread_id": threadID,
-				"subject":   "Re: Todo",
-				"from_name": "Ann",
-				"unread":    true,
-			},
-		},
-	}})
+	for command, payload := range map[string]map[string]any{
+		"mail.delete":  {"thread_id": threadID, "message_ids": []any{threadID + "#11"}},
+		"mail.move":    {"thread_id": threadID, "target_folder_id": "Archive"},
+		"mail.copy":    {"thread_id": threadID, "target_account_id": "other", "target_folder_id": "INBOX"},
+		"mail.archive": {"thread_id": threadID},
+	} {
+		reply := map[string]any{"ok": true, "moved": float64(1)}
+		app, writer := newMailHandlerTestApp(t, sidecarResponsePlan{Result: reply})
+		out, err := app.InvokeContext(context.Background(), command, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(writer.calls) != 1 {
+			t.Fatalf("%s sidecar calls = %#v, want one", command, writer.calls)
+		}
+		assertCall(t, writer.calls[0], command, asJSON(t, payload).(map[string]any))
+		if !reflect.DeepEqual(asJSON(t, out), asJSON(t, reply)) {
+			t.Fatalf("%s = %#v, want the core's answer", command, out)
+		}
+	}
+}
 
-	out, err := app.threadRead(map[string]any{"thread_id": threadID, "limit": float64(20), "before_cursor": "c1", "for_print": true})
+// The core sends the message; the bridge only puts the composer's files in
+// place, by path, and hands everything else through.
+func TestMailSendPutsComposerFilesInPlace(t *testing.T) {
+	useTempMediaDirs(t)
+	src := filepath.Join(t.TempDir(), "report.pdf")
+	if err := os.WriteFile(src, []byte("%PDF-1.7 body"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := stageComposerFile(src, "report.pdf", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(writer.calls) != 1 {
-		t.Fatalf("sidecar calls = %d, want 1", len(writer.calls))
-	}
-	assertCall(t, writer.calls[0], "messages.thread", map[string]any{
-		"account":       "acc",
-		"folder":        "INBOX",
-		"thread_key":    "k1#Todo",
-		"thread_id":     threadID,
-		"limit":         float64(20),
-		"before_cursor": "c1",
-		"for_print":     true,
-	})
-
-	messages, _ := out.(map[string]any)["messages"].([]any)
-	if len(messages) != 1 {
-		t.Fatalf("messages = %#v, want the sidecar's rows unmodified", messages)
-	}
-	first, _ := messages[0].(map[string]any)
-	if first["id"] != threadID+"#11" || first["from_name"] != "Ann" || first["unread"] != true {
-		t.Fatalf("passed-through message = %#v", first)
-	}
-}
-
-func TestFolderListPreservesServerSpecialUse(t *testing.T) {
-	app, _ := newMailHandlerTestApp(t, sidecarResponsePlan{Result: map[string]any{
-		"folders": []any{
-			map[string]any{"name": "Spam", "role": "junk", "special_use": nil},
-			map[string]any{"name": "[Gmail]/Spam", "role": "junk", "special_use": "junk"},
-		},
-	}})
-	out, err := app.folderList(map[string]any{"account_id": "acc"})
+	key := file["key"].(string)
+	path, err := mediaFilePath(key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := json.Marshal(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var response struct {
-		Folders []map[string]any `json:"folders"`
-	}
-	if err := json.Unmarshal(data, &response); err != nil {
-		t.Fatal(err)
-	}
-	if len(response.Folders) != 2 {
-		t.Fatalf("folders = %#v, want two folders", response.Folders)
-	}
-	if _, ok := response.Folders[0]["special_use"]; ok {
-		t.Fatalf("folder without special use = %#v, want field omitted", response.Folders[0])
-	}
-	if got := response.Folders[1]["special_use"]; got != "junk" {
-		t.Fatalf("special_use = %v, want junk", got)
-	}
-}
-
-func TestFolderRenamePassesTheNewNameAndRefusesBadTargets(t *testing.T) {
-	app, writer := newMailHandlerTestApp(t, sidecarResponsePlan{Result: map[string]any{
-		"ok":      true,
-		"folder":  "Work",
-		"renamed": []any{[]any{"Work", "Jobs"}, []any{"Work/Reports", "Jobs/Reports"}},
-		"folders": []any{map[string]any{"name": "Jobs", "delimiter": "/"}},
-	}})
-
-	out, err := app.folderRename(map[string]any{"account_id": "acc", "folder_id": "Work", "name": "Jobs"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(writer.calls) != 1 {
-		t.Fatalf("sidecar calls = %d, want 1", len(writer.calls))
-	}
-	assertCall(t, writer.calls[0], "folders.rename", map[string]any{"account": "acc", "folder": "Work", "name": "Jobs"})
-
-	result, _ := out.(map[string]any)
-	if renamed, _ := result["renamed"].([]any); len(renamed) != 2 {
-		t.Fatalf("renamed = %#v, want the sidecar's subtree", result["renamed"])
-	}
-	folders, _ := result["folders"].([]Folder)
-	if len(folders) != 1 || folders[0].ID != "Jobs" {
-		t.Fatalf("folders = %#v, want the reshaped Jobs row", result["folders"])
-	}
-
-	app, writer = newMailHandlerTestApp(t)
-	if _, err := app.folderRename(map[string]any{"account_id": "acc", "folder_id": "Work", "name": " "}); err == nil {
-		t.Fatal("folderRename without a name succeeded, want an error")
-	}
-	if _, err := app.folderRename(map[string]any{"account_id": "unified", "folder_id": "Work", "name": "Jobs"}); err == nil {
-		t.Fatal("folderRename on the unified view succeeded, want an error")
-	}
-	if len(writer.calls) != 0 {
-		t.Fatalf("sidecar calls = %d, want the bad payloads refused locally", len(writer.calls))
-	}
-}
-
-func TestFolderDeleteReshapesFoldersAndRefusesBadTargets(t *testing.T) {
-	app, writer := newMailHandlerTestApp(t, sidecarResponsePlan{Result: map[string]any{
-		"ok":      true,
-		"folder":  "Work",
-		"deleted": float64(3),
-		"removed": []any{"Work/Reports", "Work"},
-		"folders": []any{map[string]any{"name": "INBOX", "delimiter": "/"}},
-	}})
-
-	out, err := app.folderDelete(map[string]any{"account_id": "acc", "folder_id": "Work"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(writer.calls) != 1 {
-		t.Fatalf("sidecar calls = %d, want 1", len(writer.calls))
-	}
-	assertCall(t, writer.calls[0], "folders.delete", map[string]any{"account": "acc", "folder": "Work"})
-
-	result, _ := out.(map[string]any)
-	if result["deleted"] != float64(3) {
-		t.Fatalf("deleted = %#v, want the sidecar's count", result["deleted"])
-	}
-	if removed, _ := result["removed"].([]any); len(removed) != 2 {
-		t.Fatalf("removed = %#v, want the sidecar's subtree", result["removed"])
-	}
-	// The remaining folders come back in bridge shape, with ids and roles filled in.
-	folders, _ := result["folders"].([]Folder)
-	if len(folders) != 1 || folders[0].ID != "INBOX" || folders[0].Role != "inbox" {
-		t.Fatalf("folders = %#v, want the reshaped INBOX row", result["folders"])
-	}
-
-	app, _ = newMailHandlerTestApp(t, sidecarResponsePlan{Result: map[string]any{
-		"ok":      false,
-		"warning": "one child was deleted before DELETE failed",
-		"removed": []any{"Work/Reports"},
-		"folders": []any{map[string]any{"name": "Work", "delimiter": "/"}},
-	}})
-	out, err = app.folderDelete(map[string]any{"account_id": "acc", "folder_id": "Work"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, _ = out.(map[string]any)
-	if result["ok"] != false || result["warning"] != "one child was deleted before DELETE failed" {
-		t.Fatalf("partial delete result = %#v", result)
-	}
-
-	app, writer = newMailHandlerTestApp(t)
-	if _, err := app.folderDelete(map[string]any{"account_id": "acc"}); err == nil {
-		t.Fatal("folderDelete without folder_id succeeded, want an error")
-	}
-	if _, err := app.folderDelete(map[string]any{"account_id": "unified", "folder_id": "Work"}); err == nil {
-		t.Fatal("folderDelete on the unified view succeeded, want an error")
-	}
-	if len(writer.calls) != 0 {
-		t.Fatalf("sidecar calls = %d, want the bad payloads refused locally", len(writer.calls))
-	}
-}
-
-func TestMailMovePassesBranchKeyThrough(t *testing.T) {
-	threadID := formatImapThreadID("acc", "INBOX", "k1#Todo")
-	app, writer := newMailHandlerTestApp(t,
-		sidecarResponsePlan{Result: map[string]any{"ok": true, "moved": float64(2)}},
-	)
-
-	out, err := app.mailMove(map[string]any{"thread_id": threadID, "target_folder_id": "Archive"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := out.(map[string]any)["moved"]; got != float64(2) {
-		t.Fatalf("moved = %v, want 2", got)
-	}
-	if len(writer.calls) != 1 {
-		t.Fatalf("sidecar calls = %#v, want one move", writer.calls)
-	}
-	assertCall(t, writer.calls[0], "messages.move", map[string]any{
-		"account":       "acc",
-		"folder":        "INBOX",
-		"target_folder": "Archive",
-		"thread_key":    "k1#Todo",
-	})
-}
-
-func TestMailDeleteWithExplicitMessageIDsUsesUIDsAndMovedLocation(t *testing.T) {
-	threadID := formatImapThreadID("acc", "INBOX", "k1#Todo")
-	app, writer := newMailHandlerTestApp(t, sidecarResponsePlan{Result: map[string]any{
-		"ok":      true,
-		"deleted": float64(2),
-		"trash":   "Trash",
-	}})
-
-	out, err := app.mailDelete(map[string]any{
-		"thread_id":   threadID,
-		"message_ids": []any{threadID + "#11", "12"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(writer.calls) != 1 {
-		t.Fatalf("sidecar calls = %#v, want one delete", writer.calls)
-	}
-	if writer.calls[0].Method != "messages.delete" {
-		t.Fatalf("method = %q, want messages.delete", writer.calls[0].Method)
-	}
-	if writer.calls[0].Params["account"] != "acc" || writer.calls[0].Params["folder"] != "INBOX" {
-		t.Fatalf("delete params = %#v", writer.calls[0].Params)
-	}
-	if got, want := uint32sFromRPCParam(t, writer.calls[0].Params["uids"]), []uint32{11, 12}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("delete uids = %#v, want %#v", got, want)
-	}
-
-	obj := out.(map[string]any)
-	if obj["thread_id"] != formatImapThreadID("acc", "Trash", "k1#Todo") {
-		t.Fatalf("thread_id = %v, want trash thread location", obj["thread_id"])
-	}
-}
-
-func TestMarkReadPassesBranchKeyThrough(t *testing.T) {
-	threadID := formatImapThreadID("acc", "INBOX", "k1#Todo")
-	app, writer := newMailHandlerTestApp(t,
-		sidecarResponsePlan{Result: map[string]any{"ok": true}},
-	)
-
-	if _, err := app.markRead(map[string]any{"thread_id": threadID}); err != nil {
-		t.Fatal(err)
-	}
-	if len(writer.calls) != 1 {
-		t.Fatalf("sidecar calls = %#v, want one markRead", writer.calls)
-	}
-	assertCall(t, writer.calls[0], "messages.markRead", map[string]any{
-		"account":    "acc",
-		"folder":     "INBOX",
-		"thread_key": "k1#Todo",
-		"seen":       true,
-	})
-}
-
-func TestMarkReadUsesExplicitMessageFolder(t *testing.T) {
-	threadID := formatImapThreadID("acc", "INBOX", "topic")
-	messageID := "acc#Sent#7"
-	app, writer := newMailHandlerTestApp(t, sidecarResponsePlan{Result: map[string]any{"ok": true}})
-
-	if _, err := app.markRead(map[string]any{
-		"thread_id": threadID, "folder": "Sent", "message_ids": []any{messageID},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	assertCall(t, writer.calls[0], "messages.markRead", map[string]any{
-		"account": "acc", "folder": "Sent", "uids": []any{float64(7)}, "seen": true,
-	})
-}
-
-func TestMarkStarredPassesBranchKeyThrough(t *testing.T) {
-	threadID := formatImapThreadID("acc", "INBOX", "k1#Todo")
-	app, writer := newMailHandlerTestApp(t,
-		sidecarResponsePlan{Result: map[string]any{"ok": true}},
-	)
-
-	if _, err := app.markStarred(map[string]any{"thread_id": threadID}); err != nil {
-		t.Fatal(err)
-	}
-	if len(writer.calls) != 1 {
-		t.Fatalf("sidecar calls = %#v, want one markStarred", writer.calls)
-	}
-	assertCall(t, writer.calls[0], "messages.markStarred", map[string]any{
-		"account":    "acc",
-		"folder":     "INBOX",
-		"thread_key": "k1#Todo",
-		"starred":    true,
-	})
-}
-
-func TestMarkStarredUsesExplicitMessageFolder(t *testing.T) {
-	threadID := formatImapThreadID("acc", "INBOX", "topic")
-	messageID := "acc#Sent#7"
-	app, writer := newMailHandlerTestApp(t, sidecarResponsePlan{Result: map[string]any{"ok": true}})
-
-	if _, err := app.markStarred(map[string]any{
-		"thread_id": threadID, "folder": "Sent", "message_ids": []any{messageID},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	assertCall(t, writer.calls[0], "messages.markStarred", map[string]any{
-		"account": "acc", "folder": "Sent", "uids": []any{float64(7)}, "starred": true,
-	})
-}
-
-func TestMailSendMapsPayloadToSidecarSend(t *testing.T) {
-	app, writer := newMailHandlerTestApp(t, sidecarResponsePlan{Result: map[string]any{"ok": true}})
-
-	out, err := app.mailSend(map[string]any{
-		"account_id":  "acc",
-		"to":          "bob@example.com",
-		"cc":          "copy@example.com",
-		"bcc":         "blind@example.com",
-		"subject":     "Hello",
-		"body":        "plain",
-		"html":        "<p>plain</p>",
-		"in_reply_to": "<parent@example.com>",
-		"references":  "<root@example.com>",
-		"reply_to":    "reply@example.com",
-		"from":        "Alice <alice@example.com>",
-		"message_id":  "<message@example.com>",
+	reply := map[string]any{"ok": true, "queued": false, "undelivered": []any{"blind@example.com"}}
+	app, writer := newMailHandlerTestApp(t, sidecarResponsePlan{Result: reply})
+	payload := map[string]any{
+		"account_id":   "acc",
+		"to":           "bob@example.com",
+		"bcc":          "blind@example.com",
+		"sent_preview": "preview-1",
 		"attachments": []any{
+			map[string]any{"filename": "report.pdf", "mime": "application/pdf", "key": key},
 			map[string]any{"filename": "note.txt", "mime": "text/plain", "data": "bm90ZQ=="},
 		},
-	})
+	}
+	out, err := app.mailSend(payload)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !out.(map[string]any)["ok"].(bool) {
-		t.Fatalf("send result = %#v", out)
+	if !reflect.DeepEqual(out, reply) {
+		t.Fatalf("result = %#v, want the core's", out)
 	}
 	if len(writer.calls) != 1 {
-		t.Fatalf("sidecar calls = %#v, want send", writer.calls)
+		t.Fatalf("sidecar calls = %#v, want one", writer.calls)
 	}
-	params := writer.calls[0].Params
-	if writer.calls[0].Method != "send" {
-		t.Fatalf("method = %q, want send", writer.calls[0].Method)
+	want := map[string]any{
+		"account_id":   "acc",
+		"to":           "bob@example.com",
+		"bcc":          "blind@example.com",
+		"sent_preview": "preview-1",
+		"attachments": []any{
+			map[string]any{"filename": "report.pdf", "mime": "application/pdf", "inline_id": "", "path": path},
+			map[string]any{"filename": "note.txt", "mime": "text/plain", "inline_id": "", "data": "bm90ZQ=="},
+		},
 	}
-	if params["account"] != "acc" || params["to"] != "bob@example.com" || params["message_id"] != "<message@example.com>" {
-		t.Fatalf("send params = %#v", params)
-	}
-	attachments, ok := params["attachments"].([]any)
-	if !ok || len(attachments) != 1 {
-		t.Fatalf("attachments = %#v, want one attachment", params["attachments"])
+	assertCall(t, writer.calls[0], "mail.send", want)
+	// The frontend's own payload is left as it was.
+	if _, ok := payload["attachments"].([]any)[0].(map[string]any)["path"]; ok {
+		t.Fatal("payload changed")
 	}
 }
 
@@ -547,128 +313,67 @@ func TestOpenAttachmentRefusesTraversalAndUnlistedTypes(t *testing.T) {
 	}
 }
 
-func TestMailMoveAcrossAccountsPassesDestinationAndExactSource(t *testing.T) {
-	for _, explicit := range []bool{false, true} {
-		t.Run(map[bool]string{false: "thread", true: "explicit-uids"}[explicit], func(t *testing.T) {
-			threadID := formatImapThreadID("acc", "INBOX", "k1#Todo")
-			app, writer := newMailHandlerTestApp(t, sidecarResponsePlan{Result: map[string]any{"ok": true, "moved": float64(2)}})
-			payload := map[string]any{"thread_id": threadID, "target_account_id": "other", "target_folder_id": "INBOX"}
-			if explicit {
-				payload["message_ids"] = []any{"11", "12"}
-			}
-			if _, err := app.mailMove(payload); err != nil {
-				t.Fatal(err)
-			}
-			if len(writer.calls) != 1 {
-				t.Fatalf("sidecar calls = %#v, want one cross-account move", writer.calls)
-			}
-			want := map[string]any{"account": "acc", "folder": "INBOX", "target_account": "other", "target_folder": "INBOX"}
-			if explicit {
-				want["uids"] = []any{float64(11), float64(12)}
-			} else {
-				want["thread_key"] = "k1#Todo"
-			}
-			assertCall(t, writer.calls[0], "messages.move", want)
-		})
-	}
-}
-
 // An encrypted send that reached To/Cc but not every Bcc succeeds (a retry
 // would deliver it twice) and names who didn't get it.
-func TestMailSendReportsUndeliveredCopies(t *testing.T) {
-	app, _ := newMailHandlerTestApp(t, sidecarResponsePlan{Result: map[string]any{
-		"ok":          true,
-		"undelivered": []any{"blind@example.com"},
-		"unconfirmed": []any{"maybe@example.com"},
-	}})
+// held says which draft or sent message holds key, if any.
+func held(key string) string {
+	composerFiles.mu.Lock()
+	defer composerFiles.mu.Unlock()
+	composerFiles.loadLocked()
+	for owner, files := range composerFiles.owners {
+		if _, ok := files[key]; ok {
+			return owner
+		}
+	}
+	return ""
+}
 
-	out, err := app.mailSend(map[string]any{"account_id": "acc", "to": "bob@example.com", "bcc": "blind@example.com, maybe@example.com"})
+// The core keeps the draft; the bridge claims the composer's files for it
+// (from its provisional id on), puts them in place, and lets them go once
+// the draft is discarded.
+func TestDraftsHoldTheirComposerFiles(t *testing.T) {
+	useTempComposerFiles(t)
+	key := stageText(t, "greenhouse plan")
+	path, err := mediaFilePath(key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, _ := out.(map[string]any)["undelivered"].([]string)
-	if len(got) != 1 || got[0] != "blind@example.com" {
-		t.Fatalf("send result = %#v, want blind@example.com undelivered", out)
-	}
-	unconfirmed, _ := out.(map[string]any)["unconfirmed"].([]string)
-	if len(unconfirmed) != 1 || unconfirmed[0] != "maybe@example.com" {
-		t.Fatalf("send result = %#v, want maybe@example.com unconfirmed", out)
-	}
-}
+	attachment := map[string]any{"filename": "note.txt", "mime": "text/plain", "key": key}
 
-// Archive is one core call: the core decides what archiving means where the
-// thread is viewed (mail_model::archive_plan), and its reply goes back as is.
-func TestMailArchiveAsksTheCoreWithTheThreadKey(t *testing.T) {
-	threadID := formatImapThreadID("acc", "[Gmail]/All Mail", "<root@example.com>")
-	reply := map[string]any{"ok": true, "moved": float64(0), "already_archived": true, "thread_id": threadID}
-	app, writer := newMailHandlerTestApp(t, sidecarResponsePlan{Result: reply})
-
-	out, err := app.mailArchive(map[string]any{"thread_id": threadID})
-	if err != nil {
-		t.Fatal(err)
+	// Saved while the core is down: the provisional draft holds the file.
+	offline := &App{}
+	if _, err := offline.InvokeContext(context.Background(), "mail.saveDraft", map[string]any{
+		"account_id": "grace@example.org", "draft_id": "draft-6", "attachments": []any{attachment},
+	}); err == nil {
+		t.Fatal("saved without the core")
 	}
-	assertCall(t, writer.calls[0], "messages.archive", map[string]any{
-		"account":    "acc",
-		"folder":     "[Gmail]/All Mail",
-		"thread_key": "<root@example.com>",
-	})
-	if len(writer.calls) != 1 {
-		t.Fatalf("sidecar calls = %#v, want one messages.archive", writer.calls)
+	if owner := held(key); owner != "draft-6" {
+		t.Fatalf("held by %q, want draft-6", owner)
 	}
-	if result := out.(map[string]any); result["already_archived"] != true || result["thread_id"] != threadID {
-		t.Fatalf("archive result = %#v, want the core's reply", result)
-	}
-}
 
-func TestMailArchiveAsksTheCoreWithTheUID(t *testing.T) {
-	app, writer := newMailHandlerTestApp(t, sidecarResponsePlan{Result: map[string]any{"ok": true}})
-
-	if _, err := app.mailArchive(map[string]any{"thread_id": "acc#INBOX#7"}); err != nil {
-		t.Fatal(err)
-	}
-	assertCall(t, writer.calls[0], "messages.archive", map[string]any{
-		"account": "acc",
-		"folder":  "INBOX",
-		"uid":     float64(7),
-	})
-}
-
-// A feed folder is renamed or deleted in the core, and the folders it returns
-// are already in bridge shape: the RSS Inbox keeps its "inbox" id.
-func TestFeedFolderRenameAndDeletePassTheCoreResultThrough(t *testing.T) {
-	folders := []any{map[string]any{"id": "inbox", "name": "Inbox", "role": "inbox"}}
 	app, writer := newMailHandlerTestApp(t,
-		sidecarResponsePlan{Result: map[string]any{"ok": true, "renamed": []any{[]any{"Work", "Jobs"}}, "folders": folders}},
-		sidecarResponsePlan{Result: map[string]any{"ok": true, "removed": []any{"Jobs"}, "folders": folders}},
+		sidecarResponsePlan{Result: map[string]any{"ok": true}},
+		sidecarResponsePlan{Result: map[string]any{"ok": true, "deleted": 1, "permanent": true}},
 	)
-	out, err := app.folderRename(map[string]any{"account_id": "rss-feeds", "folder_id": "Work", "name": "Jobs"})
-	if err != nil {
+	if _, err := app.mailSaveDraft(map[string]any{
+		"account_id": "grace@example.org", "draft_id": "draft-7", "previous_draft_id": "draft-6",
+		"attachments": []any{attachment},
+	}); err != nil {
 		t.Fatal(err)
 	}
-	assertCall(t, writer.calls[0], "folders.rename", map[string]any{"account": "rss-feeds", "folder": "Work", "name": "Jobs"})
-	result, _ := out.(map[string]any)
-	listed, _ := result["folders"].([]any)
-	if first, _ := listed[0].(map[string]any); first["id"] != "inbox" {
-		t.Fatalf("folders = %#v, want the core's own", result["folders"])
+	assertCall(t, writer.calls[0], "mail.saveDraft", map[string]any{
+		"account_id": "grace@example.org", "draft_id": "draft-7", "previous_draft_id": "draft-6",
+		"attachments": []any{map[string]any{"filename": "note.txt", "mime": "text/plain", "inline_id": "", "path": path}},
+	})
+	if owner := held(key); owner != "draft-7" {
+		t.Fatalf("held by %q, want draft-7", owner)
 	}
-	if _, err := app.folderDelete(map[string]any{"account_id": "rss-feeds", "folder_id": "Jobs"}); err != nil {
-		t.Fatal(err)
-	}
-	assertCall(t, writer.calls[1], "folders.delete", map[string]any{"account": "rss-feeds", "folder": "Jobs"})
-}
 
-// A feed folder is made in the core, which returns it already in bridge shape.
-func TestFeedFolderCreatePassesTheCoreResultThrough(t *testing.T) {
-	created := map[string]any{"id": "News", "name": "News", "role": "folder", "account_id": "rss-feeds"}
-	app, writer := newMailHandlerTestApp(t, sidecarResponsePlan{Result: map[string]any{"folders": []any{created}}})
-	out, err := app.folderCreate(map[string]any{"account_id": "rss-feeds", "name": "News"})
-	if err != nil {
+	if _, err := app.mailDiscardDraft(map[string]any{"account_id": "grace@example.org", "draft_id": "draft-7"}); err != nil {
 		t.Fatal(err)
 	}
-	assertCall(t, writer.calls[0], "folders.create", map[string]any{"account": "rss-feeds", "name": "News"})
-	result, _ := out.(map[string]any)
-	listed, _ := result["folders"].([]any)
-	if len(listed) != 1 || listed[0].(map[string]any)["id"] != "News" {
-		t.Fatalf("folders = %#v, want the core's own", result["folders"])
+	assertCall(t, writer.calls[1], "mail.discardDraft", map[string]any{"account_id": "grace@example.org", "draft_id": "draft-7"})
+	if owner := held(key); owner != "" {
+		t.Fatalf("still held by %q", owner)
 	}
 }

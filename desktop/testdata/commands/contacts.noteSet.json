@@ -1,0 +1,44 @@
+{
+  "cases": [
+    {
+      "name": "a note",
+      "params": {
+        "key": "contact_note:linus@example.net",
+        "value": "Lends us the ladder"
+      },
+      "result": {
+        "ok": true
+      },
+      "state": {
+        "contact_note:ada@example.com": "Shares seedlings in spring",
+        "contact_note:linus@example.net": "Lends us the ladder"
+      }
+    },
+    {
+      "name": "an emptied note",
+      "params": {
+        "key": "contact_note:ada@example.com",
+        "value": ""
+      },
+      "result": {
+        "ok": true
+      },
+      "state": {
+        "contact_note:ada@example.com": ""
+      }
+    },
+    {
+      "error": "not a contact note: theme_id",
+      "name": "a key that is not a note",
+      "params": {
+        "key": "theme_id",
+        "value": "dusk"
+      },
+      "result": null,
+      "state": {
+        "contact_note:ada@example.com": "Shares seedlings in spring"
+      }
+    }
+  ],
+  "command": "contacts.noteSet"
+}

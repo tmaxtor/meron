@@ -165,6 +165,9 @@ pub struct Engine {
     /// Hears the account and folder when rules changed mail with no sync around
     /// to say so. Set once by the host, which knows how to tell its clients.
     pub rule_progress: std::sync::OnceLock<Arc<dyn Fn(&str, &str) + Send + Sync>>,
+    /// Whether syncs warm message bodies in the background. A multi-user
+    /// server's worker keeps headers only and fetches a body when it is opened.
+    pub prefetch_bodies: std::sync::atomic::AtomicBool,
     /// Receives sync.applied once the local caches have been refreshed.
     pub sync_applied: std::sync::OnceLock<crate::sync::AppliedCallback>,
     pub sync_service: std::sync::OnceLock<crate::sync::SyncService>,
@@ -264,6 +267,10 @@ pub trait EngineHost: Send + Sync {
     fn media_root(&self) -> std::path::PathBuf {
         crate::parse::media_root()
     }
+    /// Whether there are local folders, without opening (or creating) them.
+    fn has_local_folders(&self, main: &Engine) -> anyhow::Result<bool> {
+        store::has_local_account(&main.db.lock().unwrap())
+    }
     /// The desktop archive used by manual and rule-driven local transfers.
     fn local_archive(&self, _main: &Engine) -> anyhow::Result<Arc<Engine>> {
         anyhow::bail!("Local folders are unavailable on this device")
@@ -335,6 +342,21 @@ pub fn needs_reconnect_event(
             serde_json::json!({ "account": account }),
         )
     })
+}
+
+/// Run `work` on the store behind `db` from async code: on the blocking pool,
+/// so neither SQLite nor a wait for its mutex holds up a runtime worker.
+pub async fn run_db<T: Send + 'static>(
+    db: &Arc<std::sync::Mutex<rusqlite::Connection>>,
+    operation: &'static str,
+    work: impl FnOnce(&mut rusqlite::Connection) -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    let db = db.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut guard = crate::log::timed_db_lock(&db, operation);
+        work(&mut guard)
+    })
+    .await?
 }
 
 pub fn creds_have_required_secret(creds: &imap::Creds) -> bool {
@@ -530,6 +552,7 @@ impl Engine {
             rule_workers: std::sync::Mutex::new(Default::default()),
             rule_forwards: std::sync::Mutex::new(HashMap::new()),
             rule_progress: std::sync::OnceLock::new(),
+            prefetch_bodies: std::sync::atomic::AtomicBool::new(true),
             sync_applied: std::sync::OnceLock::new(),
             sync_service: std::sync::OnceLock::new(),
             archive_transfers: ArchiveTransfers::default(),

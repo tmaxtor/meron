@@ -14,7 +14,6 @@ mod oauth;
 mod openpgp;
 pub(crate) mod scheduled;
 pub(crate) mod sync;
-mod tasks;
 mod watch;
 
 use serde_json::Value;
@@ -25,7 +24,6 @@ use meron_core::engine::Engine;
 use meron_core::protocol::{Request, ping_response};
 
 use crate::Writer;
-use crate::sidecar::prefs;
 
 pub(crate) async fn dispatch(
     engine: &Arc<Engine>,
@@ -34,9 +32,11 @@ pub(crate) async fn dispatch(
 ) -> anyhow::Result<Value> {
     let p = &req.params;
     if crate::sidecar::local::handles(req) {
-        return crate::sidecar::local::dispatch(engine, req, out)
-            .await
-            .map(|result| typed_result(req, result));
+        return crate::sidecar::local::dispatch(engine, req, out).await;
+    }
+    let host = CommandHost::new(engine, out);
+    if meron_core::commands::handles(&req.method) {
+        return meron_core::commands::dispatch(engine, &host, &req.method, p).await;
     }
     match req.method.as_str() {
         m if m.starts_with("sync.") => sync::dispatch(engine, req).await,
@@ -74,13 +74,6 @@ pub(crate) async fn dispatch(
         }
         "search.parse" | "search.build" => meron_core::search_query::handle_request(&req.method, p)
             .ok_or_else(|| anyhow::anyhow!("bad {} request", req.method)),
-        "avatar.resolve" => {
-            let params = p.clone();
-            let image =
-                tokio::task::spawn_blocking(move || meron_core::avatar::resolve_desktop(&params))
-                    .await?;
-            Ok(serde_json::to_value(image)?)
-        }
 
         // Fetch the in-app changelog from the GitHub releases atom feed. The
         // network call runs on the blocking pool.
@@ -93,8 +86,6 @@ pub(crate) async fn dispatch(
             let releases = tokio::task::spawn_blocking(move || changelog::fetch(variant)).await??;
             Ok(releases)
         }
-
-        "app.prefsGet" | "app.prefsSet" => prefs::dispatch(engine, req, out).await,
 
         "translate.tokenGet" => {
             let token = tokio::task::spawn_blocking(meron_core::secrets::load_meronpan_token)
@@ -148,8 +139,7 @@ pub(crate) async fn dispatch(
             Ok(result)
         }
 
-        "account.list"
-        | "account.connect"
+        "account.connect"
         | "account.probeCert"
         | "account.remove"
         | "account.setImages"
@@ -173,38 +163,12 @@ pub(crate) async fn dispatch(
         | "account.setRSSRetention"
         | "account.reorder" => accounts::dispatch(engine, req, out).await,
 
-        "account.addRss" | "feed.add" | "feed.remove" | "feed.move" | "feed.rename"
-        | "feed.settings" | "feed.setFolder" | "rss.exportOpml" | "rss.importOpml"
-        | "rss.thread" | "rss.markRead" | "rss.markAllRead" | "rss.markStarred" => {
-            feeds::dispatch(engine, req, out).await
+        "account.addRss" | "rss.exportOpml" | "rss.importOpml" | "rss.thread" | "rss.markRead"
+        | "rss.markAllRead" | "rss.markStarred" => feeds::dispatch(engine, req, out).await,
+
+        "calendar.previewImport" | "calendar.importIcs" | "calendar.exportIcs" => {
+            calendar::dispatch(engine, req, out).await
         }
-
-        "tasks.lists"
-        | "tasks.listCreate"
-        | "tasks.listRename"
-        | "tasks.listDelete"
-        | "tasks.listReorder"
-        | "tasks.items"
-        | "tasks.create"
-        | "tasks.update"
-        | "tasks.setDone"
-        | "tasks.delete"
-        | "tasks.reorder"
-        | "tasks.clearCompleted"
-        | "tasks.restore"
-        | "tasks.forThread" => tasks::dispatch(engine, req, out).await,
-
-        "calendar.events"
-        | "calendar.get"
-        | "calendar.create"
-        | "calendar.update"
-        | "calendar.delete"
-        | "calendar.restore"
-        | "calendar.previewImport"
-        | "calendar.importIcs"
-        | "calendar.exportIcs"
-        | "invite.removeFromCalendar"
-        | "invite.addToCalendar" => calendar::dispatch(engine, req, out).await,
 
         "folders.list"
         | "folders.create"
@@ -213,35 +177,23 @@ pub(crate) async fn dispatch(
         | "folders.setNotify"
         | "messages.emptyFolder" => folders::dispatch(engine, req, out).await,
 
-        "messages.unifiedRecent" | "messages.recent" | "contacts.threads" => {
-            messages::dispatch(engine, req, out)
-                .await
-                .map(|result| typed_result(req, result))
-        }
+        // The shared thread lists under the core's own parameter names.
+        "messages.recent" => meron_core::commands::recent(engine, &host, p).await,
+        "messages.unifiedRecent" => meron_core::commands::unified_recent(engine, &host, p).await,
         "starred.items"
         | "messages.stillUnread"
         | "identity.allocate"
-        | "contacts.suggest"
         | "messages.sync"
         | "messages.read"
         | "messages.thread"
         | "messages.threadHeaders" => messages::dispatch(engine, req, out).await,
 
         "send"
-        | "invite.respond"
         | "save_draft"
         | "discard_draft"
         | "messages.saveRaw"
         | "messages.exportUids"
         | "messages.saveRawBatch" => compose::dispatch(engine, req, out).await,
-
-        "scheduled.create"
-        | "scheduled.list"
-        | "scheduled.reschedule"
-        | "scheduled.sendNow"
-        | "scheduled.cancel"
-        | "scheduled.read"
-        | "scheduled.dismiss" => scheduled::dispatch(engine, req, out).await,
 
         "messages.markRead"
         | "messages.markStarred"
@@ -266,16 +218,142 @@ pub(crate) async fn dispatch(
     }
 }
 
-/// A result as the generated protocol types describe it, for the commands
-/// that have one.
-fn typed_result(req: &Request, result: Value) -> Value {
-    match req.method.as_str() {
-        "messages.unifiedRecent" | "messages.recent" | "contacts.threads" => {
-            meron_core::thread_list::typed_page(result)
+/// The sidecar's side of the shared frontend commands: refreshes report
+/// through its events.
+pub(crate) struct CommandHost {
+    engine: Arc<Engine>,
+    out: Writer,
+}
+
+impl CommandHost {
+    pub(crate) fn new(engine: &Arc<Engine>, out: &Writer) -> Self {
+        Self {
+            engine: engine.clone(),
+            out: out.clone(),
         }
-        _ => result,
     }
 }
+
+impl meron_core::commands::CommandHost for CommandHost {
+    fn refresh_folders(&self, account: &str) {
+        crate::sidecar::spawn::spawn_folder_sync(
+            self.engine.clone(),
+            self.out.clone(),
+            account.to_string(),
+        );
+    }
+    fn refresh_messages(&self, account: &str, folder: &str, limit: u32) {
+        crate::sidecar::spawn::spawn_message_sync(
+            self.engine.clone(),
+            self.out.clone(),
+            account.to_string(),
+            folder.to_string(),
+            limit,
+        );
+    }
+    fn refresh_feeds(&self, account: &str) {
+        crate::sidecar::spawn::spawn_rss_sync(
+            self.engine.clone(),
+            self.out.clone(),
+            account.to_string(),
+        );
+    }
+    fn fill_thread_gaps(&self, account: &str, thread_key: &str) {
+        crate::sidecar::spawn::maybe_spawn_fill_thread_gaps(
+            &self.engine,
+            &self.out,
+            account,
+            thread_key,
+        );
+    }
+    fn sent(&self, account: String, raw: Vec<u8>) {
+        compose::finish_sent(&self.engine, &self.out, account, raw);
+    }
+    fn outbox_changed(&self) {
+        let out = self.out.clone();
+        tokio::spawn(
+            async move { crate::emit(&out, "scheduled.changed", serde_json::json!({})).await },
+        );
+    }
+    fn tasks_changed(&self, command: &str) {
+        let out = self.out.clone();
+        let detail = serde_json::json!({ "method": command });
+        tokio::spawn(async move { crate::emit(&out, "tasks.changed", detail).await });
+    }
+    fn sync_calendars(&self, calendars: Option<Vec<String>>) {
+        match calendars {
+            Some(calendars) => caldav::spawn_sync_for_calendars(
+                &self.engine,
+                &self.out,
+                &calendars.iter().map(String::as_str).collect::<Vec<_>>(),
+            ),
+            None => caldav::spawn_sync(self.engine.clone(), self.out.clone(), None),
+        }
+    }
+    fn sync_google_tasks(&self) {
+        google_tasks::spawn_sync(self.engine.clone(), self.out.clone());
+    }
+    fn calendar_changed(&self, command: &str) {
+        let out = self.out.clone();
+        let detail = serde_json::json!({ "method": command });
+        tokio::spawn(async move { crate::emit(&out, "calendar.changed", detail).await });
+    }
+    fn serves_many_frontends(&self) -> bool {
+        crate::sidecar::worker::enabled()
+    }
+    fn folder_notify_changed(&self, account: &str, folder: &str, enabled: bool) {
+        use crate::sidecar::idle::{start_notify_folder_watches, stop_idle_watch, view_watches};
+        // INBOX is always watched, whatever the flag says; a folder a view
+        // (a kanban column showing it) still wants stays watched too.
+        if !enabled && !folder.eq_ignore_ascii_case("INBOX") && !view_watches(account, folder) {
+            stop_idle_watch(&self.engine, account, folder);
+        }
+        // The first few opted in are watched over IDLE and the rest polled
+        // (`store::notify_folder_plan`); a change may move one between them.
+        if !self.engine.is_paused(account) {
+            start_notify_folder_watches(&self.engine, &self.out, account);
+        }
+    }
+    fn folders_gone(&self, account: &str, folders: &[String]) {
+        use crate::sidecar::idle::{set_view_watch, start_notify_folder_watches, stop_idle_watch};
+        // A watcher would only fail to SELECT a folder that is gone and
+        // reconnect forever.
+        for folder in folders {
+            set_view_watch(account, folder, false);
+            stop_idle_watch(&self.engine, account, folder);
+        }
+        // One opted in may have freed a live slot.
+        if !folders.is_empty() && !self.engine.is_paused(account) {
+            start_notify_folder_watches(&self.engine, &self.out, account);
+        }
+    }
+    fn reads_local_files(&self) -> bool {
+        // A worker's requests come from a browser through the gateway; the
+        // desktop's from its own bridge, which resolves the composer's files.
+        !crate::sidecar::worker::enabled()
+    }
+    fn thread_bodies_fetched(&self, account: &str) -> meron_core::thread_read::BodiesFetchedHook {
+        // The desktop frontend already answers `mail.synced` by re-reading the
+        // open thread.
+        let out = self.out.clone();
+        let account = account.to_string();
+        Box::new(move || {
+            let out = out.clone();
+            let account = account.clone();
+            tokio::spawn(async move {
+                crate::emit(
+                    &out,
+                    "mail.synced",
+                    serde_json::json!({ "account": account, "folder": "inbox", "synced": 0 }),
+                )
+                .await;
+            });
+        })
+    }
+}
+
+#[cfg(test)]
+mod contract_tests;
 
 #[cfg(test)]
 mod contention_tests {

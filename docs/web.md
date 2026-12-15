@@ -1,15 +1,11 @@
 # Web version
 
-The web version serves Meron to web browsers from a server, as hosted webmail
-for many people, like Roundcube. Everyone signs in and gets their own accounts
-and mail, kept apart from everyone else's.
+The web version serves Meron to your browser from a server you run for
+yourself, behind one password.
 
-**It's not ready for that yet.** What exists today serves a single person,
-behind one password. The work towards hosting is tracked in
-[#252](https://github.com/nonbili/meron/issues/252): one core per person,
-sign-in with Google and Microsoft for a hosted address, and a deployment guide.
-
-The rest of this page is for trying the current preview and working on it.
+Hosting Meron as webmail for many people is the job of
+[`server/`](../server/README.md), which is experimental. Both are tracked in
+[#252](https://github.com/nonbili/meron/issues/252).
 
 ## Build it
 
@@ -67,6 +63,23 @@ MERON_WEB_ORIGINS=https://mail.example.com web/build/bin/meron-web
 
 Several addresses can be given, separated by commas.
 
+## Run it as a public demo
+
+Started with `MERON_WEB_DEMO_PASSWORD` set, it serves a demo that everyone
+shares:
+
+```sh
+MERON_WEB_DEMO_PASSWORD=try-meron-demo web/build/bin/meron-web
+```
+
+That password, at least 12 characters, replaces the one set with
+`--set-password`. The sign-in page shows it, and every start signs everyone
+out. Accounts stay as the host set them up: nobody can add, remove or sign in
+again to a mail, calendar or address book account, or restore a backup.
+
+The demo at https://demo.meron.im runs this way, with its mail server, its
+accounts and their mail: see [Meron Lab](https://github.com/nonbili/meron-lab/tree/main/demo).
+
 ## What's different from the desktop app
 
 - **Notifications.** New mail and reminders show as browser notifications,
@@ -76,8 +89,7 @@ Several addresses can be given, separated by commas.
 - **Signing in with Google or Microsoft.** After signing in, the browser goes
   to an address starting with `http://127.0.0.1`, which it can't open unless it
   runs on the server itself. Meron asks for that address to be pasted from the
-  address bar. A hosted version will need its own sign-in setup with Google and
-  Microsoft instead (#252).
+  address bar.
 - **Files.** Where the desktop app opens a file dialog, the browser shows its
   file chooser or downloads the file instead. Choosing a folder, for syncing
   between devices, isn't available.

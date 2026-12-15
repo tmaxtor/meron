@@ -1,0 +1,120 @@
+{
+  "cases": [
+    {
+      "error": "offline",
+      "name": "a feed, filed, that can't be reached",
+      "params": {
+        "account_id": "rss-news",
+        "feed_url": "http://127.0.0.1:1/orchard",
+        "folder": "Outdoors",
+        "settings": {
+          "title_blocklist": "sale"
+        }
+      },
+      "result": null,
+      "state": {
+        "feeds": [
+          [
+            "feed-garden",
+            "rss-news",
+            "Garden Notes",
+            "Outdoors",
+            "{\"title_blocklist\":\"sale\"}"
+          ]
+        ],
+        "folders": [
+          [
+            "rss-news",
+            "[\"Outdoors\"]"
+          ],
+          [
+            "rss-reading",
+            "[\"Essays\"]"
+          ]
+        ],
+        "items": [
+          [
+            "rss-news",
+            "feed-garden",
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "error": "account ada@example.com is not RSS (engine=mail)",
+      "name": "an account that is not a feed's",
+      "params": {
+        "account_id": "ada@example.com",
+        "feed_url": "http://127.0.0.1:1/orchard"
+      },
+      "result": null,
+      "state": {
+        "feeds": [
+          [
+            "feed-garden",
+            "rss-news",
+            "Garden Notes",
+            "Outdoors",
+            "{\"title_blocklist\":\"sale\"}"
+          ]
+        ],
+        "folders": [
+          [
+            "rss-news",
+            "[\"Outdoors\"]"
+          ],
+          [
+            "rss-reading",
+            "[\"Essays\"]"
+          ]
+        ],
+        "items": [
+          [
+            "rss-news",
+            "feed-garden",
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "error": "unknown account: rss-gone",
+      "name": "an unknown account",
+      "params": {
+        "account_id": "rss-gone",
+        "feed_url": "http://127.0.0.1:1/orchard"
+      },
+      "result": null,
+      "state": {
+        "feeds": [
+          [
+            "feed-garden",
+            "rss-news",
+            "Garden Notes",
+            "Outdoors",
+            "{\"title_blocklist\":\"sale\"}"
+          ]
+        ],
+        "folders": [
+          [
+            "rss-news",
+            "[\"Outdoors\"]"
+          ],
+          [
+            "rss-reading",
+            "[\"Essays\"]"
+          ]
+        ],
+        "items": [
+          [
+            "rss-news",
+            "feed-garden",
+            1
+          ]
+        ]
+      }
+    }
+  ],
+  "command": "rss.addFeed"
+}

@@ -1,0 +1,120 @@
+{
+  "cases": [
+    {
+      "name": "a name on one line",
+      "params": {
+        "thread_id": "rss-news#rss#feed-garden",
+        "title": "  Kitchen\n Garden "
+      },
+      "result": {
+        "ok": true,
+        "title": "Kitchen Garden"
+      },
+      "state": {
+        "feeds": [
+          [
+            "feed-garden",
+            "rss-news",
+            "Kitchen Garden",
+            "Outdoors",
+            "{\"title_blocklist\":\"sale\"}"
+          ]
+        ],
+        "folders": [
+          [
+            "rss-news",
+            "[\"Outdoors\"]"
+          ],
+          [
+            "rss-reading",
+            "[\"Essays\"]"
+          ]
+        ],
+        "items": [
+          [
+            "rss-news",
+            "feed-garden",
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "name": "the feed's own name back",
+      "params": {
+        "thread_id": "rss-news#rss#feed-garden",
+        "title": ""
+      },
+      "result": {
+        "ok": true,
+        "title": "Garden Notes"
+      },
+      "state": {
+        "feeds": [
+          [
+            "feed-garden",
+            "rss-news",
+            "Garden Notes",
+            "Outdoors",
+            "{\"title_blocklist\":\"sale\"}"
+          ]
+        ],
+        "folders": [
+          [
+            "rss-news",
+            "[\"Outdoors\"]"
+          ],
+          [
+            "rss-reading",
+            "[\"Essays\"]"
+          ]
+        ],
+        "items": [
+          [
+            "rss-news",
+            "feed-garden",
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "error": "unknown feed: rss-news#rss#feed-gone",
+      "name": "an unknown feed",
+      "params": {
+        "thread_id": "rss-news#rss#feed-gone",
+        "title": "Orchard"
+      },
+      "result": null,
+      "state": {
+        "feeds": [
+          [
+            "feed-garden",
+            "rss-news",
+            "Garden Notes",
+            "Outdoors",
+            "{\"title_blocklist\":\"sale\"}"
+          ]
+        ],
+        "folders": [
+          [
+            "rss-news",
+            "[\"Outdoors\"]"
+          ],
+          [
+            "rss-reading",
+            "[\"Essays\"]"
+          ]
+        ],
+        "items": [
+          [
+            "rss-news",
+            "feed-garden",
+            1
+          ]
+        ]
+      }
+    }
+  ],
+  "command": "rss.renameFeed"
+}

@@ -4,7 +4,7 @@ import { useTranslation } from '../../lib/i18n'
 import { formatThreadDate } from '../../lib/date'
 import { errorMessage } from '../../lib/errors'
 import { isGoogleMailbox } from '../../lib/googleMailbox'
-import { accounts$ } from '../../states/accounts'
+import { accounts$, accountsLocked } from '../../states/accounts'
 import { settings$ } from '../../states/settings'
 import {
   SYNC_INTERVALS,
@@ -40,6 +40,7 @@ import { CalendarPickerDialog } from './CalendarPickerDialog'
 import { CalendarColorEditor } from '../calendar/CalendarColorEditor'
 import { PlainHttpWarning } from '../field/PlainHttpWarning'
 import { GoogleTasksSwitch, OrphanGoogleTasksAccounts, useGoogleTasks, type GoogleTasks } from './GoogleTasksAccounts'
+import { Form } from '../field/Form'
 
 type CalendarFormValues = { server?: string; email: string }
 
@@ -61,6 +62,7 @@ export function CalendarAccountsPanel() {
   // still lists the account but no longer holds the panel.
   const googleAttempt = useRef(0)
   const googleConfigured = !!useValue(ui$.system)?.gmail_oauth_configured
+  const locked = useValue(accountsLocked)
   const activeMailboxId = useValue(ui$.selectedAccount)
   const mailboxes = useValue(accounts$).filter(
     (account) =>
@@ -145,7 +147,7 @@ export function CalendarAccountsPanel() {
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <p className="max-w-lg text-xs text-secondary">{t('settings.calendars.intro')}</p>
-        {!adding && googleEmail === null && (
+        {!adding && googleEmail === null && !locked && (
           <div className="flex flex-wrap gap-2">
             {/* A Google account needs no mailbox here: sign in to add its
                 calendars, then switch on its tasks in the card. */}
@@ -164,7 +166,7 @@ export function CalendarAccountsPanel() {
         <SettingsGroup title={t('accounts.oauth.signInWith', { provider: 'Google' })}>
           {/* The address comes first so the sign-in can keep the access its
               other services (Contacts, Tasks) already have. */}
-          <form
+          <Form
             className="flex flex-wrap items-center gap-2 p-3.5"
             onSubmit={(event) => {
               event.preventDefault()
@@ -191,7 +193,7 @@ export function CalendarAccountsPanel() {
             <Button type="submit" size="sm" disabled={busy || !googleEmail.trim()}>
               {t('accounts.oauth.signInWith', { provider: 'Google' })}
             </Button>
-          </form>
+          </Form>
         </SettingsGroup>
       )}
       {connectingGoogle && (
@@ -204,9 +206,9 @@ export function CalendarAccountsPanel() {
           </Button>
         </div>
       )}
-      {mailbox && !adding && (
+      {mailbox && !adding && !locked && (
         <SettingsGroup title={t('settings.calendars.findForMailbox')}>
-          <form
+          <Form
             className="flex flex-wrap items-center gap-2 p-3.5"
             onSubmit={(event) => {
               event.preventDefault()
@@ -233,7 +235,7 @@ export function CalendarAccountsPanel() {
                   ? t('settings.calendars.connecting')
                   : t(googleAccount ? 'settings.calendars.choose' : 'settings.calendars.find')}
             </Button>
-          </form>
+          </Form>
         </SettingsGroup>
       )}
       {adding && (
@@ -272,6 +274,7 @@ export function CalendarAccountsPanel() {
               connectingGoogle={busy}
               googleTasks={googleTasks}
               googleConfigured={googleConfigured}
+              locked={locked}
             />
           ))}
         </div>
@@ -347,7 +350,7 @@ export function CalendarAccountForm({
   }
 
   return (
-    <form
+    <Form
       className={optional ? 'mt-4 flex flex-col gap-3' : 'flex flex-col gap-3 p-3.5'}
       onSubmit={(event) => {
         event.preventDefault()
@@ -416,7 +419,7 @@ export function CalendarAccountForm({
           {busy ? t('settings.calendars.connecting') : t('settings.calendars.connect')}
         </Button>
       </div>
-    </form>
+    </Form>
   )
 }
 
@@ -427,6 +430,7 @@ function AccountCard({
   connectingGoogle,
   googleTasks,
   googleConfigured,
+  locked,
 }: {
   account: CalendarAccount
   newlyAdded: boolean
@@ -434,6 +438,8 @@ function AccountCard({
   connectingGoogle: boolean
   googleTasks: GoogleTasks
   googleConfigured: boolean
+  /** In a shared demo: kept signed in, and kept. */
+  locked: boolean
 }) {
   const { t } = useTranslation()
   const id = useId()
@@ -588,7 +594,7 @@ function AccountCard({
           />
         </div>
         {password !== null && (
-          <form
+          <Form
             className="flex flex-col gap-2 border-t border-border/40 px-3.5 py-2.5"
             onSubmit={(event) => {
               event.preventDefault()
@@ -613,13 +619,13 @@ function AccountCard({
               </Button>
             </div>
             {passwordError && <p className="text-xs text-rose-500 select-text">{passwordError}</p>}
-          </form>
+          </Form>
         )}
         <div className="flex flex-wrap items-center gap-1.5 border-t border-border/40 bg-hover/40 px-3.5 py-2">
           <Button variant="secondary" size="sm" leftIcon={RefreshCw} disabled={syncing} onClick={() => void sync()}>
             {t('settings.calendars.syncNow')}
           </Button>
-          {account.google ? (
+          {locked ? null : account.google ? (
             onReconnect && (
               <Button variant="ghost" size="sm" leftIcon={KeyRound} disabled={connectingGoogle} onClick={onReconnect}>
                 {t('accounts.actions.reconnectAccount')}
@@ -630,15 +636,17 @@ function AccountCard({
               {t('settings.calendars.updatePassword')}
             </Button>
           )}
-          <Button
-            variant="ghost"
-            size="sm"
-            leftIcon={Trash2}
-            className="ms-auto text-rose-600 hover:text-rose-600 dark:text-rose-400"
-            onClick={() => void removeCalendarAccount(account)}
-          >
-            {t('settings.calendars.remove')}
-          </Button>
+          {!locked && (
+            <Button
+              variant="ghost"
+              size="sm"
+              leftIcon={Trash2}
+              className="ms-auto text-rose-600 hover:text-rose-600 dark:text-rose-400"
+              onClick={() => void removeCalendarAccount(account)}
+            >
+              {t('settings.calendars.remove')}
+            </Button>
+          )}
         </div>
       </div>
     </section>
@@ -718,7 +726,7 @@ function CalendarEditor({ calendar, onDone }: { calendar: CalendarAccountCalenda
   const [name, setName] = useState(calendar.name)
   const [error, setError] = useState('')
   return (
-    <form
+    <Form
       className="flex flex-col gap-2.5 px-2 pb-2.5 pt-1"
       onSubmit={(event) => {
         event.preventDefault()
@@ -749,7 +757,7 @@ function CalendarEditor({ calendar, onDone }: { calendar: CalendarAccountCalenda
           {t('settings.calendars.deleteCalendar')}
         </Button>
       </div>
-    </form>
+    </Form>
   )
 }
 
@@ -780,7 +788,7 @@ function NewCalendar({ accountId }: { accountId: string }) {
     setError('')
   }
   return (
-    <form
+    <Form
       className="flex flex-col gap-2.5 px-2 pb-2.5 pt-1"
       onSubmit={(event) => {
         event.preventDefault()
@@ -810,6 +818,6 @@ function NewCalendar({ accountId }: { accountId: string }) {
           {t('settings.calendars.create')}
         </Button>
       </div>
-    </form>
+    </Form>
   )
 }

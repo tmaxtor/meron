@@ -1,0 +1,105 @@
+{
+  "cases": [
+    {
+      "name": "seeds first",
+      "params": {
+        "list_id": "tasklist-garden",
+        "task_ids": [
+          "task-seeds",
+          "task-greenhouse",
+          "task-shed"
+        ]
+      },
+      "refreshes": [
+        "tasks changed tasks.reorder"
+      ],
+      "result": {
+        "ok": true
+      },
+      "state": [
+        [
+          "tasklist-garden",
+          "Garden"
+        ],
+        [
+          "tasklist-garden",
+          "task-seeds",
+          "Order seeds",
+          "Tomatoes and beans",
+          1900000000,
+          false,
+          ""
+        ],
+        [
+          "tasklist-garden",
+          "task-greenhouse",
+          "Answer Grace about the greenhouse",
+          "",
+          0,
+          false,
+          "grace@example.org#INBOX#12"
+        ],
+        [
+          "tasklist-garden",
+          "task-shed",
+          "Paint the shed",
+          "",
+          0,
+          true,
+          ""
+        ],
+        [
+          "tasklist-home",
+          "Home"
+        ]
+      ]
+    },
+    {
+      "error": "missing array param: task_ids",
+      "name": "no order",
+      "params": {
+        "list_id": "tasklist-garden"
+      },
+      "refreshes": [],
+      "result": null,
+      "state": [
+        [
+          "tasklist-garden",
+          "Garden"
+        ],
+        [
+          "tasklist-garden",
+          "task-greenhouse",
+          "Answer Grace about the greenhouse",
+          "",
+          0,
+          false,
+          "grace@example.org#INBOX#12"
+        ],
+        [
+          "tasklist-garden",
+          "task-seeds",
+          "Order seeds",
+          "Tomatoes and beans",
+          1900000000,
+          false,
+          ""
+        ],
+        [
+          "tasklist-garden",
+          "task-shed",
+          "Paint the shed",
+          "",
+          0,
+          true,
+          ""
+        ],
+        [
+          "tasklist-home",
+          "Home"
+        ]
+      ]
+    }
+  ],
+  "command": "tasks.reorder"
+}

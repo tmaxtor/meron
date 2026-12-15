@@ -1,0 +1,75 @@
+{
+  "cases": [
+    {
+      "name": "autocomplete",
+      "params": {
+        "account": "grace@example.org",
+        "limit": 8,
+        "query": "ada"
+      },
+      "result": {
+        "contacts": [
+          {
+            "addr": "ada@example.com",
+            "name": "Ada Example"
+          }
+        ]
+      }
+    },
+    {
+      "name": "the directory by name",
+      "params": {
+        "account": "",
+        "directory": true,
+        "limit": 50,
+        "query": "",
+        "sort": "name"
+      },
+      "result": {
+        "contacts": [
+          {
+            "addr": "billing@garden.example",
+            "name": "Garden Supply"
+          },
+          {
+            "addr": "linus@example.net",
+            "name": "Linus Field"
+          }
+        ]
+      }
+    },
+    {
+      "name": "only unsaved addresses",
+      "params": {
+        "account": "",
+        "directory": true,
+        "limit": 50,
+        "query": "",
+        "unsaved": true
+      },
+      "result": {
+        "contacts": [
+          {
+            "addr": "billing@garden.example",
+            "name": "Garden Supply"
+          },
+          {
+            "addr": "linus@example.net",
+            "name": "Linus Field"
+          }
+        ]
+      }
+    },
+    {
+      "name": "no match",
+      "params": {
+        "account": "grace@example.org",
+        "query": "zebra"
+      },
+      "result": {
+        "contacts": []
+      }
+    }
+  ],
+  "command": "mail.suggestContacts"
+}

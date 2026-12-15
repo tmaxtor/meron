@@ -1,0 +1,391 @@
+{
+  "cases": [
+    {
+      "error": "account_id is required",
+      "name": "no account",
+      "params": {
+        "folder_id": "Old"
+      },
+      "refreshes": [],
+      "result": null,
+      "state": [
+        "ada@example.com Archive archive false 0/0",
+        "ada@example.com Entw&APw-rfe drafts false 0/0",
+        "ada@example.com INBOX inbox false 1/2",
+        "ada@example.com Projects/Garden folder true 0/0",
+        "ada@example.com Quarantine junk false 0/0",
+        "grace@example.org Archive archive false 0/0",
+        "grace@example.org INBOX inbox false 2/4",
+        "grace@example.org Junk junk false 1/1",
+        "grace@example.org Old folder false 0/0",
+        "grace@example.org Old/Inner folder false 0/0",
+        "grace@example.org Sent sent false 0/1",
+        "grace@example.org Trash trash false 1/2",
+        "rss-news \"inbox\" 2",
+        "rss-news \"Gardening\" 2",
+        "local Receipts folder false 2/2",
+        "local Trips folder false 0/0",
+        "local Trips/Kyoto folder false 0/0"
+      ]
+    },
+    {
+      "error": "folder_id is required",
+      "name": "no folder",
+      "params": {
+        "account_id": "grace@example.org"
+      },
+      "refreshes": [],
+      "result": null,
+      "state": [
+        "ada@example.com Archive archive false 0/0",
+        "ada@example.com Entw&APw-rfe drafts false 0/0",
+        "ada@example.com INBOX inbox false 1/2",
+        "ada@example.com Projects/Garden folder true 0/0",
+        "ada@example.com Quarantine junk false 0/0",
+        "grace@example.org Archive archive false 0/0",
+        "grace@example.org INBOX inbox false 2/4",
+        "grace@example.org Junk junk false 1/1",
+        "grace@example.org Old folder false 0/0",
+        "grace@example.org Old/Inner folder false 0/0",
+        "grace@example.org Sent sent false 0/1",
+        "grace@example.org Trash trash false 1/2",
+        "rss-news \"inbox\" 2",
+        "rss-news \"Gardening\" 2",
+        "local Receipts folder false 2/2",
+        "local Trips folder false 0/0",
+        "local Trips/Kyoto folder false 0/0"
+      ]
+    },
+    {
+      "error": "Pick a single account to delete a folder",
+      "name": "the unified view",
+      "params": {
+        "account_id": "unified",
+        "folder_id": "Old"
+      },
+      "refreshes": [],
+      "result": null,
+      "state": [
+        "ada@example.com Archive archive false 0/0",
+        "ada@example.com Entw&APw-rfe drafts false 0/0",
+        "ada@example.com INBOX inbox false 1/2",
+        "ada@example.com Projects/Garden folder true 0/0",
+        "ada@example.com Quarantine junk false 0/0",
+        "grace@example.org Archive archive false 0/0",
+        "grace@example.org INBOX inbox false 2/4",
+        "grace@example.org Junk junk false 1/1",
+        "grace@example.org Old folder false 0/0",
+        "grace@example.org Old/Inner folder false 0/0",
+        "grace@example.org Sent sent false 0/1",
+        "grace@example.org Trash trash false 1/2",
+        "rss-news \"inbox\" 2",
+        "rss-news \"Gardening\" 2",
+        "local Receipts folder false 2/2",
+        "local Trips folder false 0/0",
+        "local Trips/Kyoto folder false 0/0"
+      ]
+    },
+    {
+      "error": "Archive is a special folder and cannot be deleted",
+      "name": "a special folder",
+      "params": {
+        "account_id": "grace@example.org",
+        "folder_id": "Archive"
+      },
+      "refreshes": [],
+      "result": null,
+      "state": [
+        "ada@example.com Archive archive false 0/0",
+        "ada@example.com Entw&APw-rfe drafts false 0/0",
+        "ada@example.com INBOX inbox false 1/2",
+        "ada@example.com Projects/Garden folder true 0/0",
+        "ada@example.com Quarantine junk false 0/0",
+        "grace@example.org Archive archive false 0/0",
+        "grace@example.org INBOX inbox false 2/4",
+        "grace@example.org Junk junk false 1/1",
+        "grace@example.org Old folder false 0/0",
+        "grace@example.org Old/Inner folder false 0/0",
+        "grace@example.org Sent sent false 0/1",
+        "grace@example.org Trash trash false 1/2",
+        "rss-news \"inbox\" 2",
+        "rss-news \"Gardening\" 2",
+        "local Receipts folder false 2/2",
+        "local Trips folder false 0/0",
+        "local Trips/Kyoto folder false 0/0"
+      ]
+    },
+    {
+      "error": "INBOX is a special folder and cannot be deleted",
+      "name": "the inbox",
+      "params": {
+        "account_id": "grace@example.org",
+        "folder_id": "INBOX"
+      },
+      "refreshes": [],
+      "result": null,
+      "state": [
+        "ada@example.com Archive archive false 0/0",
+        "ada@example.com Entw&APw-rfe drafts false 0/0",
+        "ada@example.com INBOX inbox false 1/2",
+        "ada@example.com Projects/Garden folder true 0/0",
+        "ada@example.com Quarantine junk false 0/0",
+        "grace@example.org Archive archive false 0/0",
+        "grace@example.org INBOX inbox false 2/4",
+        "grace@example.org Junk junk false 1/1",
+        "grace@example.org Old folder false 0/0",
+        "grace@example.org Old/Inner folder false 0/0",
+        "grace@example.org Sent sent false 0/1",
+        "grace@example.org Trash trash false 1/2",
+        "rss-news \"inbox\" 2",
+        "rss-news \"Gardening\" 2",
+        "local Receipts folder false 2/2",
+        "local Trips folder false 0/0",
+        "local Trips/Kyoto folder false 0/0"
+      ]
+    },
+    {
+      "error": "Nowhere is not in the synchronized folder list",
+      "name": "a folder that is not there",
+      "params": {
+        "account_id": "grace@example.org",
+        "folder_id": "Nowhere"
+      },
+      "refreshes": [],
+      "result": null,
+      "state": [
+        "ada@example.com Archive archive false 0/0",
+        "ada@example.com Entw&APw-rfe drafts false 0/0",
+        "ada@example.com INBOX inbox false 1/2",
+        "ada@example.com Projects/Garden folder true 0/0",
+        "ada@example.com Quarantine junk false 0/0",
+        "grace@example.org Archive archive false 0/0",
+        "grace@example.org INBOX inbox false 2/4",
+        "grace@example.org Junk junk false 1/1",
+        "grace@example.org Old folder false 0/0",
+        "grace@example.org Old/Inner folder false 0/0",
+        "grace@example.org Sent sent false 0/1",
+        "grace@example.org Trash trash false 1/2",
+        "rss-news \"inbox\" 2",
+        "rss-news \"Gardening\" 2",
+        "local Receipts folder false 2/2",
+        "local Trips folder false 0/0",
+        "local Trips/Kyoto folder false 0/0"
+      ]
+    },
+    {
+      "error": "offline",
+      "name": "on a server",
+      "params": {
+        "account_id": "grace@example.org",
+        "folder_id": "Old"
+      },
+      "refreshes": [],
+      "result": null,
+      "state": [
+        "ada@example.com Archive archive false 0/0",
+        "ada@example.com Entw&APw-rfe drafts false 0/0",
+        "ada@example.com INBOX inbox false 1/2",
+        "ada@example.com Projects/Garden folder true 0/0",
+        "ada@example.com Quarantine junk false 0/0",
+        "grace@example.org Archive archive false 0/0",
+        "grace@example.org INBOX inbox false 2/4",
+        "grace@example.org Junk junk false 1/1",
+        "grace@example.org Old folder false 0/0",
+        "grace@example.org Old/Inner folder false 0/0",
+        "grace@example.org Sent sent false 0/1",
+        "grace@example.org Trash trash false 1/2",
+        "rss-news \"inbox\" 2",
+        "rss-news \"Gardening\" 2",
+        "local Receipts folder false 2/2",
+        "local Trips folder false 0/0",
+        "local Trips/Kyoto folder false 0/0"
+      ]
+    },
+    {
+      "name": "a feed folder",
+      "params": {
+        "account_id": "rss-news",
+        "folder_id": "Gardening"
+      },
+      "refreshes": [],
+      "result": {
+        "deleted": 1,
+        "folder": "Gardening",
+        "folders": [
+          {
+            "account_id": "rss-news",
+            "id": "inbox",
+            "name": "All feeds",
+            "role": "inbox",
+            "unread": 2
+          }
+        ],
+        "ok": true,
+        "removed": [
+          "Gardening"
+        ],
+        "warning": null
+      },
+      "state": [
+        "ada@example.com Archive archive false 0/0",
+        "ada@example.com Entw&APw-rfe drafts false 0/0",
+        "ada@example.com INBOX inbox false 1/2",
+        "ada@example.com Projects/Garden folder true 0/0",
+        "ada@example.com Quarantine junk false 0/0",
+        "grace@example.org Archive archive false 0/0",
+        "grace@example.org INBOX inbox false 2/4",
+        "grace@example.org Junk junk false 1/1",
+        "grace@example.org Old folder false 0/0",
+        "grace@example.org Old/Inner folder false 0/0",
+        "grace@example.org Sent sent false 0/1",
+        "grace@example.org Trash trash false 1/2",
+        "rss-news \"inbox\" 2",
+        "local Receipts folder false 2/2",
+        "local Trips folder false 0/0",
+        "local Trips/Kyoto folder false 0/0"
+      ]
+    },
+    {
+      "name": "a local folder with mail",
+      "params": {
+        "account_id": "local",
+        "folder_id": "Receipts"
+      },
+      "refreshes": [],
+      "result": {
+        "deleted": 2,
+        "folder": "Receipts",
+        "folders": [
+          {
+            "account_id": "local",
+            "delimiter": "/",
+            "id": "Trips",
+            "name": "Trips",
+            "notify": false,
+            "role": "folder",
+            "special_use": "local",
+            "unread": 0
+          },
+          {
+            "account_id": "local",
+            "delimiter": "/",
+            "id": "Trips/Kyoto",
+            "name": "Trips/Kyoto",
+            "notify": false,
+            "role": "folder",
+            "special_use": "local",
+            "unread": 0
+          }
+        ],
+        "ok": true,
+        "removed": [
+          "Receipts"
+        ]
+      },
+      "state": [
+        "ada@example.com Archive archive false 0/0",
+        "ada@example.com Entw&APw-rfe drafts false 0/0",
+        "ada@example.com INBOX inbox false 1/2",
+        "ada@example.com Projects/Garden folder true 0/0",
+        "ada@example.com Quarantine junk false 0/0",
+        "grace@example.org Archive archive false 0/0",
+        "grace@example.org INBOX inbox false 2/4",
+        "grace@example.org Junk junk false 1/1",
+        "grace@example.org Old folder false 0/0",
+        "grace@example.org Old/Inner folder false 0/0",
+        "grace@example.org Sent sent false 0/1",
+        "grace@example.org Trash trash false 1/2",
+        "rss-news \"inbox\" 2",
+        "rss-news \"Gardening\" 2",
+        "local Trips folder false 0/0",
+        "local Trips/Kyoto folder false 0/0"
+      ]
+    },
+    {
+      "name": "a nested local folder",
+      "params": {
+        "account_id": "local",
+        "folder_id": "Trips/Kyoto"
+      },
+      "refreshes": [],
+      "result": {
+        "deleted": 0,
+        "folder": "Trips/Kyoto",
+        "folders": [
+          {
+            "account_id": "local",
+            "delimiter": "/",
+            "id": "Receipts",
+            "name": "Receipts",
+            "notify": false,
+            "role": "folder",
+            "special_use": "local",
+            "unread": 2
+          },
+          {
+            "account_id": "local",
+            "delimiter": "/",
+            "id": "Trips",
+            "name": "Trips",
+            "notify": false,
+            "role": "folder",
+            "special_use": "local",
+            "unread": 0
+          }
+        ],
+        "ok": true,
+        "removed": [
+          "Trips/Kyoto"
+        ]
+      },
+      "state": [
+        "ada@example.com Archive archive false 0/0",
+        "ada@example.com Entw&APw-rfe drafts false 0/0",
+        "ada@example.com INBOX inbox false 1/2",
+        "ada@example.com Projects/Garden folder true 0/0",
+        "ada@example.com Quarantine junk false 0/0",
+        "grace@example.org Archive archive false 0/0",
+        "grace@example.org INBOX inbox false 2/4",
+        "grace@example.org Junk junk false 1/1",
+        "grace@example.org Old folder false 0/0",
+        "grace@example.org Old/Inner folder false 0/0",
+        "grace@example.org Sent sent false 0/1",
+        "grace@example.org Trash trash false 1/2",
+        "rss-news \"inbox\" 2",
+        "rss-news \"Gardening\" 2",
+        "local Receipts folder false 2/2",
+        "local Trips folder false 0/0"
+      ]
+    },
+    {
+      "error": "Folder not found: Taxes",
+      "name": "a local folder that is not there",
+      "params": {
+        "account_id": "local",
+        "folder_id": "Taxes"
+      },
+      "refreshes": [],
+      "result": null,
+      "state": [
+        "ada@example.com Archive archive false 0/0",
+        "ada@example.com Entw&APw-rfe drafts false 0/0",
+        "ada@example.com INBOX inbox false 1/2",
+        "ada@example.com Projects/Garden folder true 0/0",
+        "ada@example.com Quarantine junk false 0/0",
+        "grace@example.org Archive archive false 0/0",
+        "grace@example.org INBOX inbox false 2/4",
+        "grace@example.org Junk junk false 1/1",
+        "grace@example.org Old folder false 0/0",
+        "grace@example.org Old/Inner folder false 0/0",
+        "grace@example.org Sent sent false 0/1",
+        "grace@example.org Trash trash false 1/2",
+        "rss-news \"inbox\" 2",
+        "rss-news \"Gardening\" 2",
+        "local Receipts folder false 2/2",
+        "local Trips folder false 0/0",
+        "local Trips/Kyoto folder false 0/0"
+      ]
+    }
+  ],
+  "command": "mail.folderDelete"
+}

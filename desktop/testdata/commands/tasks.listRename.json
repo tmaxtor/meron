@@ -1,0 +1,101 @@
+{
+  "cases": [
+    {
+      "name": "a new title",
+      "params": {
+        "list_id": "tasklist-garden",
+        "title": "Allotment"
+      },
+      "refreshes": [
+        "tasks changed tasks.listRename"
+      ],
+      "result": {
+        "ok": true
+      },
+      "state": [
+        [
+          "tasklist-garden",
+          "Allotment"
+        ],
+        [
+          "tasklist-garden",
+          "task-greenhouse",
+          "Answer Grace about the greenhouse",
+          "",
+          0,
+          false,
+          "grace@example.org#INBOX#12"
+        ],
+        [
+          "tasklist-garden",
+          "task-seeds",
+          "Order seeds",
+          "Tomatoes and beans",
+          1900000000,
+          false,
+          ""
+        ],
+        [
+          "tasklist-garden",
+          "task-shed",
+          "Paint the shed",
+          "",
+          0,
+          true,
+          ""
+        ],
+        [
+          "tasklist-home",
+          "Home"
+        ]
+      ]
+    },
+    {
+      "error": "missing string param: title",
+      "name": "no title",
+      "params": {
+        "list_id": "tasklist-garden"
+      },
+      "refreshes": [],
+      "result": null,
+      "state": [
+        [
+          "tasklist-garden",
+          "Garden"
+        ],
+        [
+          "tasklist-garden",
+          "task-greenhouse",
+          "Answer Grace about the greenhouse",
+          "",
+          0,
+          false,
+          "grace@example.org#INBOX#12"
+        ],
+        [
+          "tasklist-garden",
+          "task-seeds",
+          "Order seeds",
+          "Tomatoes and beans",
+          1900000000,
+          false,
+          ""
+        ],
+        [
+          "tasklist-garden",
+          "task-shed",
+          "Paint the shed",
+          "",
+          0,
+          true,
+          ""
+        ],
+        [
+          "tasklist-home",
+          "Home"
+        ]
+      ]
+    }
+  ],
+  "command": "tasks.listRename"
+}

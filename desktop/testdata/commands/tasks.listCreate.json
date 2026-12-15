@@ -1,0 +1,123 @@
+{
+  "cases": [
+    {
+      "name": "a titled list",
+      "params": {
+        "title": "Orchard"
+      },
+      "refreshes": [
+        "tasks changed tasks.listCreate"
+      ],
+      "result": {
+        "list": {
+          "created_at": "now",
+          "id": "tasklist-new",
+          "sort_order": 2,
+          "title": "Orchard",
+          "updated_at": "now"
+        }
+      },
+      "state": [
+        [
+          "tasklist-garden",
+          "Garden"
+        ],
+        [
+          "tasklist-garden",
+          "task-greenhouse",
+          "Answer Grace about the greenhouse",
+          "",
+          0,
+          false,
+          "grace@example.org#INBOX#12"
+        ],
+        [
+          "tasklist-garden",
+          "task-seeds",
+          "Order seeds",
+          "Tomatoes and beans",
+          1900000000,
+          false,
+          ""
+        ],
+        [
+          "tasklist-garden",
+          "task-shed",
+          "Paint the shed",
+          "",
+          0,
+          true,
+          ""
+        ],
+        [
+          "tasklist-home",
+          "Home"
+        ],
+        [
+          "tasklist-new",
+          "Orchard"
+        ]
+      ]
+    },
+    {
+      "name": "an untitled one",
+      "params": {
+        "title": "  "
+      },
+      "refreshes": [
+        "tasks changed tasks.listCreate"
+      ],
+      "result": {
+        "list": {
+          "created_at": "now",
+          "id": "tasklist-new",
+          "sort_order": 2,
+          "title": "My Tasks",
+          "updated_at": "now"
+        }
+      },
+      "state": [
+        [
+          "tasklist-garden",
+          "Garden"
+        ],
+        [
+          "tasklist-garden",
+          "task-greenhouse",
+          "Answer Grace about the greenhouse",
+          "",
+          0,
+          false,
+          "grace@example.org#INBOX#12"
+        ],
+        [
+          "tasklist-garden",
+          "task-seeds",
+          "Order seeds",
+          "Tomatoes and beans",
+          1900000000,
+          false,
+          ""
+        ],
+        [
+          "tasklist-garden",
+          "task-shed",
+          "Paint the shed",
+          "",
+          0,
+          true,
+          ""
+        ],
+        [
+          "tasklist-home",
+          "Home"
+        ],
+        [
+          "tasklist-new",
+          "My Tasks"
+        ]
+      ]
+    }
+  ],
+  "command": "tasks.listCreate"
+}

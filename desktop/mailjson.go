@@ -8,59 +8,6 @@ import (
 	"strings"
 )
 
-func foldersJSON(accountID string, raw any) any {
-	list := decodeProtocol[FolderList](raw)
-	if list == nil {
-		list = &FolderList{}
-	}
-	folders := make([]Folder, 0, len(list.Folders))
-	for _, item := range list.Folders {
-		name := item.Name
-		if name == "" {
-			continue
-		}
-		// The core decodes modified UTF-7 for us: `name` addresses the mailbox
-		// (SELECT, cached rows, saved Kanban columns), `display_name` is what the
-		// user reads. Older cores omit it, so fall back to the wire name.
-		label := item.DisplayName
-		if label == "" {
-			label = name
-		}
-		role := item.Role
-		if role == "" {
-			role = "folder"
-			if strings.EqualFold(name, "INBOX") {
-				role = "inbox"
-			} else if looksLikeArchiveFolder(name) {
-				role = "archive"
-			}
-		}
-		folders = append(folders, Folder{
-			ID:         name,
-			AccountID:  accountID,
-			Name:       label,
-			Role:       role,
-			SpecialUse: deref(item.SpecialUse),
-			Delimiter:  item.Delimiter,
-			Unread:     item.Unread,
-			Notify:     item.Notify,
-		})
-	}
-	return map[string]any{"folders": folders}
-}
-
-func looksLikeArchiveFolder(name string) bool {
-	switch strings.ToLower(name) {
-	case "archive", "archives", "all mail", "inbox.archive", "inbox.archives", "[gmail]/all mail", "[google mail]/all mail":
-		return true
-	default:
-		return false
-	}
-}
-
-// threadsJSON maps the core's ready thread cards (grouping, subject branching,
-// root titles, and unread counts all live in the sidecar, shared with mobile)
-// into bridge Messages; only thread-id minting happens here.
 // jsonStrings reads a JSON array of strings, skipping anything else.
 // decodeProtocol reads a value the core sent, already decoded into maps, as
 // one of the protocol types generated from meron-core (protocol_gen.go); nil
@@ -94,53 +41,6 @@ func deref[T any](value *T) T {
 		return zero
 	}
 	return *value
-}
-
-// threadsJSON passes a thread list page through as the core shaped it, typed
-// as the generated ThreadList.
-func threadsJSON(raw any) *ThreadList {
-	page := decodeProtocol[ThreadList](raw)
-	if page == nil {
-		page = &ThreadList{}
-	}
-	if page.Threads == nil {
-		page.Threads = []ThreadCard{}
-	}
-	return page
-}
-
-func messageJSON(accountID, threadID, folder string, raw any) any {
-	object, _ := raw.(map[string]any)
-	msg, _ := object["message"].(map[string]any)
-	var attachments []Attachment
-	if list := decodeProtocol[[]Attachment](msg["attachments"]); list != nil {
-		attachments = *list
-	}
-	return map[string]any{"messages": []Message{{
-		ID:             threadID,
-		AccountID:      accountID,
-		FolderID:       folder,
-		ThreadID:       threadID,
-		Outgoing:       jsonBool(object["outgoing"]),
-		FromName:       jsonString(msg["from_name"]),
-		FromAddr:       jsonString(msg["from_addr"]),
-		To:             jsonString(msg["to"]),
-		ReplyTo:        jsonString(msg["reply_to"]),
-		Cc:             jsonString(msg["cc"]),
-		Bcc:            jsonString(msg["bcc"]),
-		MessageID:      jsonString(msg["message_id"]),
-		References:     jsonString(msg["references"]),
-		Subject:        jsonString(msg["subject"]),
-		Preview:        jsonString(msg["preview"]),
-		Body:           jsonString(msg["body"]),
-		BodyHTML:       jsonString(msg["body_html"]),
-		Date:           jsonNumber(msg["date"]),
-		HasAttachments: len(attachments) > 0,
-		Attachments:    attachments,
-		Reply:          decodeProtocol[MessageReply](object["reply"]),
-		Invite:         decodeProtocol[MessageInvite](object["invite"]),
-		Crypto:         decodeProtocol[MessageCrypto](object["crypto"]),
-	}}}
 }
 
 func parseImapThreadID(threadID string) (ImapThreadIDs, bool) {
