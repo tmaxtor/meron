@@ -8,9 +8,11 @@
 //! onto sidecar methods; the desktop contract fixtures
 //! (`desktop/testdata/commands/`) pin each one's shape.
 
+mod account_settings;
 mod accounts;
 mod avatar;
 mod calendar;
+mod connection_settings;
 mod contacts;
 mod drafts;
 mod feeds;
@@ -36,19 +38,27 @@ use std::sync::Arc;
 
 use crate::engine::Engine;
 
+pub use calendar::respond_invite;
+pub use contacts::contact_threads;
 pub use folder_ops::{
-    create_folder, delete_folder, empty_folder, mark_all_read, mark_all_read_unified,
-    mark_feeds_read, rename_folder, set_folder_notify, starred_items,
+    create_folder, create_folder_listed, delete_folder, delete_server_folder, empty_folder,
+    empty_server_folder, mark_all_read, mark_all_read_unified, mark_feeds_read,
+    mark_server_folder_read, rename_folder, rename_server_folder, set_folder_notify, starred_items,
 };
-pub use folders::{Folder, FolderList, read as read_folders};
+pub use folders::{Folder, Folders, read as read_folders};
 pub use labels::{replace_tag, set_tags, tag_list};
-pub use marks::{mark_read, mark_starred};
-pub use placement::{archive_messages, copy_messages, delete_messages, move_messages};
+pub use marks::{BeforeWrite, mark_read, mark_read_checked, mark_starred, mark_starred_checked};
+pub use placement::{
+    archive_messages, copy_messages, copy_messages_checked, delete_messages,
+    delete_messages_checked, move_messages, move_messages_checked,
+};
 pub use prefs::activate_pref_session;
 pub use read::{ThreadRequest, read_message, read_thread};
 pub use rules::{
     parse_rule, rule_list, rule_matches, rule_source, rule_status, run_rule, set_rules, stop_rule,
 };
+pub use send::SendResult;
+pub use sync::SyncResult;
 pub use threads::{recent, unified_recent};
 
 /// What a command needs from the host beyond the engine.
@@ -97,11 +107,35 @@ pub trait CommandHost: Send + Sync {
     /// `account`'s `folders` are gone (deleted, or renamed away): stop
     /// watching them.
     fn folders_gone(&self, account: &str, folders: &[String]);
+    /// Automatic checking of mail account `account` resumed: start its
+    /// watchers again, where the host runs any.
+    fn account_resumed(&self, account: &str);
 }
 
 /// The commands answered here.
 pub const COMMANDS: &[&str] = &[
     "account.list",
+    "account.setImages",
+    "account.setConversationHtml",
+    "account.setUnified",
+    "account.setMuted",
+    "account.setColor",
+    "account.setName",
+    "account.setSenderName",
+    "account.setSignature",
+    "account.setSaveSentCopy",
+    "account.setInviteCalendar",
+    "account.setChatWallpaper",
+    "account.setRSSSyncInterval",
+    "account.setRSSRetention",
+    "account.setAliases",
+    "account.reorder",
+    "account.setPaused",
+    "account.setProxy",
+    "account.setCertPin",
+    "account.probeCert",
+    "account.setAliasSmtp",
+    "account.autodiscover",
     "mail.folderList",
     "mail.folderCreate",
     "mail.folderDelete",
@@ -177,6 +211,9 @@ pub const COMMANDS: &[&str] = &[
     "rss.renameFeed",
     "rss.setFeedFolder",
     "rss.feedSettings",
+    "search.parse",
+    "search.build",
+    "mail.allocateIdentity",
 ];
 
 /// Whether `command` is answered here.
@@ -193,6 +230,14 @@ pub async fn dispatch(
 ) -> anyhow::Result<Value> {
     match command {
         "account.list" => accounts::list(engine).await,
+        "account.setProxy"
+        | "account.setCertPin"
+        | "account.probeCert"
+        | "account.setAliasSmtp"
+        | "account.autodiscover" => connection_settings::dispatch(engine, command, params).await,
+        command if command.starts_with("account.") => {
+            account_settings::dispatch(engine, host, command, params).await
+        }
         "mail.folderList" => folders::list(engine, host, params).await,
         "mail.folderCreate"
         | "mail.folderDelete"
@@ -230,7 +275,7 @@ pub async fn dispatch(
         }
         "app.prefsGet" | "app.prefsSet" => prefs::dispatch(engine, host, command, params).await,
         "mail.suggestContacts" => contacts::suggest(engine, params),
-        "mail.contactThreads" => contacts::threads(engine, params),
+        "mail.contactThreads" => contacts::contact_threads(engine, params),
         "contacts.noteGet" | "contacts.noteSet" => {
             contacts::note(engine, host, command, params).await
         }
@@ -247,6 +292,17 @@ pub async fn dispatch(
         | "rss.setFeedFolder" | "rss.feedSettings" => {
             feeds::dispatch(engine, command, params).await
         }
+        // Between a search's text and the search form's fields.
+        "search.parse" | "search.build" => crate::search_query::handle_request(command, params)
+            .ok_or_else(|| anyhow::anyhow!("bad {command} request")),
+        // A Message-ID for a message about to be written, on the account's
+        // domain, so a reply can name it before it is sent.
+        "mail.allocateIdentity" => Ok(serde_json::json!({
+            "message_id": crate::mail_model::allocate_message_id(
+                str_param(params, "account_id"),
+                bool_param(params, "draft"),
+            )
+        })),
         other => Err(anyhow::anyhow!("unknown command: {other}")),
     }
 }

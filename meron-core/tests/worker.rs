@@ -219,6 +219,9 @@ fn a_worker_refuses_what_the_server_manages() {
         "account.remove",
         "account.setProxy",
         "account.setAliasSmtp",
+        "account.setCertPin",
+        "account.probeCert",
+        "account.autodiscover",
         "watch.start",
         "backup.import",
         "sync.enable",
@@ -242,7 +245,7 @@ fn a_worker_refuses_what_the_server_manages() {
         .iter()
         .filter(|line| line["error"]["message"] == "not available in a worker")
         .count();
-    assert_eq!(refused, 10, "{lines:?}");
+    assert_eq!(refused, 13, "{lines:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -583,7 +586,7 @@ fn a_user_named_account_keeps_its_names() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let bootstrap = json!({ "accounts": [provided("u1", "Ada")] });
-    let rename = json!({ "id": 1, "method": "account.setSenderName", "params": { "account": "u1", "name": "Ada L." } });
+    let rename = json!({ "id": 1, "method": "account.setSenderName", "params": { "id": "u1", "name": "Ada L." } });
     run_worker(&dir, bootstrap.clone(), &[rename]);
     let list = json!({ "id": 99, "method": "account.list", "params": {} });
     let after = run_worker(&dir, bootstrap, &[list]);

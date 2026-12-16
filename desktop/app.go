@@ -336,7 +336,7 @@ var coreCommands = map[string]func(a *App, payload map[string]any) (any, error){
 	"mail.markAllRead":     answer(map[string]any{"ok": true}),
 	"mail.starredItems":    answer(map[string]any{"items": []any{}}),
 	// No picture without the core to look one up.
-	"avatar.resolve": answer(map[string]any{"src": "", "kind": ""}),
+	"avatar.resolve": answer(SenderImage{}),
 	// Rules are the core's: none to show without it, and none to change or run.
 	"mail.rules":       answer(map[string]any{"rules": []any{}}),
 	"mail.ruleStatus":  answer(map[string]any{"log": []any{}, "running": map[string]any{}}),
@@ -365,6 +365,35 @@ var coreCommands = map[string]func(a *App, payload map[string]any) (any, error){
 	"invite.addToCalendar":      waitsForCore,
 	"invite.removeFromCalendar": waitsForCore,
 	"invite.respond":            waitsForCore,
+	// So are an account's settings, and the accounts' order.
+	"account.setImages":           waitsForCore,
+	"account.setConversationHtml": waitsForCore,
+	"account.setUnified":          waitsForCore,
+	"account.setMuted":            waitsForCore,
+	"account.setColor":            waitsForCore,
+	"account.setName":             waitsForCore,
+	"account.setSenderName":       waitsForCore,
+	"account.setSignature":        waitsForCore,
+	"account.setSaveSentCopy":     waitsForCore,
+	"account.setInviteCalendar":   waitsForCore,
+	"account.setChatWallpaper":    waitsForCore,
+	"account.setRSSSyncInterval":  waitsForCore,
+	"account.setRSSRetention":     waitsForCore,
+	"account.setAliases":          waitsForCore,
+	"account.reorder":             waitsForCore,
+	"account.setPaused":           waitsForCore,
+	// So are how accounts connect: their proxies, pinned certificates,
+	// aliases' servers, and the settings an address suggests.
+	"account.setProxy":     waitsForCore,
+	"account.setCertPin":   waitsForCore,
+	"account.probeCert":    waitsForCore,
+	"account.setAliasSmtp": waitsForCore,
+	"account.autodiscover": waitsForCore,
+	// Searches' text and fields convert in the core, and new messages' ids
+	// come from it.
+	"search.parse":          waitsForCore,
+	"search.build":          waitsForCore,
+	"mail.allocateIdentity": waitsForCore,
 	// So are a feed account's feeds.
 	"rss.addFeed":       waitsForCore,
 	"rss.removeFeed":    waitsForCore,
@@ -388,7 +417,7 @@ var coreCommands = map[string]func(a *App, payload map[string]any) (any, error){
 	"tasks.clearCompleted": waitsForCore,
 	"tasks.restore":        waitsForCore,
 	// Tags are the core's: none to list without it, and none to change.
-	"mail.tagList": answer(map[string]any{"tags": []any{}}),
+	"mail.tagList": answer(TagCounts{Tags: []TagCount{}}),
 	"mail.setTags": func(a *App, payload map[string]any) (any, error) {
 		threadID, _ := payload["thread_id"].(string)
 		if _, ok := parseImapThreadID(threadID); !ok {
@@ -409,7 +438,7 @@ var coreCommands = map[string]func(a *App, payload map[string]any) (any, error){
 		if isRSSAccountID(accountID) {
 			engine = "rss"
 		}
-		return map[string]any{"ok": true, "synced_at": "now", "engine": engine, "online": false}, nil
+		return SyncResult{Ok: true, SyncedAt: "now", Engine: engine, Online: false}, nil
 	},
 }
 
@@ -434,7 +463,7 @@ func waitsForCore(a *App, _ map[string]any) (any, error) {
 }
 
 // answer is a core command's offline answer that is always the same.
-func answer(result map[string]any) func(*App, map[string]any) (any, error) {
+func answer(result any) func(*App, map[string]any) (any, error) {
 	return func(*App, map[string]any) (any, error) { return result, nil }
 }
 
@@ -634,8 +663,6 @@ func (a *App) invoke(ctx context.Context, command string, payload map[string]any
 		return a.setNativeLabels(payload)
 	case "changelog.fetch":
 		return a.changelogFetch()
-	case "search.parse", "search.build":
-		return a.searchQuery(command, payload)
 	case "update.status":
 		return a.updateStatus()
 	case "update.check":
@@ -654,16 +681,6 @@ func (a *App) invoke(ctx context.Context, command string, payload map[string]any
 		return a.storageClearCache()
 	case "account.addPassword":
 		return afterAccountAdded(a.accountAddPassword(payload))
-	case "account.autodiscover":
-		// Server settings for an address; the core looks them up for every app.
-		if a.sidecar == nil || !a.sidecar.Started() {
-			return nil, a.engineUnavailable()
-		}
-		return a.sidecar.Call(command, payload)
-	case "account.probeCert":
-		return a.accountProbeCert(payload)
-	case "account.setCertPin":
-		return a.accountSetCertPin(payload)
 	case "account.addGmailOAuth", "oauth.gmailComplete":
 		return afterAccountAdded(a.accountAddOAuth("gmail", payload))
 	case "account.addOutlookOAuth", "oauth.outlookComplete":
@@ -696,44 +713,8 @@ func (a *App) invoke(ctx context.Context, command string, payload map[string]any
 		return a.importBackup(ctx, payload)
 	case "account.remove":
 		return a.accountRemove(payload)
-	case "account.setImages":
-		return a.accountSetImages(payload)
-	case "account.setConversationHtml":
-		return a.accountSetPref(payload, "account.setConversationHtml")
-	case "account.setChatWallpaper":
-		return a.accountSetChatWallpaper(payload)
-	case "account.setColor":
-		return a.accountSetColor(payload)
-	case "account.setProxy":
-		return a.accountSetProxy(payload)
-	case "account.setName":
-		return a.accountSetName(payload)
-	case "account.setSenderName":
-		return a.accountSetSenderName(payload)
 	case "account.setAvatar":
 		return a.accountSetAvatar(payload)
-	case "account.setAliases":
-		return a.accountSetAliases(payload)
-	case "account.setAliasSmtp":
-		return a.accountSetAliasSMTP(payload)
-	case "account.setSignature":
-		return a.accountSetSignature(payload)
-	case "account.setUnified":
-		return a.accountSetPref(payload, "account.setUnified")
-	case "account.setMuted":
-		return a.accountSetPref(payload, "account.setMuted")
-	case "account.setPaused":
-		return a.accountSetPref(payload, "account.setPaused")
-	case "account.setSaveSentCopy":
-		return a.accountSetSaveSentCopy(payload)
-	case "account.setInviteCalendar":
-		return a.accountSetInviteCalendar(payload)
-	case "account.setRSSSyncInterval":
-		return a.accountSetRSSSyncInterval(payload)
-	case "account.setRSSRetention":
-		return a.accountSetRSSRetention(payload)
-	case "account.reorder":
-		return a.accountReorder(payload)
 	case "oauth.gmailBegin":
 		return a.beginOAuth(ctx, "gmail")
 	case "oauth.outlookBegin":
@@ -761,11 +742,6 @@ func (a *App) invoke(ctx context.Context, command string, payload map[string]any
 		return a.connectGoogleService(ctx, payload, "google_contacts", "carddav.addGoogle")
 	case "watch.start", "watch.stop":
 		return a.watchFolder(command, payload)
-	case "mail.allocateIdentity":
-		if a.sidecar == nil || !a.sidecar.Started() {
-			return nil, a.engineUnavailable()
-		}
-		return a.sidecar.Call("identity.allocate", payload)
 	case "mail.send":
 		return a.mailSend(payload)
 	case "scheduled.create":

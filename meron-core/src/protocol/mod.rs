@@ -1,7 +1,7 @@
 pub(crate) use crate::imap::{self, Creds, MessageHeader};
 pub(crate) use crate::rss;
 pub(crate) use crate::secrets::Secrets;
-pub(crate) use crate::smtp::{self, AttachmentInput};
+pub(crate) use crate::smtp::AttachmentInput;
 pub(crate) use crate::store::{self, AccountMeta};
 pub(crate) use crate::thread_list;
 use serde::{Deserialize, Serialize};
@@ -252,8 +252,9 @@ pub fn dispatch_mobile_protocol_request(req: &Request, data_dir: &str) -> Result
         "contacts.suggest" | "mail.suggestContacts" => {
             suggest_mobile_contacts(data_dir, &req.params)
         }
+        // Typed by the shared command already.
         "contacts.threads" | "mail.contactThreads" => {
-            list_mobile_contact_threads(data_dir, &req.params).map(crate::thread_list::typed_page)
+            list_mobile_contact_threads(data_dir, &req.params)
         }
         "feed.settings" => with_mobile_db(data_dir, |conn| {
             rss::feed_settings(&conn, &req.params).map_err(|err| format!("{err:#}"))

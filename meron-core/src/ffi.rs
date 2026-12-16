@@ -103,6 +103,12 @@ pub(crate) fn evict_engine_account(account_id: &str) {
 /// foreground transition). Either way the command path is identical, so there is
 /// only one implementation to maintain.
 pub(crate) fn engine_for(data_dir: &str) -> Result<Arc<Engine>, String> {
+    // As the store itself refuses one: no folder named, no store to open.
+    if data_dir.trim().is_empty() {
+        return Err("mobile core is not initialized".to_string());
+    }
+    // The hosted engine when there is one: a mobile process keeps one store,
+    // the one its engine was started on, whatever folder a call names.
     if let Some(engine) = current_engine() {
         return Ok(engine);
     }
@@ -122,23 +128,6 @@ where
     F: std::future::Future<Output = anyhow::Result<T>>,
 {
     engine_block_on_anyhow(future).map_err(|err| format!("{err:#}"))
-}
-
-/// Push pending tag changes in the background, on the engine runtime.
-pub(crate) fn spawn_tag_push(data_dir: &str, account: &str) {
-    let (Ok(engine), Some(runtime)) = (engine_for(data_dir), engine_runtime()) else {
-        return;
-    };
-    let account = account.to_string();
-    runtime.spawn(async move {
-        if let Err(err) = crate::engine::push_pending_tags(&engine, &account).await {
-            crate::mlog!(
-                crate::log::Level::Warn,
-                "mail.tags",
-                "account={account}: tag push failed: {err:#}"
-            );
-        }
-    });
 }
 
 /// Variant that preserves the concrete error for callers which must reconcile

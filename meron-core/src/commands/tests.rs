@@ -77,6 +77,9 @@ impl CommandHost for Refreshes {
             .unwrap()
             .push(format!("notify {account} {folder} {enabled}"));
     }
+    fn account_resumed(&self, account: &str) {
+        self.0.lock().unwrap().push(format!("resumed {account}"));
+    }
     fn folders_gone(&self, account: &str, folders: &[String]) {
         self.0
             .lock()
@@ -153,6 +156,18 @@ async fn commands_answer_as_the_contracts_record() {
             if FEEDS.contains(&command) {
                 seed_feeds(&engine);
             }
+            if ACCOUNTS.contains(&command) {
+                seed_account_settings(&engine);
+            }
+            if PAUSES.contains(&command) {
+                seed_paused(&engine);
+            }
+            if CONNECTIONS.contains(&command) {
+                seed_connections(&engine);
+                if command == "account.setProxy" {
+                    seed_socks_proxy(&engine);
+                }
+            }
             if FOLDERS.contains(&command) {
                 prepare_mutations(&engine);
                 seed_local_mail(&engine);
@@ -165,7 +180,11 @@ async fn commands_answer_as_the_contracts_record() {
             }
             let host = Refreshes::default();
             // An error is recorded as the host sends it on.
-            let (got, error) = match dispatch(&engine, &host, command, &case["params"]).await {
+            let mut params = case["params"].clone();
+            if CONNECTIONS.contains(&command) {
+                swap_fake_ports(&mut params, true);
+            }
+            let (got, error) = match dispatch(&engine, &host, command, &params).await {
                 Ok(mut got) => {
                     stable(&mut got);
                     (got, Value::Null)
@@ -192,6 +211,10 @@ async fn commands_answer_as_the_contracts_record() {
                 event_state(&engine)
             } else if FEEDS.contains(&command) {
                 feed_state(&engine)
+            } else if ACCOUNTS.contains(&command) || PAUSES.contains(&command) {
+                account_state(&engine)
+            } else if CONNECTIONS.contains(&command) {
+                connection_state(&engine)
             } else if FOLDERS.contains(&command) {
                 folder_state(&engine)
             } else {
@@ -312,6 +335,42 @@ const FEEDS: &[&str] = &[
     "rss.feedSettings",
 ];
 
+/// The account settings, run with settings on Grace to change or clear,
+/// whose accounts after each are recorded (`state`).
+const ACCOUNTS: &[&str] = &[
+    "account.setImages",
+    "account.setConversationHtml",
+    "account.setUnified",
+    "account.setMuted",
+    "account.setColor",
+    "account.setName",
+    "account.setSenderName",
+    "account.setSignature",
+    "account.setSaveSentCopy",
+    "account.setInviteCalendar",
+    "account.setChatWallpaper",
+    "account.setRSSSyncInterval",
+    "account.setRSSRetention",
+    "account.setAliases",
+    "account.reorder",
+];
+
+/// Pausing and resuming, with Grace paused, whose accounts after each are
+/// recorded (`state`).
+const PAUSES: &[&str] = &["account.setPaused"];
+
+/// The connection settings, run with Grace signed in with her pins and
+/// aliases, reaching only the fake servers on this machine (which fixtures
+/// name by fixed ports), whose connections after each are recorded
+/// (`state`).
+const CONNECTIONS: &[&str] = &[
+    "account.setProxy",
+    "account.setCertPin",
+    "account.probeCert",
+    "account.setAliasSmtp",
+    "account.autodiscover",
+];
+
 /// The calendar commands, run with events (and, for the agenda, tasks) in
 /// the store, whose events after each are recorded (`state`).
 const EVENTS: &[&str] = &[
@@ -370,6 +429,7 @@ const REFRESHES: &[&str] = &[
     "invite.addToCalendar",
     "invite.removeFromCalendar",
     "invite.respond",
+    "account.setPaused",
 ];
 
 /// Only a mail account's folders sync, and only when asked.

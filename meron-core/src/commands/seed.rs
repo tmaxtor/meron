@@ -8,6 +8,9 @@ struct SeedHost {
     archive: std::sync::Mutex<Option<std::sync::Arc<meron_core::engine::Engine>>>,
     /// This host's engine is the local folders' own.
     is_archive: bool,
+    /// The store in this file instead of in memory, so another host (the
+    /// mobile core's, opening `meron.db` in its data folder) can read it.
+    file: Option<std::path::PathBuf>,
 }
 
 impl meron_core::engine::EngineHost for SeedHost {
@@ -15,7 +18,10 @@ impl meron_core::engine::EngineHost for SeedHost {
         if self.is_archive {
             return meron_core::store::open_archive_at(":memory:", None);
         }
-        meron_core::store::open_at(":memory:")
+        match &self.file {
+            Some(file) => meron_core::store::open_at(file),
+            None => meron_core::store::open_at(":memory:"),
+        }
     }
     fn apply_secret(&self, _: &rusqlite::Connection, _: &str, _: &mut meron_core::imap::Creds) {}
     fn store_secret(
@@ -103,12 +109,26 @@ fn seed_message(
 
 /// An engine over a fresh store: Ada's mail account, signed in; Grace's,
 /// whose password is missing, holding a few threads; and a feed account.
+#[allow(dead_code)] // The mobile fixtures seed through `seeded_engine_in`.
 async fn seeded_engine() -> std::sync::Arc<meron_core::engine::Engine> {
+    seeded_engine_with(SeedHost::default()).await
+}
+
+/// [`seeded_engine`], its store kept in `dir/meron.db`, where the mobile
+/// core looks for it.
+#[allow(dead_code)] // Used by the mobile fixtures only.
+async fn seeded_engine_in(dir: &std::path::Path) -> std::sync::Arc<meron_core::engine::Engine> {
+    seeded_engine_with(SeedHost {
+        file: Some(dir.join("meron.db")),
+        ..Default::default()
+    })
+    .await
+}
+
+async fn seeded_engine_with(host: SeedHost) -> std::sync::Arc<meron_core::engine::Engine> {
     use meron_core::imap::{Folder, MessageHeader};
     use meron_core::store;
-    let engine = std::sync::Arc::new(
-        meron_core::engine::Engine::new(Box::new(SeedHost::default())).unwrap(),
-    );
+    let engine = std::sync::Arc::new(meron_core::engine::Engine::new(Box::new(host)).unwrap());
     {
         let db = engine.db.lock().unwrap();
         for (id, name) in [
@@ -408,7 +428,10 @@ fn fixture_error(err: &anyhow::Error) -> String {
     let closed = |io: &std::io::Error| {
         matches!(
             io.kind(),
-            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::PermissionDenied
+            std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::PermissionDenied
+                // Port 0 on macOS; Linux refuses it.
+                | std::io::ErrorKind::AddrNotAvailable
         )
     };
     // A feed's fetch says so as an HTTP client's error.
@@ -657,6 +680,21 @@ fn rule_state(engine: &meron_core::engine::Engine) -> serde_json::Value {
 /// (`…_at`, `…_after`) within a minute of the clock as `now`, so a recording doesn't change from run to
 /// run.
 #[allow(dead_code)] // Used by fixtures with made-up ids or times only.
+/// Whether `text` is a refused connection, as the platform words it (or,
+/// in its own language, by its OS error number).
+fn offline_text(text: &str) -> bool {
+    let closed = [
+        "Connection refused",
+        "actively refused",
+        "Operation not permitted",
+        "Permission denied",
+    ];
+    closed.iter().any(|closed| text.contains(closed))
+        || [111, 61, 10061, 1, 13]
+            .iter()
+            .any(|code| text.contains(&format!("(os error {code})")))
+}
+
 fn stable(value: &mut serde_json::Value) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -677,17 +715,11 @@ fn stable(value: &mut serde_json::Value) {
             serde_json::Value::String(text) => {
                 if let Some(prefix) = made_up_id(text) {
                     *text = format!("{prefix}-new");
-                } else if key == "message"
-                    && [
-                        "Connection refused",
-                        "actively refused",
-                        "Operation not permitted",
-                        "Permission denied",
-                    ]
-                    .iter()
-                    .any(|closed| text.contains(closed))
-                {
-                    // A failure an answer lists, worded by the platform: as
+                } else if let Some(made) = made_up_message_id(text) {
+                    *text = made;
+                } else if key == "message" && offline_text(text) {
+                    // A failure an answer lists, worded by the platform (or
+                    // in its language, so its OS error number too): as
                     // `fixture_error` records one.
                     *text = "offline".into();
                 }
@@ -702,6 +734,17 @@ fn stable(value: &mut serde_json::Value) {
         }
     }
     walk(value, "", now);
+}
+
+/// A Message-ID the core made up (`meron-` or `meron-draft-`, 32 random hex
+/// digits, `@` and the domain), with `new` for the random part.
+fn made_up_message_id(text: &str) -> Option<String> {
+    let (local, domain) = text.split_once('@')?;
+    let random = local
+        .strip_prefix("meron-draft-")
+        .or_else(|| local.strip_prefix("meron-"))?;
+    (random.len() == 32 && random.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!("{}new@{domain}", &local[..local.len() - 32]))
 }
 
 /// The prefix of an id the core made up: lowercase letters, a dash and 16
@@ -1032,6 +1075,71 @@ fn seed_folders(engine: &meron_core::engine::Engine) {
     .unwrap();
 }
 
+/// Settings on Grace for the account settings to change or clear: a sender
+/// name, a signature, a wallpaper, a Sent-copy and an invitation-calendar
+/// choice, an alias, and muted.
+#[allow(dead_code)] // Used by the desktop account-settings fixtures only.
+fn seed_account_settings(engine: &meron_core::engine::Engine) {
+    engine
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE accounts SET sender_name = 'Grace Sample',
+                    prefs = json_set(prefs,
+                        '$.signature', json('{\"mode\":\"custom\",\"html\":\"<p>G.</p>\"}'),
+                        '$.chat_wallpaper', json('{\"kind\":\"preset\",\"presetId\":\"dunes\"}'),
+                        '$.save_sent_copy', json('false'),
+                        '$.invite_calendar', 'cal-work',
+                        '$.aliases', json('[{\"email\":\"grace@old.example\",\"name\":\"\"}]'),
+                        '$.muted', json('true'))
+              WHERE id = 'grace@example.org'",
+            [],
+        )
+        .unwrap();
+}
+
+/// Grace with automatic checking paused.
+#[allow(dead_code)] // Used by the pause fixtures only.
+fn seed_paused(engine: &meron_core::engine::Engine) {
+    meron_core::store::set_account_pref(
+        &engine.db.lock().unwrap(),
+        "grace@example.org",
+        "paused",
+        true,
+    )
+    .unwrap();
+}
+
+/// Every account's names, picture, place and settings.
+#[allow(dead_code)] // Used by the desktop account-settings fixtures only.
+fn account_state(engine: &meron_core::engine::Engine) -> serde_json::Value {
+    let db = engine.db.lock().unwrap();
+    let mut stmt = db
+        .prepare(
+            "SELECT id, display_name, sender_name, avatar_url, sort_order, prefs
+               FROM accounts ORDER BY id",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([], |row| {
+            let prefs: String = row.get(5)?;
+            Ok(serde_json::json!({
+                "id": row.get::<_, String>(0)?,
+                "display_name": row.get::<_, String>(1)?,
+                "sender_name": row.get::<_, String>(2)?,
+                "avatar_url": row.get::<_, String>(3)?,
+                "sort_order": row.get::<_, i64>(4)?,
+                "prefs": serde_json::from_str::<serde_json::Value>(&prefs)
+                    .unwrap_or(serde_json::Value::String(prefs)),
+            }))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    serde_json::Value::Array(rows)
+}
+
 /// Every account's folders, as `account folder role notify unread/total`
 /// (local folders' and feed folders' too): what a folder command changed.
 #[allow(dead_code)] // Used by the folder fixtures only.
@@ -1072,4 +1180,352 @@ fn folder_state(engine: &meron_core::engine::Engine) -> serde_json::Value {
         &[meron_core::store::LOCAL_ACCOUNT_ID],
     ));
     serde_json::json!(folders)
+}
+
+/// An SMTP server on this machine that signs anyone in and takes every
+/// message, keeping none.
+#[allow(dead_code)] // Used by the fixtures that send only.
+struct FakeSmtp;
+
+#[allow(dead_code)]
+impl FakeSmtp {
+    /// The port it serves on, started on first use.
+    fn port() -> u16 {
+        static PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+        *PORT.get_or_init(|| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for socket in listener.incoming().flatten() {
+                    std::thread::spawn(move || Self::serve(socket));
+                }
+            });
+            port
+        })
+    }
+
+    fn serve(socket: std::net::TcpStream) {
+        use std::io::{BufRead, BufReader, Write};
+        let mut writer = socket.try_clone().unwrap();
+        let mut reader = BufReader::new(socket);
+        if writer.write_all(b"220 fake ready\r\n").is_err() {
+            return;
+        }
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            let verb = line
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            let answer: &[u8] = match verb.as_str() {
+                "EHLO" => b"250-fake\r\n250 AUTH PLAIN LOGIN\r\n",
+                "AUTH" => b"235 welcome\r\n",
+                "DATA" => {
+                    if writer.write_all(b"354 go on\r\n").is_err() {
+                        return;
+                    }
+                    // The message, to its lone dot.
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if line.trim_end_matches(['\r', '\n']) == "." {
+                            break;
+                        }
+                    }
+                    b"250 taken\r\n"
+                }
+                "QUIT" => {
+                    let _ = writer.write_all(b"221 bye\r\n");
+                    return;
+                }
+                _ => b"250 ok\r\n",
+            };
+            if writer.write_all(answer).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Which way a [`FakeTls`] server starts TLS.
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+enum TlsStart {
+    /// At once (IMAPS, SMTPS).
+    Implicit,
+    /// After an IMAP greeting and `STARTTLS`.
+    Imap,
+    /// After an SMTP greeting, `EHLO` and `STARTTLS`.
+    Smtp,
+}
+
+/// A TLS server on this machine with the fixture certificate (for
+/// `mail.fixture.test` and 127.0.0.1, self-signed), which shakes hands and
+/// hangs up: enough for a certificate probe.
+#[allow(dead_code)] // Used by the certificate probe fixtures only.
+struct FakeTls;
+
+#[allow(dead_code)]
+impl FakeTls {
+    const CERT: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/commands/testdata/fake-tls-cert.der"
+    ));
+    const KEY: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/commands/testdata/fake-tls-key.der"
+    ));
+
+    /// The port it serves `start` on, started on first use.
+    fn port(start: TlsStart) -> u16 {
+        static PORTS: std::sync::OnceLock<[u16; 3]> = std::sync::OnceLock::new();
+        let ports = PORTS.get_or_init(|| {
+            let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+            let config = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![rustls::pki_types::CertificateDer::from(Self::CERT.to_vec())],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(Self::KEY.to_vec().into()),
+                )
+                .unwrap();
+            let config = std::sync::Arc::new(config);
+            [TlsStart::Implicit, TlsStart::Imap, TlsStart::Smtp].map(|start| {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let config = config.clone();
+                std::thread::spawn(move || {
+                    for socket in listener.incoming().flatten() {
+                        let config = config.clone();
+                        std::thread::spawn(move || Self::serve(socket, start, config));
+                    }
+                });
+                port
+            })
+        });
+        ports[start as usize]
+    }
+
+    fn serve(
+        mut socket: std::net::TcpStream,
+        start: TlsStart,
+        config: std::sync::Arc<rustls::ServerConfig>,
+    ) {
+        use std::io::{Read, Write};
+        // One line, read a byte at a time so nothing of the handshake that
+        // follows is read with it.
+        let line = |socket: &mut std::net::TcpStream| -> Option<String> {
+            let mut text = Vec::new();
+            let mut byte = [0u8];
+            while socket.read(&mut byte).ok()? == 1 {
+                text.push(byte[0]);
+                if byte[0] == b'\n' {
+                    return String::from_utf8(text).ok();
+                }
+            }
+            None
+        };
+        match start {
+            TlsStart::Implicit => {}
+            TlsStart::Imap => {
+                if socket.write_all(b"* OK fake ready\r\n").is_err() {
+                    return;
+                }
+                let Some(command) = line(&mut socket) else {
+                    return;
+                };
+                let tag = command.split_whitespace().next().unwrap_or("*").to_string();
+                if socket
+                    .write_all(format!("{tag} OK begin TLS\r\n").as_bytes())
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            TlsStart::Smtp => {
+                if socket.write_all(b"220 fake ready\r\n").is_err() || line(&mut socket).is_none() {
+                    return;
+                }
+                if socket.write_all(b"250-fake\r\n250 STARTTLS\r\n").is_err()
+                    || line(&mut socket).is_none()
+                    || socket.write_all(b"220 go ahead\r\n").is_err()
+                {
+                    return;
+                }
+            }
+        }
+        let Ok(mut tls) = rustls::ServerConnection::new(config) else {
+            return;
+        };
+        while tls.is_handshaking() {
+            if tls.complete_io(&mut socket).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// The ports fixtures name the fake servers by, as `(fixture, real)`: a
+/// fixture's ports stay the same from run to run.
+#[allow(dead_code)]
+fn fake_ports() -> [(u64, u16); 4] {
+    [
+        (64993, FakeTls::port(TlsStart::Implicit)),
+        (64143, FakeTls::port(TlsStart::Imap)),
+        (64587, FakeTls::port(TlsStart::Smtp)),
+        (64025, FakeSmtp::port()),
+    ]
+}
+
+/// `value` with each `port` that names a fake server by its fixture port
+/// pointed at the server (`to_real`), or back (`!to_real`).
+#[allow(dead_code)] // Used by the fixtures that reach the fake servers only.
+fn swap_fake_ports(value: &mut serde_json::Value, to_real: bool) {
+    let ports = fake_ports();
+    fn walk(value: &mut serde_json::Value, key: &str, ports: &[(u64, u16)], to_real: bool) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, value) in map.iter_mut() {
+                    walk(value, key, ports, to_real);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    walk(item, key, ports, to_real);
+                }
+            }
+            serde_json::Value::Number(number) if key == "port" => {
+                let Some(port) = number.as_u64() else {
+                    return;
+                };
+                for &(fixture, real) in ports {
+                    if to_real && port == fixture {
+                        *value = real.into();
+                        return;
+                    }
+                    if !to_real && port == u64::from(real) {
+                        *value = fixture.into();
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(value, "", &ports, to_real);
+}
+
+/// Grace's connection settings, signed in: no proxy at all, a pin for
+/// each server, an alias without a server of its own (`grace@studio.example`)
+/// and one with the fake SMTP server (`grace@old.example`).
+#[allow(dead_code)] // Used by the connection-settings fixtures only.
+fn seed_connections(engine: &meron_core::engine::Engine) {
+    use meron_core::store;
+    let grace = "grace@example.org";
+    let proxy = meron_core::proxy::ProxyChoice::Direct;
+    let (imap_pin, smtp_pin) = ("aa".repeat(32), "bb".repeat(32));
+    {
+        let db = engine.db.lock().unwrap();
+        store::set_account_proxy(&db, grace, &proxy).unwrap();
+        store::set_account_cert_pins(&db, grace, Some(&imap_pin), Some(&smtp_pin)).unwrap();
+        let alias = |email: &str| store::Alias {
+            email: email.into(),
+            name: String::new(),
+            send_via: String::new(),
+            smtp: None,
+        };
+        store::replace_account_aliases(
+            &db,
+            grace,
+            vec![alias("grace@studio.example"), alias("grace@old.example")],
+        )
+        .unwrap();
+        let smtp = store::AliasSmtp {
+            host: "127.0.0.1".into(),
+            // The real port: the state maps it back to its fixture port.
+            port: FakeSmtp::port(),
+            security: "none".into(),
+            user: String::new(),
+        };
+        assert!(store::set_alias_smtp(&db, grace, "grace@old.example", Some(smtp)).unwrap());
+    }
+    let mut creds = seed_creds(grace, "fictional-password");
+    creds.proxy = proxy;
+    creds.cert_pin = Some(imap_pin);
+    creds.smtp_cert_pin = Some(smtp_pin);
+    engine
+        .accounts
+        .try_lock()
+        .unwrap()
+        .insert(grace.into(), creds);
+}
+
+/// Grace's own SOCKS proxy in place of none, for the proxy settings to
+/// change. (Nothing listens there: the alias fixtures connect directly.)
+#[allow(dead_code)] // Used by the proxy fixtures only.
+fn seed_socks_proxy(engine: &meron_core::engine::Engine) {
+    let grace = "grace@example.org";
+    let proxy = meron_core::proxy::ProxyChoice::from_json(&serde_json::json!({
+        "mode": "socks5", "host": "127.0.0.1", "port": 1080,
+    }));
+    meron_core::store::set_account_proxy(&engine.db.lock().unwrap(), grace, &proxy).unwrap();
+    engine
+        .accounts
+        .try_lock()
+        .unwrap()
+        .get_mut(grace)
+        .unwrap()
+        .proxy = proxy;
+}
+
+/// Each mail account's proxy and certificate pins, stored and signed in
+/// (`live`), and its aliases: what a connection setting changed.
+#[allow(dead_code)] // Used by the connection-settings fixtures only.
+fn connection_state(engine: &meron_core::engine::Engine) -> serde_json::Value {
+    let live = engine.accounts.try_lock().unwrap();
+    let db = engine.db.lock().unwrap();
+    let mut stmt = db
+        .prepare(
+            "SELECT id, json_extract(config, '$.proxy'), json_extract(config, '$.cert_pin'),
+                    json_extract(config, '$.smtp_cert_pin'), json_extract(prefs, '$.aliases')
+               FROM accounts WHERE engine = 'mail' ORDER BY id",
+        )
+        .unwrap();
+    let json = |text: Option<String>| {
+        text.and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .unwrap_or(serde_json::Value::Null)
+    };
+    let rows = stmt
+        .query_map([], |row| {
+            let id: String = row.get(0)?;
+            let signed_in = live.get(&id).map(|creds| {
+                serde_json::json!({
+                    "proxy": creds.proxy.to_json(),
+                    "cert_pin": creds.cert_pin,
+                    "smtp_cert_pin": creds.smtp_cert_pin,
+                })
+            });
+            Ok(serde_json::json!({
+                "id": id,
+                "proxy": json(row.get(1)?),
+                "cert_pin": row.get::<_, Option<String>>(2)?,
+                "smtp_cert_pin": row.get::<_, Option<String>>(3)?,
+                "aliases": json(row.get(4)?),
+                "live": signed_in,
+            }))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let mut state = serde_json::Value::Array(rows);
+    swap_fake_ports(&mut state, false);
+    state
 }

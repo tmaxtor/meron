@@ -89,36 +89,161 @@ pub(crate) fn requested_mobile_uids(
     cached_thread_uids(conn, parsed)
 }
 
-pub(crate) fn update_mobile_read_state(
-    conn: &rusqlite::Connection,
-    parsed: &ParsedThreadId,
-    params: &Value,
-    uids: &[u32],
-    seen: bool,
-) -> Result<(), String> {
-    if has_requested_mobile_message_ids(params) || parsed.subject_filter.is_some() || !seen {
-        // Explicit message ids, or a subject-branched card: `uids` is already
-        // scoped to exactly the acted-on messages. The whole-thread update
-        // below would flip sibling branches sharing the root thread_key.
-        // Marking unread is per-uid too — only the newest message was flagged.
-        for uid in uids {
-            store::update_message_seen(conn, &parsed.account, &parsed.folder, *uid, seen)
-                .map_err(|err| err.to_string())?;
+/// The shared commands' host hooks, as mobile answers them: its folder
+/// watches, and the event that has the open thread read again. The rest of
+/// what a command host does is for hosts with a frontend to tell, which
+/// mobile's dispatch answers instead.
+pub(crate) struct MobileCommandHost<'a> {
+    data_dir: &'a str,
+    /// Messages a command sent, for the caller to file in Sent once the
+    /// command is done, as mobile files every send's copy before answering.
+    sent: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+    /// The calendar commands that changed the calendar, for the caller to
+    /// announce after the Sent copy is filed.
+    calendar_changes: std::sync::Mutex<Vec<String>>,
+}
+
+impl<'a> MobileCommandHost<'a> {
+    pub(crate) fn new(data_dir: &'a str) -> Self {
+        Self {
+            data_dir,
+            sent: Default::default(),
+            calendar_changes: Default::default(),
         }
-    } else if let Some(uid) = parsed.uid {
-        store::update_message_seen(conn, &parsed.account, &parsed.folder, uid, seen)
-            .map_err(|err| err.to_string())?;
-    } else {
-        store::update_thread_seen(
-            conn,
-            &parsed.account,
-            &parsed.folder,
-            &parsed.thread_key,
-            seen,
-        )
-        .map_err(|err| err.to_string())?;
+    }
+
+    /// File what the command sent in Sent, then tell the UI the calendar
+    /// changed: after the command, outside the engine's runtime, which
+    /// filing blocks on.
+    pub(crate) fn finish(&self, engine: &std::sync::Arc<crate::engine::Engine>) {
+        for (account, raw) in self.sent.lock().unwrap().drain(..) {
+            let _ = finish_mobile_sent(engine, &account, &raw);
+        }
+        for method in self.calendar_changes.lock().unwrap().drain(..) {
+            crate::ffi::emit_event("calendar.changed", json!({ "method": method }));
+        }
+    }
+}
+
+impl crate::commands::CommandHost for MobileCommandHost<'_> {
+    /// Not asked for: mobile's next folder sync picks up what a rename made.
+    fn refresh_folders(&self, _account: &str) {}
+    fn refresh_messages(&self, _account: &str, _folder: &str, _limit: u32) {}
+    fn refresh_feeds(&self, _account: &str) {}
+    /// Not asked for: mobile reads the thread its sync brought in.
+    fn fill_thread_gaps(&self, _account: &str, _thread_key: &str) {}
+    /// `mail.tailSynced`, the body-only refresh signal: the mobile UI
+    /// answers it by reading just the open thread again.
+    fn thread_bodies_fetched(&self, account: &str) -> crate::thread_read::BodiesFetchedHook {
+        let account = account.to_string();
+        Box::new(move || {
+            let _ = crate::ffi::emit_event("mail.tailSynced", json!({ "account": account }));
+        })
+    }
+    fn sent(&self, account: String, raw: Vec<u8>) {
+        self.sent.lock().unwrap().push((account, raw));
+    }
+    fn reads_local_files(&self) -> bool {
+        false
+    }
+    fn outbox_changed(&self) {}
+    fn tasks_changed(&self, _command: &str) {}
+    fn sync_calendars(&self, _calendars: Option<Vec<String>>) {}
+    /// Mobile pauses accounts through its own command; its watchers are
+    /// Android's.
+    fn account_resumed(&self, _account: &str) {}
+    fn calendar_changed(&self, command: &str) {
+        self.calendar_changes
+            .lock()
+            .unwrap()
+            .push(command.to_string());
+    }
+    fn sync_google_tasks(&self) {}
+    fn serves_many_frontends(&self) -> bool {
+        false
+    }
+    fn folder_notify_changed(&self, account: &str, folder: &str, enabled: bool) {
+        crate::ffi::sync_foreground_notify_watch(self.data_dir, account, folder, enabled);
+    }
+    fn folders_gone(&self, account: &str, folders: &[String]) {
+        for folder in folders {
+            // Nothing is left to watch; a watcher would only fail to SELECT
+            // the mailbox and reconnect forever.
+            crate::ffi::forget_deleted_folder_watch(account, folder);
+        }
+        // A folder gone (or renamed, its opt-in kept under the new name) may
+        // have freed a live slot.
+        if !folders.is_empty() {
+            crate::ffi::start_live_notify_watches(self.data_dir, account);
+        }
+    }
+}
+
+/// Mobile's check before a server write: each account's stored credentials
+/// must be usable. Read through the engine's own connection to the store,
+/// which the shared commands do not hold while they ask.
+pub(crate) fn mobile_write_check(
+    engine: &crate::engine::Engine,
+    accounts: &[&str],
+) -> anyhow::Result<()> {
+    for account in accounts {
+        let creds = load_mobile_account_creds(&engine.db.lock().unwrap(), account)
+            .map_err(anyhow::Error::msg)?;
+        if account_needs_reconnect(&creds) {
+            anyhow::bail!("account needs reconnect: {account}");
+        }
     }
     Ok(())
+}
+
+/// Mobile has no local folders: when any of `accounts` is theirs, the
+/// request answers as one naming an account mobile does not know (or cannot
+/// sign in to), by its write check, before the shared commands find no
+/// local folders either.
+pub(crate) fn refuse_mobile_local(
+    accounts: &[&str],
+    write_check: &dyn Fn() -> anyhow::Result<()>,
+) -> Result<(), String> {
+    if accounts.contains(&store::LOCAL_ACCOUNT_ID) {
+        write_check().map_err(|err| format!("{err:#}"))?;
+    }
+    Ok(())
+}
+
+/// `result`'s change named by the thread id mobile asked about, as it
+/// always was, rather than as the shared commands spell it.
+pub(crate) fn with_change_id(mut result: Value, thread_id: &str) -> Value {
+    if result.get("change").is_some_and(Value::is_object) {
+        result["change"]["thread_id"] = json!(thread_id);
+    }
+    result
+}
+
+/// The uids a request names as mobile reads them: its `message_ids` (any
+/// non-blank one makes it a selection, even when none reads as a uid), else
+/// a single-message id's uid; none when it means the whole thread.
+pub(crate) fn mobile_named_uids(parsed: &ParsedThreadId, params: &Value) -> Option<Vec<u32>> {
+    if has_requested_mobile_message_ids(params) {
+        return Some(
+            params["message_ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter_map(mobile_message_id_uid)
+                .collect(),
+        );
+    }
+    parsed.uid.map(|uid| vec![uid])
+}
+
+/// The thread key a request names, its subject branch included.
+pub(crate) fn mobile_thread_key(parsed: &ParsedThreadId) -> String {
+    parsed
+        .subject_filter
+        .as_deref()
+        .map(|subject| store::branch_compound_key(&parsed.thread_key, subject))
+        .unwrap_or_else(|| parsed.thread_key.clone())
 }
 
 pub(crate) fn mobile_message_id_uid(value: &str) -> Option<u32> {

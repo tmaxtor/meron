@@ -44,13 +44,6 @@ pub(crate) async fn dispatch(
         "mcp.delete" => meron_core::mcp_mail::delete(engine, p.clone()).await,
         "mcp.organize" => meron_core::mcp_mail::organize(engine, p.clone()).await,
         "ping" => Ok(ping_response()),
-        // Network lookups, so on the blocking pool.
-        "account.autodiscover" => {
-            let params = p.clone();
-            tokio::task::spawn_blocking(move || meron_core::protocol::autodiscover_account(&params))
-                .await?
-                .map_err(anyhow::Error::msg)
-        }
         "eml.read" => {
             let path = crate::sidecar::params::req_str(p, "path")?;
             let session = crate::sidecar::params::req_str(p, "session")?;
@@ -72,8 +65,6 @@ pub(crate) async fn dispatch(
             })
             .await
         }
-        "search.parse" | "search.build" => meron_core::search_query::handle_request(&req.method, p)
-            .ok_or_else(|| anyhow::anyhow!("bad {} request", req.method)),
 
         // Fetch the in-app changelog from the GitHub releases atom feed. The
         // network call runs on the blocking pool.
@@ -139,29 +130,9 @@ pub(crate) async fn dispatch(
             Ok(result)
         }
 
-        "account.connect"
-        | "account.probeCert"
-        | "account.remove"
-        | "account.setImages"
-        | "account.setConversationHtml"
-        | "account.setChatWallpaper"
-        | "account.setColor"
-        | "account.setProxy"
-        | "account.setCertPin"
-        | "account.setName"
-        | "account.setSenderName"
-        | "account.setAvatar"
-        | "account.setAliases"
-        | "account.setAliasSmtp"
-        | "account.setSignature"
-        | "account.setUnified"
-        | "account.setMuted"
-        | "account.setPaused"
-        | "account.setSaveSentCopy"
-        | "account.setInviteCalendar"
-        | "account.setRSSSyncInterval"
-        | "account.setRSSRetention"
-        | "account.reorder" => accounts::dispatch(engine, req, out).await,
+        "account.connect" | "account.remove" | "account.setAvatar" => {
+            accounts::dispatch(engine, req, out).await
+        }
 
         "account.addRss" | "rss.exportOpml" | "rss.importOpml" | "rss.thread" | "rss.markRead"
         | "rss.markAllRead" | "rss.markStarred" => feeds::dispatch(engine, req, out).await,
@@ -182,7 +153,6 @@ pub(crate) async fn dispatch(
         "messages.unifiedRecent" => meron_core::commands::unified_recent(engine, &host, p).await,
         "starred.items"
         | "messages.stillUnread"
-        | "identity.allocate"
         | "messages.sync"
         | "messages.read"
         | "messages.thread"
@@ -326,6 +296,27 @@ impl meron_core::commands::CommandHost for CommandHost {
         if !folders.is_empty() && !self.engine.is_paused(account) {
             start_notify_folder_watches(&self.engine, &self.out, account);
         }
+    }
+    fn account_resumed(&self, account: &str) {
+        use crate::sidecar::idle::{start_idle_watch, start_notify_folder_watches};
+        // A worker watches no folder: its mail syncs when the user asks.
+        if crate::sidecar::worker::enabled() {
+            return;
+        }
+        // Restart the IDLE watcher (deduped) and warm the inbox.
+        if start_idle_watch(
+            self.engine.clone(),
+            self.out.clone(),
+            account.to_string(),
+            "INBOX".to_string(),
+        ) {
+            meron_core::engine::spawn_body_prefetch(
+                self.engine.clone(),
+                account.to_string(),
+                "INBOX".to_string(),
+            );
+        }
+        start_notify_folder_watches(&self.engine, &self.out, account);
     }
     fn reads_local_files(&self) -> bool {
         // A worker's requests come from a browser through the gateway; the

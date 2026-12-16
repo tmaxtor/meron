@@ -65,6 +65,12 @@ pub(crate) struct MobileHost {
 }
 
 impl crate::engine::EngineHost for MobileHost {
+    /// Mobile keeps no local folders, whatever accounts its store lists
+    /// (`local_archive` always refuses), so shared commands never look.
+    fn has_local_folders(&self, _main: &crate::engine::Engine) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     fn media_root(&self) -> std::path::PathBuf {
         Path::new(self.data_dir.trim()).join("attachments")
     }
@@ -138,19 +144,6 @@ pub(crate) fn parse_mobile_attachments(params: &Value) -> Result<Vec<AttachmentI
         Some(_) => Err("attachments must be an array".to_string()),
         None => Ok(Vec::new()),
     }
-}
-
-/// The mobile send/draft paths' view of the shared send-as rule; an address the
-/// account doesn't own fails the call instead of going out under a substituted
-/// sender.
-pub(crate) fn resolve_mobile_send_from(
-    conn: &rusqlite::Connection,
-    account_id: &str,
-    creds: &Creds,
-    requested_from: &str,
-) -> Result<(String, String), String> {
-    store::resolve_send_from(conn, account_id, &creds.user, requested_from)
-        .map_err(|err| format!("{err:#}"))
 }
 
 pub(crate) fn with_mobile_db<F, T>(data_dir: &str, f: F) -> Result<T, String>

@@ -1,0 +1,41 @@
+{
+  "cases": [
+    {
+      "name": "a message",
+      "params": {
+        "account_id": "grace@example.org"
+      },
+      "result": {
+        "message_id": "meron-new@example.org"
+      }
+    },
+    {
+      "name": "a draft",
+      "params": {
+        "account_id": "grace@example.org",
+        "draft": true
+      },
+      "result": {
+        "message_id": "meron-draft-new@example.org"
+      }
+    },
+    {
+      "name": "an account with no domain",
+      "params": {
+        "account_id": "rss-news",
+        "draft": false
+      },
+      "result": {
+        "message_id": "meron-new@meron"
+      }
+    },
+    {
+      "name": "no account",
+      "params": {},
+      "result": {
+        "message_id": "meron-new@meron"
+      }
+    }
+  ],
+  "command": "mail.allocateIdentity"
+}

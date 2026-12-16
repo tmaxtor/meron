@@ -88,11 +88,12 @@ async fn sidecar_answers_the_recorded_core_calls() {
             if RULES.contains(&command) {
                 seed_rules(&engine);
             }
+            let params = case["core_params"].clone();
             let out = std::sync::Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
             let request = Request {
                 id: 1,
                 method: case["core_method"].as_str().unwrap().into(),
-                params: case["core_params"].clone(),
+                params,
             };
             // An error is answered as the sidecar sends it.
             let (got, error) = match dispatch(&engine, &request, &out).await {

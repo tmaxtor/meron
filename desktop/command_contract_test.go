@@ -163,6 +163,12 @@ func TestCoreCommandsWithoutCore(t *testing.T) {
 	}
 	// The outbox is the core's alone.
 	unavailable := []string{"scheduled.list", "scheduled.read", "scheduled.reschedule", "scheduled.sendNow", "scheduled.cancel", "scheduled.dismiss",
+		// So are an account's settings, and the accounts' order.
+		"account.setImages", "account.setConversationHtml", "account.setUnified", "account.setMuted", "account.setColor", "account.setName", "account.setSenderName", "account.setSignature", "account.setSaveSentCopy", "account.setInviteCalendar", "account.setChatWallpaper", "account.setRSSSyncInterval", "account.setRSSRetention", "account.setAliases", "account.reorder", "account.setPaused",
+		// So are how accounts connect.
+		"account.setProxy", "account.setCertPin", "account.probeCert", "account.setAliasSmtp", "account.autodiscover",
+		// So are searches' conversions and new messages' ids.
+		"search.parse", "search.build", "mail.allocateIdentity",
 		// So are a feed account's feeds.
 		"rss.addFeed", "rss.removeFeed", "rss.moveFeed", "rss.renameFeed", "rss.setFeedFolder", "rss.feedSettings",
 		// So are contacts' threads and notes.
