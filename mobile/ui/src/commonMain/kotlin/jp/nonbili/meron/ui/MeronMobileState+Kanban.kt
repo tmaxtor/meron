@@ -156,6 +156,9 @@ internal suspend fun MeronMobileState.fetchKanbanColumn(
     accountCursors: Map<String, String> = emptyMap(),
     listLimit: Int = MAILBOX_PAGE_SIZE,
 ): MailboxLoadResult {
+    // Only an asked-for refresh reads past the store. A server core syncs for
+    // every refreshing read and tells of it with mail.synced, whose re-read
+    // here would then sync again, without end.
     val columnQuery = view.query
     if (isUnifiedStarredColumn(column)) {
         // The column applies its own filter to the loaded cards, so the load
@@ -181,6 +184,7 @@ internal suspend fun MeronMobileState.fetchKanbanColumn(
             syncFirst = refresh,
             beforeCursor = beforeCursor,
             listLimit = listLimit,
+            refreshSearch = refresh,
             folderRole = column.folderId,
         )
     } else {
@@ -198,6 +202,7 @@ internal suspend fun MeronMobileState.fetchKanbanColumn(
             syncFirst = refresh,
             beforeCursor = beforeCursor,
             listLimit = listLimit,
+            refreshSearch = refresh,
         )
     }
 }
@@ -440,6 +445,13 @@ internal fun MeronMobileState.createKanbanBoard(): String {
     val board = addKanbanBoard(defaultKanbanBoard(coreAccounts).columns)
     loadKanbanBoard(refresh = false)
     return board.id
+}
+
+/** Add a board with the default columns and show it, as the drawer's "Add Kanban board" does. */
+internal fun MeronMobileState.openNewKanbanBoard() {
+    createKanbanBoard()
+    screen = Screen.Kanban
+    previousTopScreen = Screen.Kanban
 }
 
 internal fun MeronMobileState.updateKanbanBoard(

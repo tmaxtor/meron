@@ -13,7 +13,7 @@ import {
   openDraftConversationOrCompose,
   showPickedThread,
 } from '../../states/compose'
-import { accounts$, isLocalAccountId, isSendableAccount } from '../../states/accounts'
+import { accounts$, isLocalAccountId, isSendableAccount, mailboxesAddable } from '../../states/accounts'
 import {
   clearBulkSelection,
   isWailsDesktopRuntime,
@@ -34,6 +34,7 @@ import {
   threadListViewKey,
   listFilterKey,
 } from '../../states/mail'
+import { isSavedSearchAccount } from '../../states/customViews'
 import { markAllRead } from '../../states/mailFlags'
 import { deleteThread } from '../../states/mailMoves'
 import {
@@ -55,6 +56,7 @@ import { isRssAccount } from '../../lib/threadActions'
 import { isThreadListDeleteKey, isTyping } from '../../lib/shortcuts'
 import { accountLabel, folderLabel, foreignFolderLabel, useFoldersByAccount } from '../../lib/kanbanData'
 import { isUnifiedStarred } from '../../lib/unifiedFolders'
+import { isMergedAccount, isViewAccount } from '../../lib/customViews'
 import { AccountAvatar } from '../avatar/AccountAvatar'
 import { EmptyState } from '../empty-state/EmptyState'
 import { IconButton } from '../button/IconButton'
@@ -102,6 +104,7 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
   const folders = useValue(mail$.folders)
   const foldersByAccount = useFoldersByAccount()
   const system = useValue(ui$.system)
+  const addable = useValue(mailboxesAddable)
   const filteredThreads = useValue(getFilteredThreads)
   const filterMode = useValue(ui$.filterMode)
   const attachmentsOnly = useValue(ui$.attachmentsOnly)
@@ -196,7 +199,9 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
   // says — a query is answered by a search, not by a filtered listing. Without a
   // cursor (feeds, starred) there is nothing more to load. The attachments
   // toggle narrows the same cursor-paged listing, so it does not stop paging.
-  const canLoadMore = !!threadsCursor && (!!query.trim() || filterMode === 'all')
+  // A saved search view is a search, typed into or not.
+  const savedSearch = useValue(() => isSavedSearchAccount(ui$.selectedAccount.get()))
+  const canLoadMore = !!threadsCursor && (!!query.trim() || savedSearch || filterMode === 'all')
   const scrollerRef = useRef<HTMLDivElement | null>(null)
   useFillScroller(scrollerRef, {
     viewKey: threadListViewKey(
@@ -388,12 +393,15 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
                 onSelect={(nextFolderId) => ui$.selectedFolder.set(nextFolderId)}
               />
             )}
+            {isViewAccount(selectedAccount) && !searchExpanded && (
+              <span className="min-w-0 truncate px-2 text-sm font-semibold text-primary">{folders[0]?.name}</span>
+            )}
             {titleBar ? <div className="flex-1" /> : <ThreadSearchInput onFocusChange={setSearchFocused} />}
 
             {!searchExpanded && (
               <>
                 {/* Add account: only reachable here when the side navigation is hidden (narrow). */}
-                {!system?.accounts_locked && (
+                {addable && (
                   <IconButton
                     icon={Plus}
                     iconSize={18}
@@ -568,7 +576,7 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
                   className="border-b border-border/40"
                   active={thread.thread_id === selectedThread}
                   badgeAccount={
-                    isStarredView || selectedAccount === 'unified'
+                    isStarredView || isMergedAccount(selectedAccount)
                       ? accounts.find((acc) => acc.id === thread.account_id)
                       : undefined
                   }

@@ -450,6 +450,9 @@ pub struct RecentBatch {
     pub uidvalidity: u32,
     pub uid_next: u32,
     pub messages: Vec<MessageHeader>,
+    /// Read without BODYSTRUCTURE, one being unparseable: the messages' files
+    /// are unknown, not absent, and still for the attachment catch-up to read.
+    pub without_structures: bool,
 }
 
 /// Cap on DNS plus every TCP attempt for one host. Without it a sick resolver
@@ -563,6 +566,7 @@ pub(super) async fn connect_tcp_inner(host: &str, port: u16) -> Result<TcpStream
         .await
         .context("dns lookup")?
         .collect();
+    let addrs = crate::net_guard::allowed(host, port, addrs)?;
     let dns_ms = dns_started.elapsed().as_millis();
     if dns_ms > 1_000 {
         crate::mlog!(
@@ -886,7 +890,7 @@ pub(super) async fn connect_inner(creds: &Creds) -> Result<Session> {
 /// a session that never sent ID. A server that answers ID with NO or BAD still
 /// gets the session; I/O errors fail the connection, since the stream may be
 /// left mid-response.
-async fn send_client_id(session: &mut Session, host: &str) -> Result<()> {
+pub(super) async fn send_client_id(session: &mut Session, host: &str) -> Result<()> {
     let caps = session.capabilities().await.context("CAPABILITY")?;
     // Capability names are case-insensitive, but has_str matches atoms exactly.
     let has_id = caps.iter().any(|cap| {
@@ -1038,8 +1042,8 @@ pub async fn refresh_oauth_token(
 }
 
 /// Longest a token refresh may take, from DNS to the last byte of the answer.
-/// The refresh runs with the account table locked, so a request that never
-/// finishes stops every account from connecting until Meron restarts. That is
+/// The account's other refreshes wait for this one, so a request that never
+/// finishes stops the account from connecting until Meron restarts. That is
 /// what a socket left half-open by sleep does: the Mac drops off the network
 /// mid-request and the reply never comes.
 pub(super) const OAUTH_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);

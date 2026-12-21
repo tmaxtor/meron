@@ -1,11 +1,11 @@
-import { Columns3, FolderOpen, Info, Plus, RefreshCw, Settings, SquareChevronRight } from 'lucide-react'
+import { Columns3, FolderOpen, Info, Plus, RefreshCw, Rows3, Settings, SquareChevronRight } from 'lucide-react'
 import { useValue } from '@legendapp/state/react'
 import { useTranslation } from '../../lib/i18n'
 import { openEmlFile } from '../../lib/eml'
 import { showToast } from '../../states/ui'
 import { syncMail } from '../../states/mail'
 import { openCommandPalette, ui$ } from '../../states/ui'
-import { accountsLocked } from '../../states/accounts'
+import { mailboxesAddable } from '../../states/accounts'
 import { formatShortcut, isMac, type ShortcutId } from '../../lib/shortcuts'
 import { MenuItem } from '../menu/MenuItem'
 import { FloatingContextMenu } from '../menu/FloatingContextMenu'
@@ -24,16 +24,18 @@ function Hint({ id }: { id: ShortcutId }) {
  */
 export function QuickSettingsMenu({
   anchor,
+  onAddView,
   onAddKanbanBoard,
   onClose,
 }: {
   anchor: { x: number; y: number; placement: 'up' | 'down' }
+  onAddView?: () => void
   onAddKanbanBoard?: () => void
   onClose: () => void
 }) {
   const { t } = useTranslation()
   const busy = useValue(ui$.busy)
-  const locked = useValue(accountsLocked)
+  const addable = useValue(mailboxesAddable)
 
   return (
     <FloatingContextMenu
@@ -66,12 +68,22 @@ export function QuickSettingsMenu({
           void openEmlFile().catch((error) => showToast(String(error), 'error'))
         }}
       />
-      {!locked && (
+      {addable && (
         <MenuItem
           icon={<Plus size={13} className="text-secondary" />}
           label={t('accounts.actions.addAccount')}
           onClick={() => {
             ui$.setupOpen.set(true)
+            onClose()
+          }}
+        />
+      )}
+      {onAddView && (
+        <MenuItem
+          icon={<Rows3 size={13} className="text-secondary" />}
+          label={t('views.add')}
+          onClick={() => {
+            onAddView()
             onClose()
           }}
         />

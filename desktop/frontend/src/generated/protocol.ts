@@ -85,15 +85,38 @@ export type Account = {
   needs_reconnect?: boolean
 }
 
+/** `account.autodiscover`: the servers an address suggests. */
+export type AccountAutodiscoverParams = {
+  email: string
+}
+
 /** An account the unified view could not read, and why. */
 export type AccountFailure = {
   account_id: string
+  /** A custom view: the folder that could not be read, as the view names it. */
+  folder_id?: string
   message: string
 }
 
 /** The answer to `account.list`. */
 export type AccountList = {
   accounts: Account[]
+}
+
+/** `account.probeCert`: the certificate a server presents. */
+export type AccountProbeCertParams = {
+  host?: string
+  /**
+   * The port to connect to. Nothing stands in for one left out: that
+   * is port 0, which fails.
+   */
+  port?: number | null
+  /** `imap` or `smtp`, for `STARTTLS`. */
+  protocol?: string
+  /** Upgrade a plain connection with `STARTTLS` rather than start in TLS. */
+  starttls?: boolean
+  /** The proxy to go through; left out, the app-wide one. */
+  proxy?: AccountProxy | null
 }
 
 /**
@@ -127,6 +150,136 @@ export type AccountProxy =
       password: string
     }
 
+/** `account.reorder`: every account, in its new order. */
+export type AccountReorderParams = {
+  accounts: string[]
+}
+
+/** `account.setAliasSmtp`: an alias's own SMTP server. */
+export type AccountSetAliasSmtpParams = {
+  /** The account; `account_id` names it too. */
+  id?: string
+  account_id?: string
+  /** The alias's address. */
+  email?: string
+  /** The server, signed in to first; none takes it away. */
+  smtp?: AliasSmtp | null
+  password?: string
+}
+
+/** `account.setAliases`: its send-as aliases, the whole list. */
+export type AccountSetAliasesParams = {
+  /** The account; `account_id` names it too. */
+  id?: string
+  account_id?: string
+  /** A list that can't be read is none. */
+  aliases?: Alias[]
+}
+
+/**
+ * `account.setCertPin`: the certificates the user accepted for an
+ * account's servers.
+ */
+export type AccountSetCertPinParams = {
+  id?: string
+  /** The IMAP server's; blank leaves it as it is. */
+  cert_pin?: string
+  /** The submission server's; blank leaves it as it is. */
+  smtp_cert_pin?: string
+}
+
+/** `account.setChatWallpaper`: its chat wallpaper. */
+export type AccountSetChatWallpaperParams = {
+  /** The account; `account_id` names it too. */
+  id?: string
+  account_id?: string
+  /**
+   * `{ kind: "preset", presetId }`, `{ kind: "custom", url }` under
+   * `/media/wallpapers/`, or none.
+   */
+  wallpaper?: unknown
+}
+
+/** `account.setColor`: the colour of its rows in mixed lists. */
+export type AccountSetColorParams = {
+  /** The account; `account_id` names it too. */
+  id?: string
+  account_id?: string
+  /** `#rrggbb`, or empty for none. */
+  color?: string
+}
+
+/** `account.setInviteCalendar`: the calendar its accepted invitations go in. */
+export type AccountSetInviteCalendarParams = {
+  /** The account; `account_id` names it too. */
+  id?: string
+  account_id?: string
+  /**
+   * A synced calendar's id, empty for this device, or none to follow the
+   * app-wide choice.
+   */
+  value?: string | null
+}
+
+/** `account.setName` and `account.setSenderName`: one of its names. */
+export type AccountSetNameParams = {
+  /** The account; `account_id` names it too. */
+  id?: string
+  account_id?: string
+  name?: string
+}
+
+/** `account.setProxy`: how one account connects. */
+export type AccountSetProxyParams = {
+  /** The account; `account_id` names it too. */
+  id?: string
+  account_id?: string
+  /**
+   * Its own proxy, or a direct connection; anything else (or a custom
+   * one that names no server) follows the app-wide proxy.
+   */
+  proxy?: AccountProxy | null
+}
+
+/** `account.setRSSRetention`: how many articles its feeds keep. */
+export type AccountSetRssRetentionParams = {
+  /** The account; `account_id` names it too. */
+  id?: string
+  account_id?: string
+  /** 0 keeps all. */
+  limit?: number | null
+}
+
+/** `account.setRSSSyncInterval`: how often a feed account fetches. */
+export type AccountSetRssSyncIntervalParams = {
+  /** The account; `account_id` names it too. */
+  id?: string
+  account_id?: string
+  /** Minutes, kept between five and a day. */
+  minutes?: number | null
+}
+
+/** `account.setSaveSentCopy`: whether a sent message's copy goes to Sent. */
+export type AccountSetSaveSentCopyParams = {
+  /** The account; `account_id` names it too. */
+  id?: string
+  account_id?: string
+  /** None follows the provider's default. */
+  value?: boolean | null
+}
+
+/** `account.setSignature`: its own signature. */
+export type AccountSetSignatureParams = {
+  /** The account; `account_id` names it too. */
+  id?: string
+  account_id?: string
+  /**
+   * The signature; anything but an object follows the app-wide one,
+   * keeping any named signatures it has.
+   */
+  signature?: unknown
+}
+
 /**
  * How an account picks the signature appended to its outgoing mail: follow the
  * app-wide signature (the default when the pref is absent), send nothing, or
@@ -144,6 +297,18 @@ export type AccountSignature = {
   html: string
   signatures?: NamedSignature[]
   defaultId?: string
+}
+
+/**
+ * `account.setImages`, `account.setConversationHtml`, `account.setUnified`,
+ * `account.setMuted` and `account.setPaused`: one of an account's toggles.
+ */
+export type AccountToggleParams = {
+  /** The account; `account_id` names it too. */
+  id?: string
+  account_id?: string
+  /** Anything but true turns it off. */
+  enabled?: boolean
 }
 
 /**
@@ -191,6 +356,36 @@ export type AppPasswordHint = {
   url: string
 }
 
+/** `app.prefsGet`: settings by key. */
+export type AppPrefsGetParams = {
+  keys?: string[]
+  /**
+   * The frontend session reading, which claims write ordering from the
+   * one before it (a window reloaded). The core's read loop takes it,
+   * in the order requests arrive, before the command runs.
+   */
+  session?: string
+}
+
+/** `app.prefsSet`: one setting. */
+export type AppPrefsSetParams = {
+  key: string
+  /** Any JSON; none clears the setting. */
+  value?: unknown
+  /**
+   * The write's place among the session's writes to the key, rising: an
+   * older one arriving late is dropped. None always applies.
+   */
+  seq?: number | null
+  /** The frontend session the write comes from. */
+  session?: string
+  /**
+   * Tell the desktop app's other windows the setting changed: the
+   * desktop bridge reads it, not the core.
+   */
+  notify_windows?: boolean
+}
+
 /** A file a message carries, as the reader shows it. */
 export type Attachment = {
   filename: string
@@ -227,6 +422,13 @@ export type Attendee = {
   partstat: string
 }
 
+/** `avatar.resolve`: a sender's picture. */
+export type AvatarResolveParams = {
+  email?: string
+  /** In pixels, kept between 16 and 512; 96 when left out. */
+  size?: number | null
+}
+
 /** The backup document, or the private file the desktop host asked us to write. */
 export type BackupExport = {
   backup?: string
@@ -258,6 +460,30 @@ export type BodyLink = {
 
 export type BuiltSearch = {
   query: string
+}
+
+/** `calendar.delete`: an event, or one date of a series. */
+export type CalendarDeleteParams = {
+  event_id: string
+  /** One date of a series: only ever that date, never the series. */
+  recurrence_id?: number | null
+}
+
+/** `calendar.events`: what the calendar shows over a span. */
+export type CalendarEventsParams = {
+  /** The span, in Unix seconds. */
+  from?: number
+  to?: number
+  /** Tasks with a due date too. */
+  include_tasks?: boolean
+  hidden_calendars?: string[]
+  /** The client's IANA zone, which a browser's needn't be the host's. */
+  time_zone?: string | null
+}
+
+/** `calendar.get`: one event. */
+export type CalendarGetParams = {
+  event_id: string
 }
 
 /**
@@ -336,6 +562,69 @@ export type CalendarItems = {
   events: CalendarItem[]
 }
 
+/** `calendar.update`: change an event made here, or one of its occurrences. */
+export type CalendarUpdateParams = {
+  event_id: string
+  title?: string
+  notes?: string
+  location?: string
+  /** In Unix seconds. */
+  start?: number
+  end?: number
+  all_day?: boolean
+  /**
+   * Empty for once, a plain choice (`weekly`), or an RRULE the custom
+   * repeat editor made (see `super::rrule`).
+   */
+  repeat?: string
+  /**
+   * When editing a repeating event, the start of the occurrence the editor
+   * was opened on: `start`/`end` are then that occurrence's new times, and
+   * the series moves by the same amount. 0 for the series itself.
+   */
+  occurrence_start?: number
+  /**
+   * Changing one occurrence of a repeating event alone: when its rule
+   * puts it (the `occurrence` `calendar.events` gives it). `start`/`end`
+   * and the texts are then that occurrence's own, and the series, its
+   * repeat and its calendar stay as they are. `None` for the whole series.
+   */
+  recurrence_id?: number | null
+  /**
+   * The event's own alerts, in minutes (days, all day) before it; null
+   * follows the app-wide default. Left out keeps the event's (`None`),
+   * for a caller that doesn't know them: the schema has editors send it.
+   */
+  alerts: number[] | null
+  /**
+   * The synced calendar (`dav_calendars.id`) the event goes in; empty for
+   * this device. `None` leaves an edited event where it is (and creates on
+   * this device); a different calendar on update moves it there.
+   */
+  calendar?: string | null
+  /**
+   * On update, the fields as the editor showed them when it opened. A
+   * field still equal to them was not edited, so a synced event keeps
+   * whatever its server changed it to meanwhile instead of the stale value.
+   */
+  original?: EventInput | null
+  /**
+   * Whether `repeat` is the rule as the editor showed it for the start
+   * being saved, the editor having moved it with that start itself. Left
+   * unsaid, an editor that sends `original` is taken to; one that cannot
+   * place a series' days in its own zone (mobile's) says it does not, and
+   * a rule left as it was is then moved here, in the series' zone.
+   */
+  repeat_as_shown?: boolean | null
+  /**
+   * The series' first day (`YYYY-MM-DD`) the editor placed a rule it
+   * chose for. The core moves that rule to the first day as saved, in the
+   * series' own zone, where a time change can cross midnight that the
+   * editor's own calendar does not show.
+   */
+  repeat_from?: string | null
+}
+
 /** One attachment a thread card names, as the `files` column stores it. */
 export type CardFile = {
   filename: string
@@ -389,6 +678,20 @@ export type Contact = {
 /** Correspondents matching a search, in the order asked for. */
 export type ContactList = {
   contacts: Contact[]
+}
+
+/** `contacts.noteGet`: contact notes, by their settings key. */
+export type ContactsNoteGetParams = {
+  /** Keys under `contact_note:`; any other is left out. */
+  keys?: string[]
+}
+
+/** `contacts.noteSet`: one contact note. */
+export type ContactsNoteSetParams = {
+  /** A key under `contact_note:`. */
+  key: string
+  /** The note; none clears it. */
+  value?: unknown
 }
 
 /** What went wrong, for the problem strip. `None` on a good message. */
@@ -448,6 +751,90 @@ export type DiscoveredMailSettings = {
 export type DiscoverySecurity = 'tls' | 'starttls'
 
 export type DiscoverySignIn = 'gmail' | 'outlook'
+
+/**
+ * What the editor sends to create or change an event made here. Each field
+ * reads leniently: a value of the wrong type is its empty one (or, for
+ * `recurrence_id`, one no series has), never an error.
+ */
+export type EventInput = {
+  title?: string
+  notes?: string
+  location?: string
+  /** In Unix seconds. */
+  start?: number
+  end?: number
+  all_day?: boolean
+  /**
+   * Empty for once, a plain choice (`weekly`), or an RRULE the custom
+   * repeat editor made (see `super::rrule`).
+   */
+  repeat?: string
+  /**
+   * When editing a repeating event, the start of the occurrence the editor
+   * was opened on: `start`/`end` are then that occurrence's new times, and
+   * the series moves by the same amount. 0 for the series itself.
+   */
+  occurrence_start?: number
+  /**
+   * Changing one occurrence of a repeating event alone: when its rule
+   * puts it (the `occurrence` `calendar.events` gives it). `start`/`end`
+   * and the texts are then that occurrence's own, and the series, its
+   * repeat and its calendar stay as they are. `None` for the whole series.
+   */
+  recurrence_id?: number | null
+  /**
+   * The event's own alerts, in minutes (days, all day) before it; null
+   * follows the app-wide default. Left out keeps the event's (`None`),
+   * for a caller that doesn't know them: the schema has editors send it.
+   */
+  alerts: number[] | null
+  /**
+   * The synced calendar (`dav_calendars.id`) the event goes in; empty for
+   * this device. `None` leaves an edited event where it is (and creates on
+   * this device); a different calendar on update moves it there.
+   */
+  calendar?: string | null
+  /**
+   * On update, the fields as the editor showed them when it opened. A
+   * field still equal to them was not edited, so a synced event keeps
+   * whatever its server changed it to meanwhile instead of the stale value.
+   */
+  original?: EventInput | null
+  /**
+   * Whether `repeat` is the rule as the editor showed it for the start
+   * being saved, the editor having moved it with that start itself. Left
+   * unsaid, an editor that sends `original` is taken to; one that cannot
+   * place a series' days in its own zone (mobile's) says it does not, and
+   * a rule left as it was is then moved here, in the series' zone.
+   */
+  repeat_as_shown?: boolean | null
+  /**
+   * The series' first day (`YYYY-MM-DD`) the editor placed a rule it
+   * chose for. The core moves that rule to the first day as saved, in the
+   * series' own zone, where a time change can cross midnight that the
+   * editor's own calendar does not show.
+   */
+  repeat_from?: string | null
+}
+
+/** A feed's own settings. */
+export type FeedSettings = {
+  /**
+   * Keep only articles whose title has one of these words (comma or
+   * line separated); none keeps all.
+   */
+  title_allowlist?: string
+  /** Drop articles whose title has one of these words. */
+  title_blocklist?: string
+  /** Fetch each article's page for its full text. */
+  fetch_full_article?: boolean
+  /**
+   * How many of the newest articles the feed keeps; 0 keeps all, and none
+   * follows the account's default (see `account_retention_limit`).
+   */
+  retention_limit?: number | null
+}
 
 /**
  * A folder as the desktop and web frontends read it (`mail.folderList`
@@ -557,6 +944,25 @@ export type ImportSummary = {
   openpgp_missing_secret: string[]
 }
 
+/**
+ * `invite.addToCalendar` and `invite.removeFromCalendar`: an invitation in
+ * mail.
+ */
+export type InviteParams = {
+  /** The message the invitation is in. */
+  message: string
+  /** Its thread. */
+  thread_id?: string
+}
+
+/** `invite.respond`: answer an invitation in mail. */
+export type InviteRespondParams = {
+  message: string
+  thread_id?: string
+  /** `accepted`, `tentative` or `declined`. */
+  response: string
+}
+
 /** Where a calendar item comes from. */
 export type ItemSource =
   /** An event made in a calendar. */
@@ -568,6 +974,358 @@ export type ItemSource =
 
 /** Where a synced task list syncs with. */
 export type ListProvider = 'caldav' | 'google'
+
+/** `mail.allocateIdentity`: a Message-ID for a message about to be written. */
+export type MailAllocateIdentityParams = {
+  account_id?: string
+  /** For a draft. */
+  draft?: boolean
+}
+
+/** `mail.archive`: a thread, archived as where it is viewed means. */
+export type MailArchiveParams = {
+  thread_id?: string
+}
+
+/**
+ * A file the composer attached: its bytes as `data` (base64), or a `path`
+ * the host put in place when it reads local files. A field that is not
+ * text is empty.
+ */
+export type MailAttachmentParams = {
+  filename?: string
+  mime?: string
+  /** Its `Content-ID`, when the HTML shows it inline. */
+  inline_id?: string
+  data?: string
+  path?: string
+  /**
+   * The host's name for a file it keeps; one it could no longer find
+   * comes with neither `data` nor `path`, and is refused.
+   */
+  key?: string
+}
+
+/** `mail.contactThreads`: a page of the threads with a correspondent. */
+export type MailContactThreadsParams = {
+  addr: string
+  /** How many; none is 50, and at most 200. */
+  limit?: number | null
+  before_cursor?: string | null
+}
+
+/** `mail.delete`: a thread, or some of its messages, to Trash. */
+export type MailDeleteParams = {
+  thread_id?: string
+  /** The folder it is viewed in, when it is not the thread's own. */
+  folder?: string
+  /** Ids of its messages, to delete only those. */
+  message_ids?: string[]
+}
+
+/** `mail.discardDraft`: remove a draft. */
+export type MailDiscardDraftParams = {
+  account_id?: string
+  draft_id?: string
+  /** The thread the draft is in, where it is looked for first. */
+  thread_id?: string
+}
+
+/**
+ * `mail.folderCreate`: a folder of an account, or a feed account's folder
+ * for its feeds.
+ */
+export type MailFolderCreateParams = {
+  account_id?: string
+  name?: string
+}
+
+/** `mail.folderList`: an account's folders. */
+export type MailFolderListParams = {
+  account_id?: string
+  /** Also refresh the list from the server, in the background. */
+  refresh?: boolean
+}
+
+/**
+ * `mail.folderDelete`, `mail.emptyFolder` and `mail.markAllRead`: one
+ * folder of an account.
+ */
+export type MailFolderParams = {
+  /** The account, or for `mail.markAllRead` the unified view or a view. */
+  account_id?: string
+  /** `mail.markAllRead` takes the inbox for empty. */
+  folder_id?: string
+}
+
+/** `mail.folderRename`: a folder's new name. */
+export type MailFolderRenameParams = {
+  account_id?: string
+  folder_id?: string
+  name?: string
+}
+
+/**
+ * `mail.folderSetNotify`: whether a folder's new mail raises a
+ * notification.
+ */
+export type MailFolderSetNotifyParams = {
+  account_id?: string
+  folder_id?: string
+  /** Anything but true turns it off. */
+  enabled?: boolean
+}
+
+/**
+ * `mail.markRead`: mark a thread, some of its messages, or feed items read
+ * or unread.
+ */
+export type MailMarkReadParams = {
+  thread_id?: string
+  /** Read unless false. */
+  seen?: boolean | null
+  /** The folder the messages are in, when it is not the thread's. */
+  folder?: string
+  /** Ids of its messages or feed items, to mark only those. */
+  message_ids?: string[]
+  /** A feed's items by key, as mobile names them. */
+  item_keys?: string[]
+}
+
+/**
+ * `mail.markStarred`: star or unstar a thread, some of its messages, or
+ * feed items.
+ */
+export type MailMarkStarredParams = {
+  thread_id?: string
+  /** Starred unless false. */
+  starred?: boolean | null
+  /** The folder the messages are in, when it is not the thread's. */
+  folder?: string
+  /** Ids of its messages or feed items, to mark only those. */
+  message_ids?: string[]
+  /** A feed's items by key, as mobile names them. */
+  item_keys?: string[]
+}
+
+/**
+ * `mail.move` and `mail.copy`: a thread, or some of its messages, to
+ * another folder.
+ */
+export type MailMoveParams = {
+  thread_id?: string
+  target_folder_id?: string
+  /**
+   * The account the folder is in; `mail.move` takes empty for the
+   * thread's own, `mail.copy` needs one.
+   */
+  target_account_id?: string
+  /** Ids of its messages, to move or copy only those. */
+  message_ids?: string[]
+}
+
+/** `mail.parseRule`: a shared rule, read back. */
+export type MailParseRuleParams = {
+  source: string
+}
+
+/** `mail.replaceTag`: rename a tag everywhere, or delete it. */
+export type MailReplaceTagParams = {
+  tag?: string
+  /** What it becomes; none deletes it. */
+  to?: string | null
+  /** Saved searches, answered as they read after. */
+  queries?: string[]
+}
+
+/** `mail.stopRule`: a command on one rule. */
+export type MailRuleIdParams = {
+  id: string
+}
+
+/** `mail.ruleMatches` and `mail.runRule`: a rule over the mail already here. */
+export type MailRuleRunParams = {
+  id: string
+  /** The rule as the editor shows it: refused unless it still is. */
+  expected_rule?: Rule | null
+  /**
+   * `mail.runRule`: only this mail, as testing the rule answered it with
+   * its uids (what was shown for approval), rather than all it matches.
+   */
+  only?: RuleRunScope[] | null
+}
+
+/** `mail.ruleSource`: a rule, as text to share. */
+export type MailRuleSourceParams = {
+  rule: Rule
+}
+
+/**
+ * `mail.saveDraft`: a draft to keep, which need not have a recipient
+ * yet.
+ */
+export type MailSaveDraftParams = {
+  account_id?: string
+  to?: string
+  cc?: string
+  bcc?: string
+  subject?: string
+  body?: string
+  html?: string
+  in_reply_to?: string
+  references?: string
+  reply_to?: string
+  /** The address it goes from, an alias's or the account's. */
+  from?: string
+  /** The draft, so a later save replaces it. */
+  draft_id?: string
+  /**
+   * End-to-end encrypt it (PGP/MIME): refused rather than sent in
+   * the clear when a recipient has no key.
+   */
+  encrypt?: boolean
+  /**
+   * The user turned encryption off. Without it, a reply to
+   * encrypted mail, or a draft saved encrypted, stays encrypted
+   * whatever `encrypt` says. Not about the body's format.
+   */
+  plain?: boolean
+  /**
+   * Sign it; left out follows the account's "Sign unencrypted
+   * mail".
+   */
+  sign?: boolean | null
+  attachments?: MailAttachmentParams[] | null
+}
+
+/** `mail.send`: a message to send. */
+export type MailSendParams = {
+  account_id?: string
+  to?: string
+  cc?: string
+  bcc?: string
+  subject?: string
+  body?: string
+  html?: string
+  in_reply_to?: string
+  references?: string
+  reply_to?: string
+  /** The address it goes from, an alias's or the account's. */
+  from?: string
+  /** The `Message-ID` it goes out with, the composer's own. */
+  message_id?: string
+  /**
+   * End-to-end encrypt it (PGP/MIME): refused rather than sent in
+   * the clear when a recipient has no key.
+   */
+  encrypt?: boolean
+  /**
+   * The user turned encryption off. Without it, a reply to
+   * encrypted mail, or a draft saved encrypted, stays encrypted
+   * whatever `encrypt` says. Not about the body's format.
+   */
+  plain?: boolean
+  /**
+   * Sign it; left out follows the account's "Sign unencrypted
+   * mail".
+   */
+  sign?: boolean | null
+  attachments?: MailAttachmentParams[] | null
+}
+
+/** `mail.setRules`: every rule, replacing them. */
+export type MailSetRulesParams = {
+  rules: Rule[]
+  /**
+   * The rules as the editor last read them: saved only while they still
+   * are, else the answer says `conflict`.
+   */
+  expected_rules?: Rule[] | null
+}
+
+/** `mail.setTags`: tags on a thread. */
+export type MailSetTagsParams = {
+  thread_id?: string
+  /** The folder it is seen in, when not its own. */
+  folder?: string
+  add?: string[]
+  remove?: string[]
+}
+
+/** `mail.starredItems`: a page of the Starred view. */
+export type MailStarredItemsParams = {
+  query?: string
+  /** `all` when left out. */
+  filter?: string | null
+  /** Only threads with attachments. */
+  attachments?: boolean
+  /** 200 when left out. */
+  limit?: number | null
+  /** Where the last page ended. */
+  before_cursor?: string | null
+}
+
+/**
+ * `mail.suggestContacts`: correspondents, for autocomplete and the
+ * Contacts panel.
+ */
+export type MailSuggestContactsParams = {
+  /** One account's correspondents; empty for every account's. */
+  account?: string
+  query?: string
+  /** How many; none is 8. */
+  limit?: number | null
+  /** The order: frequency when empty. */
+  sort?: string
+  /** For the Contacts panel rather than autocomplete. */
+  directory?: boolean
+  /** Only addresses no address book holds. */
+  unsaved?: boolean
+  /** Which collected addresses autocomplete offers. */
+  from?: string
+}
+
+/** `mail.sync`: bring a folder, or a feed account's feeds, up to date. */
+export type MailSyncParams = {
+  account_id?: string
+  /** The folder; empty is the inbox. */
+  folder?: string
+}
+
+/** `mail.threadList` and `mail.search`: a page of threads. */
+export type MailThreadListParams = {
+  /**
+   * An account, `unified` for the unified view, or `view:<id>` for a
+   * smart folder.
+   */
+  account_id?: string
+  /** The folder; empty is the inbox. */
+  folder_id?: string
+  /** The unified view's folder role; empty is the folder. */
+  folder_role?: string
+  query?: string
+  scope?: string
+  /** `unread`, `starred` or empty. */
+  filter?: string
+  /** Only threads with attachments. */
+  attachments?: boolean
+  /** The page's cursor: empty for the first. */
+  before_cursor?: string
+  /** Threads per page; none, or not above zero, is the default. */
+  limit?: number | null
+  /** Also sync the folder, in the background. */
+  refresh?: boolean
+}
+
+/** `mail.threadRead`: a page of a thread. */
+export type MailThreadReadParams = {
+  thread_id?: string
+  /** Messages per page; none reads the whole thread. */
+  limit?: number | null
+  /** The page's cursor: empty for the first. */
+  before_cursor?: string
+  for_print?: boolean
+}
 
 /**
  * A message's OpenPGP status as the frontend gets it: stored facts plus what
@@ -670,9 +1428,71 @@ export type NamedSignature = {
   html: string
 }
 
+/** The params of a command that reads none. */
+export type NoParams = Record<string, never>
+
 export type Person = {
   name: string
   addr: string
+}
+
+/** `tasks.restore` and `calendar.restore`: undo a delete. */
+export type RestoreParams = {
+  /** The `restore` the delete answered, as it was. */
+  restore?: unknown
+}
+
+/** `rss.addFeed`: subscribe a feed account to a feed. */
+export type RssAddFeedParams = {
+  account_id?: string
+  feed_url?: string
+  /** The folder to file it in; left out keeps a re-added feed's own. */
+  folder?: string | null
+  /**
+   * Its own settings; left out, a re-added feed keeps its own and a new
+   * one has the defaults.
+   */
+  settings?: FeedSettings | null
+}
+
+/** `rss.removeFeed`: unsubscribe from a feed. */
+export type RssFeedParams = {
+  /** The feed's thread id. */
+  thread_id?: string
+}
+
+/** `rss.feedSettings`: a feed's settings, read or written. */
+export type RssFeedSettingsParams = {
+  thread_id?: string
+  /** Left out, they are only read. */
+  settings?: FeedSettings | null
+}
+
+/** `rss.moveFeed`: a feed to another feed account. */
+export type RssMoveFeedParams = {
+  thread_id?: string
+  /** The account; `target_account` names it too. */
+  target_account_id?: string
+  target_account?: string
+  /**
+   * Left out, the feed keeps its folder within the account, and has none
+   * in another.
+   */
+  folder?: string | null
+}
+
+/** `rss.renameFeed`: a feed's title. */
+export type RssRenameFeedParams = {
+  thread_id?: string
+  /** Empty restores the feed's own. */
+  title?: string
+}
+
+/** `rss.setFeedFolder`: the folder a feed is filed in. */
+export type RssSetFeedFolderParams = {
+  thread_id?: string
+  /** Empty files it in none. */
+  folder?: string
 }
 
 /**
@@ -785,6 +1605,17 @@ export type RuleLogEntry = {
   detail: string
 }
 
+/**
+ * Mail a run over existing mail may take in one folder, as `test_rule`
+ * answered `with_uids`: what was shown for approval.
+ */
+export type RuleRunScope = {
+  account: string
+  folder: string
+  uidvalidity?: number | null
+  uids?: number[]
+}
+
 export type RuleSource = {
   source: string
 }
@@ -810,12 +1641,61 @@ export type ScheduledContent = {
   attachments: ScheduledFile[]
 }
 
+/** `scheduled.create`: a message to keep in the outbox and send later. */
+export type ScheduledCreateParams = {
+  account_id?: string
+  to?: string
+  cc?: string
+  bcc?: string
+  subject?: string
+  body?: string
+  html?: string
+  in_reply_to?: string
+  references?: string
+  reply_to?: string
+  /** The address it goes from, an alias's or the account's. */
+  from?: string
+  /** The `Message-ID` it goes out with, the composer's own. */
+  message_id?: string
+  /**
+   * End-to-end encrypt it (PGP/MIME): refused rather than sent in
+   * the clear when a recipient has no key.
+   */
+  encrypt?: boolean
+  /**
+   * The user turned encryption off. Without it, a reply to
+   * encrypted mail, or a draft saved encrypted, stays encrypted
+   * whatever `encrypt` says. Not about the body's format.
+   */
+  plain?: boolean
+  /**
+   * Sign it; left out follows the account's "Sign unencrypted
+   * mail".
+   */
+  sign?: boolean | null
+  attachments?: MailAttachmentParams[] | null
+  /** Its outbox id, the composer's own. */
+  id?: string
+  /** When to send it, in Unix seconds: in the future. */
+  send_at?: number | null
+  /** The draft it replaces, which goes once it is kept. */
+  draft_id?: string
+}
+
 /** A file attached to a scheduled message, inline images left out. */
 export type ScheduledFile = {
   filename: string
   mime: string
   /** Bytes. */
   size: number
+}
+
+/**
+ * `scheduled.read`, `scheduled.cancel` and `scheduled.dismiss`: a message
+ * in the outbox.
+ */
+export type ScheduledIdParams = {
+  id: string
 }
 
 /** A message waiting to be sent, or one that needs the user. */
@@ -844,6 +1724,24 @@ export type ScheduledList = {
 }
 
 /**
+ * `scheduled.reschedule` and `scheduled.sendNow`: when to send a message
+ * in the outbox.
+ */
+export type ScheduledRescheduleParams = {
+  id: string
+  /** In Unix seconds, in the future; `scheduled.sendNow` sends at once. */
+  send_at?: number | null
+  /** Send one whose earlier send may have gone out after all. */
+  confirm_uncertain?: boolean
+}
+
+/** `search.build`: the search form's fields, as a search's text. */
+export type SearchBuildParams = {
+  /** None is a form left empty. */
+  fields?: SearchFields | null
+}
+
+/**
  * The search options form: one field per operator, read from and written
  * back to query text so the text stays the single source of truth. A term the
  * form has no field for (a second `from:`, `is:read`) is kept verbatim in
@@ -866,6 +1764,11 @@ export type SearchFields = {
   unread: boolean
   starred: boolean
   has_attachment: boolean
+}
+
+/** `search.parse`: a search's text, as the search form's fields. */
+export type SearchParseParams = {
+  query?: string
 }
 
 /** The `mail.send` answer: the message went out, though maybe not to everyone. */
@@ -1008,6 +1911,85 @@ export type TaskPage = {
   /** The thread asked for. */
   thread_id?: string
   tasks: TaskItem[]
+}
+
+/** `tasks.create`: a new task, perhaps pointing at a message. */
+export type TasksCreateParams = {
+  list_id?: string
+  title?: string
+  notes?: string
+  /** When it is due, in Unix seconds; 0 for no date. */
+  due_at?: number
+  /**
+   * Whether the due date has a time of day; none leaves it as the list
+   * keeps it.
+   */
+  due_has_time?: boolean | null
+  /** The account, thread and message it points at, if any. */
+  account?: string
+  thread_id?: string
+  message_id?: string
+}
+
+/** `tasks.delete`. */
+export type TasksDeleteParams = {
+  task_id: string
+}
+
+/** `tasks.forThread`: the tasks that point at a thread. */
+export type TasksForThreadParams = {
+  thread_id: string
+}
+
+/** `tasks.items`: a list's tasks. */
+export type TasksItemsParams = {
+  list_id: string
+  include_completed?: boolean
+}
+
+/** `tasks.listCreate`: a new local list. */
+export type TasksListCreateParams = {
+  title?: string
+}
+
+/** `tasks.listDelete` and `tasks.clearCompleted`: a command on one list. */
+export type TasksListParams = {
+  list_id: string
+}
+
+/** `tasks.listRename`. */
+export type TasksListRenameParams = {
+  list_id: string
+  title: string
+}
+
+/** `tasks.listReorder`: every list, in its new order. */
+export type TasksListReorderParams = {
+  list_ids: string[]
+}
+
+/** `tasks.reorder`: a list's tasks, in their new order. */
+export type TasksReorderParams = {
+  list_id: string
+  task_ids: string[]
+}
+
+/** `tasks.setDone`. */
+export type TasksSetDoneParams = {
+  task_id: string
+  done: boolean
+}
+
+/** `tasks.update`: a patch, so a field left out is left alone. */
+export type TasksUpdateParams = {
+  task_id: string
+  title?: string | null
+  notes?: string | null
+  /** When it is due, in Unix seconds; 0 for no date. */
+  due_at?: number | null
+  due_has_time?: boolean | null
+  /** Another list to move it to. */
+  list_id?: string | null
 }
 
 /**

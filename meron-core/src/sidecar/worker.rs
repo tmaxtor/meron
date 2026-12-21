@@ -6,21 +6,40 @@
 //! sit in the environment or on disk comes in the first line on stdin instead:
 //!
 //!   {"bootstrap":{"db_key":<64 hex chars, or null>,
-//!                 "accounts":[{"id":..,"email":..,"name":..,
-//!                              "imap":{"host":..,"port":993,"security":"tls"},
+//!                 "accounts":[{"id":..,"email":..,"name":..,"username":..,
+//!                              "auth":"password",
+//!                              "imap":{"host":..,"port":993,"security":"tls",
+//!                                      "cert_pin":..},
 //!                              "smtp":{"host":..,"port":465,"security":"tls"}}],
-//!                 "secrets":{<account>:{"password":..}}}}
+//!                 "secrets":{<account>:{"password":..}},
+//!                 "guard":{"trusted":[{"host":..,"port":993}]},
+//!                 "any_host":false}}
 //!
 //! The server decides which mail accounts a user has: the worker writes the
 //! `accounts` it is given into the store before loading them (`security` is
-//! `tls`, `starttls` or `none`), removes stored ones the list leaves out, and
-//! refuses to add or remove any itself. Names are set when an account is
+//! `tls`, `starttls` or `none`; `username`, when not the address, and a
+//! certificate pin may be left out; `auth` is `password`, the default, or
+//! `gmail_oauth` or `outlook_oauth`, whose secrets are `access_token` and
+//! `refresh_token`, with the access token's `token_expires_at`), removes
+//! stored ones the list leaves out,
+//! and refuses to add or remove any itself. Names are set when an account is
 //! created; after that they are the user's.
+//! With a `guard`, the worker connects to servers other than the `trusted`
+//! ones (the administrator's own) on public addresses only. With `any_host`,
+//! the user's mailboxes may be on servers of theirs, so the worker shows them
+//! a server's certificate to pin (`account.probeCert`) and the servers an
+//! address suggests (`account.autodiscover`), reaching them as the guard
+//! allows, HTTP lookups included.
 //! The server keeps the credentials, not the worker: when the core changes one
-//! (a refreshed OAuth token), the worker reports it as `worker.secrets`, for the
-//! server to hand the next worker. Nothing runs in the background: no IDLE, body
-//! prefetch, polls, device sync or scheduled sending. On closing stdin the worker
-//! finishes the requests it was given, and the work they started, then exits.
+//! (a refreshed OAuth token), the worker reports it as `worker.secrets`, with
+//! the access token's `token_expires_at`, for the server to hand the next
+//! worker. The server runs an OAuth sign-in through the worker (`oauth.mailbox`,
+//! `oauth.authorizeUrl`, `oauth.exchangeCode`, which reach the provider's own
+//! endpoints only), and asks it for an OAuth mailbox's current access token
+//! (`worker.accessToken`); it forwards none of these from a client. Nothing
+//! runs in the background: no IDLE, body prefetch, polls, device sync or
+//! scheduled sending. On closing stdin the worker finishes the requests it was
+//! given, and the work they started, then exits.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -40,6 +59,10 @@ use crate::{StdinLines, Writer, announce_store_upgrade, emit, serve};
 
 /// How long a closing worker waits for the requests it was given.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Whether the user's mailboxes may be on servers of their choosing, as the
+/// bootstrap says.
+static ANY_HOST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 pub(crate) fn enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -67,31 +90,137 @@ pub(crate) fn refusal(req: &Request) -> Option<&'static str> {
             "caldav.",
             "carddav.",
             "googleTasks.",
+            // Feeds and OpenPGP key lookups reach hosts of the user's
+            // choosing; a worker reaches only the servers the gateway names.
+            "rss.",
+            "pgp.",
         ]
             .iter()
             .any(|prefix| method.starts_with(prefix))
+        // A mailbox's OAuth sign-in, which the server runs, is all of OAuth a
+        // worker does: the provider's endpoints, for a mailbox only.
+        || oauth_refused(method, &req.params)
         || matches!(
             method,
             "account.connect"
                 | "account.addRss"
                 | "account.remove"
-                // Where the server connects is its administrator's choice: a
-                // user-set proxy, alias server or probe would reach hosts of
-                // the user's choosing from inside the server's network.
+                // Where an account connects the server keeps with the account;
+                // a user-set proxy or alias server would reach hosts of the
+                // user's choosing from inside the server's network.
                 | "account.setProxy"
+                // A pin is the server's to keep, with the account's servers.
                 | "account.setCertPin"
-                | "account.probeCert"
-                | "account.autodiscover"
                 | "account.setAliasSmtp"
                 | "account.addLocal"
                 | "account.localBackup"
                 | "account.localRestore"
+                // Files by path: a worker reads and writes none for a user.
+                | "eml.read"
+                | "messages.saveRaw"
+                | "messages.saveRawBatch"
+                | "messages.exportUids"
+                | "calendar.previewImport"
+                | "calendar.importIcs"
+                | "calendar.exportIcs"
+                // Another host, of the app's choosing.
+                | "changelog.fetch"
+                // Rules go through mail.setRules, which checks them; a worker
+                // watches no folder.
+                | "rules.set"
+                | "rules.create"
+                | "rules.create_many"
+                | "rules.update"
+                | "mail.folderSetNotify"
+                | "folders.setNotify"
+                // The old compose commands, which take attachments by path
+                // without asking whether the host reads local files.
+                | "send"
+                | "save_draft"
+                | "discard_draft"
         )
-        // Nor a proxy of the user's choosing, set as a setting.
+        // A server's certificate, where mailboxes may be on servers of the
+        // user's choosing, reached as the guard allows: through no proxy of
+        // the request's (the app-wide one a worker can't set).
+        // The servers an address suggests, only where they may be the user's:
+        // autodiscovery fetches files and greets servers its domain names.
+        || (method == "account.autodiscover" && !ANY_HOST.get().copied().unwrap_or(false))
+        || (method == "account.probeCert"
+            && !(ANY_HOST.get().copied().unwrap_or(false)
+                && !matches!(
+                    meron_core::proxy::ProxyChoice::from_json(&req.params["proxy"]),
+                    meron_core::proxy::ProxyChoice::Custom(_)
+                )))
+        // Nor an alias's own SMTP server, set with the whole alias list.
+        || (method == "account.setAliases" && aliases_name_a_server(&req.params))
+        // Nor a setting the core acts on that has a setter of its own, which
+        // checks it (a proxy of the user's choosing, rules that read bodies
+        // or local folders, keyservers over plain HTTP), or that is the
+        // core's own bookkeeping.
         || (method == "app.prefsSet"
-            && req.params.get("key").and_then(serde_json::Value::as_str)
-                == Some(meron_core::proxy::SETTING_KEY));
+            && req
+                .params
+                .get("key")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(guarded_setting));
     refused.then_some("not available in a worker")
+}
+
+/// `worker.accessToken {account}`: an OAuth mailbox's access token, renewed
+/// first if it is about to expire (and reported, as `worker.secrets`), for the
+/// server's own IMAP connection to the mailbox (its new-mail watch). The server
+/// asks for it; a client can't.
+pub(crate) async fn access_token(engine: &Arc<Engine>, params: &Value) -> anyhow::Result<Value> {
+    let account = params
+        .get("account")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let creds = engine.ensure_valid_creds(account).await?;
+    if !creds.is_oauth() {
+        anyhow::bail!("account {account} signs in with a password");
+    }
+    Ok(json!({
+        "user": creds.user,
+        "access_token": creds.access_token.unwrap_or_default(),
+        "token_expires_at": creds.token_expires_at,
+    }))
+}
+
+/// Whether a worker refuses an OAuth command: all but the steps of a
+/// mailbox's sign-in at Gmail or Outlook, which the server runs.
+fn oauth_refused(method: &str, params: &Value) -> bool {
+    method.starts_with("oauth.")
+        && !(matches!(
+            method,
+            "oauth.mailbox" | "oauth.authorizeUrl" | "oauth.exchangeCode"
+        ) && matches!(
+            params.get("provider").and_then(Value::as_str),
+            Some("gmail" | "outlook")
+        ))
+}
+
+/// Settings a worker's `app.prefsSet` may not write: the ones that only their
+/// own commands, which check them, or the core itself write.
+fn guarded_setting(key: &str) -> bool {
+    key == meron_core::proxy::SETTING_KEY
+        || matches!(
+            key,
+            "rules" | "sync_scope" | "forwarding_device" | "files_backfill"
+        )
+        || key.starts_with("openpgp_")
+}
+
+/// Whether an `account.setAliases` list gives any alias an SMTP server of its
+/// own, which `account.setAliasSmtp` would refuse.
+fn aliases_name_a_server(params: &serde_json::Value) -> bool {
+    params
+        .get("aliases")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|aliases| {
+            aliases
+                .iter()
+                .any(|alias| alias.get("smtp").is_some_and(|smtp| !smtp.is_null()))
+        })
 }
 
 #[derive(Deserialize)]
@@ -109,7 +238,35 @@ struct Bootstrap {
     #[serde(default)]
     accounts: Option<Vec<ProvidedAccount>>,
     #[serde(default)]
-    secrets: HashMap<String, Secrets>,
+    secrets: HashMap<String, ProvidedSecret>,
+    /// Where the worker may connect, if the server limits it.
+    #[serde(default)]
+    guard: Option<Guard>,
+    #[serde(default)]
+    any_host: bool,
+}
+
+#[derive(Deserialize)]
+struct Guard {
+    /// The servers reached wherever they are.
+    #[serde(default)]
+    trusted: Vec<TrustedServer>,
+}
+
+#[derive(Deserialize)]
+struct TrustedServer {
+    host: String,
+    port: u16,
+}
+
+/// An account's secrets as the server provides them: an OAuth account's with
+/// when its access token expires (0, or left out, for unknown).
+#[derive(Deserialize)]
+struct ProvidedSecret {
+    #[serde(flatten)]
+    secrets: Secrets,
+    #[serde(default)]
+    token_expires_at: i64,
 }
 
 /// A mail account as the server provides it.
@@ -119,6 +276,13 @@ struct ProvidedAccount {
     email: String,
     #[serde(default)]
     name: String,
+    /// Who the mailbox signs in as, when not its address.
+    #[serde(default)]
+    username: Option<String>,
+    /// How it signs in: `password` (the default), `gmail_oauth` or
+    /// `outlook_oauth`.
+    #[serde(default)]
+    auth: Option<String>,
     imap: Endpoint,
     smtp: Endpoint,
 }
@@ -128,6 +292,9 @@ struct Endpoint {
     host: String,
     port: u16,
     security: Security,
+    /// A certificate the user accepted for the server.
+    #[serde(default)]
+    cert_pin: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -150,26 +317,54 @@ impl Security {
 }
 
 impl ProvidedAccount {
-    fn write(&self, conn: &rusqlite::Connection) -> anyhow::Result<()> {
+    /// How the account signs in, as `Creds` keeps it; none for an unknown way.
+    fn auth_type(&self) -> Option<&'static str> {
+        match self.auth.as_deref() {
+            None | Some("" | "password") => Some("password"),
+            Some("gmail_oauth") => Some("gmail_oauth"),
+            Some("outlook_oauth") => Some("outlook_oauth"),
+            Some(_) => None,
+        }
+    }
+
+    /// Writes the account to the store; `token_expires_at` is when the
+    /// access token the server provides expires.
+    fn write(&self, conn: &rusqlite::Connection, token_expires_at: i64) -> anyhow::Result<()> {
         use rusqlite::OptionalExtension;
+        let auth_type = self
+            .auth_type()
+            .ok_or_else(|| anyhow::anyhow!("account {}: unknown auth", self.id))?;
         // The server names a new account; renaming it, or the name mail goes
         // out under, is then the user's to do.
-        let (display_name, sender_name) = conn
+        let (display_name, sender_name, config) = conn
             .query_row(
-                "SELECT display_name, sender_name FROM accounts WHERE id = ?1",
+                "SELECT display_name, sender_name, config FROM accounts WHERE id = ?1",
                 [&self.id],
                 |row| {
                     Ok((
                         row.get::<_, Option<String>>(0)?.unwrap_or_default(),
                         row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                        row.get::<_, Option<String>>(2)?.unwrap_or_default(),
                     ))
                 },
             )
             .optional()?
-            .unwrap_or_else(|| (self.name.clone(), self.name.clone()));
+            .unwrap_or_else(|| (self.name.clone(), self.name.clone(), String::new()));
+        // A grant the provider refused stays refused (it names the refresh
+        // token): the account asks to be reconnected, not every worker to
+        // ask the provider again.
+        let rejected_grant = serde_json::from_str::<Value>(&config)
+            .ok()
+            .and_then(|config| config["rejected_grant"].as_str().map(str::to_string))
+            .filter(|fingerprint| !fingerprint.is_empty());
+        let provider = match auth_type {
+            "gmail_oauth" => "gmail",
+            "outlook_oauth" => "outlook",
+            _ => "imap",
+        };
         let meta = store::AccountMeta {
             engine: "mail".into(),
-            provider: "imap".into(),
+            provider: provider.into(),
             email: self.email.clone(),
             display_name,
             avatar_url: String::new(),
@@ -180,7 +375,11 @@ impl ProvidedAccount {
         let creds = imap::Creds {
             host: self.imap.host.clone(),
             port: self.imap.port,
-            user: self.email.clone(),
+            user: self
+                .username
+                .clone()
+                .filter(|user| !user.is_empty())
+                .unwrap_or_else(|| self.email.clone()),
             password: String::new(),
             tls,
             starttls,
@@ -188,18 +387,18 @@ impl ProvidedAccount {
             smtp_port: self.smtp.port,
             smtp_tls,
             smtp_starttls,
-            auth_type: "password".into(),
+            auth_type: auth_type.into(),
             access_token: None,
             refresh_token: None,
-            token_expires_at: 0,
+            token_expires_at,
             oauth_client_id: String::new(),
             oauth_client_secret: String::new(),
             oauth_token_url: String::new(),
             oauth_scope: String::new(),
             proxy: Default::default(),
-            cert_pin: None,
-            smtp_cert_pin: None,
-            rejected_grant: None,
+            cert_pin: self.imap.cert_pin.clone().filter(|pin| !pin.is_empty()),
+            smtp_cert_pin: self.smtp.cert_pin.clone().filter(|pin| !pin.is_empty()),
+            rejected_grant,
         };
         store::upsert_account(conn, &self.id, &meta, &creds)
     }
@@ -210,6 +409,7 @@ impl ProvidedAccount {
 fn provide_accounts(
     conn: &rusqlite::Connection,
     accounts: &[ProvidedAccount],
+    expires: &HashMap<String, i64>,
 ) -> anyhow::Result<()> {
     let stored: Vec<String> = conn
         .prepare("SELECT id FROM accounts WHERE engine = 'mail'")?
@@ -223,7 +423,7 @@ fn provide_accounts(
         }
     }
     for account in accounts {
-        account.write(conn)?;
+        account.write(conn, expires.get(&account.id).copied().unwrap_or(0))?;
         // Mail leaves through the server's SMTP only: an alias given its own
         // server before the account was provided loses it.
         for alias in store::account_aliases(conn, &account.id)? {
@@ -243,9 +443,13 @@ struct SecretReports {
 }
 
 impl SecretReports {
-    fn report(&self, account: &str, secrets: Option<&Secrets>) {
+    fn report(&self, account: &str, secrets: Option<&Secrets>, token_expires_at: i64) {
         self.pending.fetch_add(1, Ordering::SeqCst);
-        let detail = json!({ "account": account, "secrets": secrets });
+        let detail = json!({
+            "account": account,
+            "secrets": secrets,
+            "token_expires_at": token_expires_at,
+        });
         if self.send.send(detail).is_err() {
             self.pending.fetch_sub(1, Ordering::SeqCst);
         }
@@ -257,6 +461,8 @@ impl SecretReports {
 struct WorkerHost {
     db_key: Option<String>,
     accounts: Option<Vec<ProvidedAccount>>,
+    /// When each account's provided access token expires.
+    expires: HashMap<String, i64>,
     secrets: Mutex<HashMap<String, Secrets>>,
     reports: SecretReports,
 }
@@ -269,7 +475,7 @@ impl EngineHost for WorkerHost {
             announce_store_upgrade,
         )?;
         if let Some(accounts) = &self.accounts {
-            provide_accounts(&conn, accounts)?;
+            provide_accounts(&conn, accounts, &self.expires)?;
         }
         Ok(conn)
     }
@@ -282,7 +488,7 @@ impl EngineHost for WorkerHost {
 
     fn store_secret(
         &self,
-        _conn: &rusqlite::Connection,
+        conn: &rusqlite::Connection,
         account: &str,
         secrets: &Secrets,
     ) -> anyhow::Result<()> {
@@ -290,7 +496,18 @@ impl EngineHost for WorkerHost {
             .lock()
             .unwrap()
             .insert(account.to_string(), secrets.clone());
-        self.reports.report(account, Some(secrets));
+        // Saved with the account just before its secrets are (a refresh).
+        let token_expires_at = conn
+            .query_row(
+                "SELECT json_extract(config, '$.token_expires_at') FROM accounts WHERE id = ?1",
+                [account],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        self.reports
+            .report(account, Some(secrets), token_expires_at);
         Ok(())
     }
 
@@ -305,7 +522,7 @@ impl EngineHost for WorkerHost {
 
     fn delete_secret(&self, _conn: &rusqlite::Connection, account: &str) -> anyhow::Result<()> {
         self.secrets.lock().unwrap().remove(account);
-        self.reports.report(account, None);
+        self.reports.report(account, None, 0);
         Ok(())
     }
 }
@@ -346,6 +563,22 @@ pub(crate) async fn run(out: Writer) {
         _ => return,
     };
 
+    if let Some(guard) = &bootstrap.guard {
+        meron_core::net_guard::install(meron_core::net_guard::NetGuard {
+            trusted: guard
+                .trusted
+                .iter()
+                .map(|server| {
+                    (
+                        server.host.trim_end_matches('.').to_ascii_lowercase(),
+                        server.port,
+                    )
+                })
+                .collect(),
+        });
+    }
+    let _ = ANY_HOST.set(bootstrap.any_host);
+
     // Decrypted attachments last as long as the worker: the server runs one
     // worker per profile at a time, so none other shows them.
     clear_decrypted_attachments();
@@ -362,10 +595,30 @@ pub(crate) async fn run(out: Writer) {
             }
         })
     };
+    if let Some(account) = bootstrap
+        .accounts
+        .iter()
+        .flatten()
+        .find(|account| account.auth_type().is_none())
+    {
+        let message = format!("bad bootstrap: account {} has an unknown auth", account.id);
+        return fatal(&out, &message).await;
+    }
+    let expires = bootstrap
+        .secrets
+        .iter()
+        .map(|(account, secret)| (account.clone(), secret.token_expires_at))
+        .collect();
+    let secrets = bootstrap
+        .secrets
+        .into_iter()
+        .map(|(account, secret)| (account, secret.secrets))
+        .collect();
     let host = WorkerHost {
         db_key: bootstrap.db_key,
         accounts: bootstrap.accounts,
-        secrets: Mutex::new(bootstrap.secrets),
+        expires,
+        secrets: Mutex::new(secrets),
         reports: SecretReports {
             send,
             pending: pending.clone(),
@@ -377,6 +630,11 @@ pub(crate) async fn run(out: Writer) {
         Ok(engine) => Arc::new(engine),
         Err(e) => return fatal(&out, &format!("store init: {e:#}")).await,
     };
+    // Both apps read this store: a setting one of them set before the two
+    // were paired gets the other's spelling, for the core's own checks too.
+    if let Err(e) = meron_core::sync::fill_paired_settings(&engine.db.lock().unwrap(), None) {
+        eprintln!("pair settings: {e:#}");
+    }
     // Headers only: a body is fetched when its message is opened.
     engine.prefetch_bodies.store(false, Ordering::Relaxed);
     {
@@ -407,18 +665,82 @@ pub(crate) async fn run(out: Writer) {
     if drained.is_err() {
         // Exit now, before a request still running writes another decrypted
         // attachment.
-        eprintln!("meron-core: worker closed with requests still running");
+        meron_core::elog!("meron-core: worker closed with requests still running");
         std::process::exit(1);
     }
 }
 
 fn clear_decrypted_attachments() {
     if let Err(e) = meron_core::parse::reset_secure_media() {
-        eprintln!("meron-core: can't clear decrypted attachments: {e}");
+        meron_core::elog!("meron-core: can't clear decrypted attachments: {e}");
     }
 }
 
 async fn fatal(out: &Writer, message: &str) {
-    eprintln!("meron-core: {message}");
+    meron_core::elog!("meron-core: {message}");
     emit(out, "core.fatal", json!({ "message": message })).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{aliases_name_a_server, guarded_setting, oauth_refused};
+    use serde_json::json;
+
+    #[test]
+    fn only_a_mailbox_sign_in_is_oauth_a_worker_runs() {
+        for method in ["oauth.mailbox", "oauth.authorizeUrl", "oauth.exchangeCode"] {
+            for provider in ["gmail", "outlook"] {
+                assert!(
+                    !oauth_refused(method, &json!({ "provider": provider })),
+                    "{method} {provider}"
+                );
+            }
+            for provider in ["google_calendar", "google_tasks", ""] {
+                assert!(
+                    oauth_refused(method, &json!({ "provider": provider })),
+                    "{method} {provider}"
+                );
+            }
+            assert!(oauth_refused(method, &json!({})), "{method}");
+        }
+        for method in ["oauth.fetchPhoto", "oauth.configure"] {
+            assert!(
+                oauth_refused(method, &json!({ "provider": "gmail" })),
+                "{method}"
+            );
+        }
+        assert!(!oauth_refused("mail.sync", &json!({})));
+    }
+
+    #[test]
+    fn an_alias_list_naming_a_server_is_told_apart() {
+        assert!(!aliases_name_a_server(&json!({ "aliases": [] })));
+        assert!(!aliases_name_a_server(&json!({
+            "aliases": [{ "email": "me@example.com", "smtp": null }, { "email": "you@example.com" }]
+        })));
+        assert!(aliases_name_a_server(&json!({
+            "aliases": [{ "email": "me@example.com", "smtp": { "host": "10.0.0.1", "port": 25 } }]
+        })));
+    }
+
+    #[test]
+    fn settings_with_setters_of_their_own_are_guarded() {
+        for key in [
+            "proxy",
+            "rules",
+            "openpgp_key_sources",
+            "sync_scope",
+            "forwarding_device",
+        ] {
+            assert!(guarded_setting(key), "{key}");
+        }
+        for key in [
+            "theme",
+            "custom_views",
+            "remote_image_senders",
+            "tasks_enabled",
+        ] {
+            assert!(!guarded_setting(key), "{key}");
+        }
+    }
 }

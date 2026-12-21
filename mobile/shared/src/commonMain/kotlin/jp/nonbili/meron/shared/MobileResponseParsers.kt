@@ -415,7 +415,8 @@ data class ThreadListPage(
     val folderSynced: Boolean? = null,
     // The live server search failed, so these are only locally cached matches.
     val searchIncomplete: Boolean = false,
-    val unsyncedFolders: Map<String, String> = emptyMap(),
+    // (account, folder) pairs: a custom view can name several of one account.
+    val unsyncedFolders: List<Pair<String, String>> = emptyList(),
 )
 
 fun parseThreadListPage(responseJson: String): ThreadListPage {
@@ -440,7 +441,7 @@ fun parseThreadListPage(responseJson: String): ThreadListPage {
                     val folder = item as? JsonObject ?: return@mapNotNull null
                     val account = folder.stringField("account_id") ?: return@mapNotNull null
                     account to (folder.stringField("folder_id") ?: return@mapNotNull null)
-                }.toMap(),
+                },
     )
 }
 
@@ -1241,6 +1242,21 @@ private fun TaskItem.toSummary(): TaskSummary =
         threadId = threadId,
         messageId = messageId,
     )
+
+/** The address of the provider's page a server's OAuth sign-in
+ *  (`oauth.gmailBegin`, `oauth.outlookBegin`) answers with, and the sign-in's
+ *  state, which its redirect brings back. */
+fun parseServerOAuthBegin(responseJson: String): Pair<String, String> {
+    val result = requireCoreOk(responseJson)
+    val url = result.findJsonStringProperty("url").orEmpty()
+    val state = result.findJsonStringProperty("state").orEmpty()
+    if (url.isBlank() || state.isBlank()) throw RuntimeException("The server gave no sign-in page")
+    return url to state
+}
+
+/** The address of the mailbox a server's `oauth.completeRedirect` added or
+ *  reconnected. */
+fun parseServerOAuthComplete(responseJson: String): String = requireCoreOk(responseJson).findJsonStringProperty("email").orEmpty()
 
 private fun String.findJsonStringProperty(
     name: String,

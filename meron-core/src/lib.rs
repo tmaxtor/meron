@@ -24,6 +24,7 @@ pub mod log;
 pub mod mail_model;
 pub mod mcp_mail;
 pub mod message_source;
+pub mod net_guard;
 pub mod oauth;
 pub mod openpgp;
 pub mod parse;
@@ -36,7 +37,7 @@ pub mod reply;
 pub mod rss;
 pub mod search_query;
 pub mod secrets;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod secrets_portal;
 pub mod smtp;
 pub mod store;

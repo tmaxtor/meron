@@ -8,46 +8,33 @@ use std::sync::Arc;
 use super::marks::parse_uid;
 use super::read::{Target, mail_target};
 use super::send::message_request;
-use super::{CommandHost, str_param};
+use super::{CommandHost, MailDiscardDraftParams, MailSaveDraftParams};
 use crate::engine::{Engine, discard_draft, save_draft};
-
-/// The composer's fields a draft keeps by the same name. `draft_id` names
-/// the draft, so a later save replaces it.
-const FIELDS: &[&str] = &[
-    "to",
-    "cc",
-    "bcc",
-    "subject",
-    "body",
-    "html",
-    "in_reply_to",
-    "references",
-    "reply_to",
-    "from",
-    "draft_id",
-];
 
 /// Save the draft, replacing its earlier save. A draft need not have a
 /// recipient yet; its attachments are read as a send's are.
 pub(super) async fn save(
     engine: &Arc<Engine>,
     host: &dyn CommandHost,
-    params: &Value,
+    params: MailSaveDraftParams,
 ) -> anyhow::Result<Value> {
-    let request = message_request(params, FIELDS, host.reads_local_files())?;
+    let request = message_request(params.composed(), host.reads_local_files())?;
     save_draft(engine, &request).await?;
     Ok(json!({ "ok": true }))
 }
 
 /// Remove the draft `draft_id` of `account_id`, looked for first in the
 /// thread `thread_id` names when it is one of the account's.
-pub(super) async fn discard(engine: &Arc<Engine>, params: &Value) -> anyhow::Result<Value> {
-    let account = str_param(params, "account_id");
-    let draft_id = str_param(params, "draft_id");
+pub(super) async fn discard(
+    engine: &Arc<Engine>,
+    params: MailDiscardDraftParams,
+) -> anyhow::Result<Value> {
+    let account = params.account_id.as_str();
+    let draft_id = params.draft_id.as_str();
     if account.is_empty() || draft_id.trim().is_empty() {
         return Ok(json!({ "ok": true, "deleted": 0 }));
     }
-    let thread_key = thread_key(account, str_param(params, "thread_id"));
+    let thread_key = thread_key(account, &params.thread_id);
     let deleted = discard_draft(engine, account, draft_id, thread_key.as_deref()).await?;
     Ok(json!({ "ok": true, "deleted": deleted, "permanent": true }))
 }

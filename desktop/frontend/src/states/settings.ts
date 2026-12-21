@@ -1,3 +1,4 @@
+import { sanitizeCustomViews, type CustomView } from '../lib/customViews'
 import { threadWindowSession } from '../lib/windowSession'
 import { observable } from '@legendapp/state'
 import { invoke } from '../lib/bridge'
@@ -200,6 +201,8 @@ export type Settings = {
   remoteImageSenders: string[]
   /** Ordered user-created kanban boards. */
   kanbanBoards: KanbanBoard[]
+  /** Ordered user-created views, each merging chosen folders into one list. */
+  customViews: CustomView[]
   threadListWidth: number
   kanbanPaneWidth: number
   /** Pixel width used by every expanded kanban column. */
@@ -209,6 +212,12 @@ export type Settings = {
    * column is being dragged, instead of auto-scrolling toward the pointer.
    */
   kanbanLockScroll: boolean
+  /**
+   * Whether a conversation can open in a tab of its own (a notification, a
+   * Ctrl-click, a double click that keeps it). Off, each shows in Current, so
+   * one conversation is open at a time.
+   */
+  conversationTabs: boolean
   /** kanbanColumnKey -> whether the column is collapsed to a vertical bar. */
   kanbanMinimizedColumns: Record<string, boolean>
   /** Account ids hidden from the desktop side navigation. */
@@ -317,10 +326,12 @@ const DB_KEY = {
   signature: 'signature',
   remoteImageSenders: 'remote_image_senders',
   kanbanBoards: 'kanban_boards',
+  customViews: 'custom_views',
   threadListWidth: 'thread_list_width',
   kanbanPaneWidth: 'kanban_pane_width',
   kanbanColumnWidth: 'kanban_column_width',
   kanbanLockScroll: 'kanban_lock_scroll',
+  conversationTabs: 'conversation_tabs',
   kanbanMinimizedColumns: 'kanban_minimized_columns',
   hiddenSideNavAccounts: 'hidden_sidenav_accounts',
   showUnifiedInboxInSideNav: 'show_unified_inbox_in_sidenav',
@@ -564,10 +575,12 @@ export const settings$ = observable<Settings>({
   signature: '',
   remoteImageSenders: [],
   kanbanBoards: [],
+  customViews: [],
   threadListWidth: 350,
   kanbanPaneWidth: 33,
   kanbanColumnWidth: KANBAN_COLUMN_DEFAULT_WIDTH,
   kanbanLockScroll: false,
+  conversationTabs: true,
   kanbanMinimizedColumns: {},
   hiddenSideNavAccounts: [],
   showUnifiedInboxInSideNav: true,
@@ -667,6 +680,26 @@ const writeSeq = new Map<string, number>()
 // before the reload could overwrite them.
 export const WRITE_SESSION = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
 
+const lastWrite = new Map<string, Promise<unknown>>()
+
+/** How many writes of a setting this page has sent: a read started before
+ *  the count moved may hold a value older than the one now shown. */
+export function settingWrites(key: string): number {
+  return writeSeq.get(key) ?? 0
+}
+
+/** Settles once this page's writes of the settings sent so far have, failed
+ *  or not: a read sent after them sees them. */
+export async function settingWritesLanded(keys: string[]): Promise<void> {
+  await Promise.all(keys.map((key) => lastWrite.get(key)?.catch(() => {})))
+}
+
+/** Settles with the newest write of a setting: for callers whose next request
+ *  has the core read that setting. Rejects when the write failed. */
+export async function settingSaved(field: keyof typeof DB_KEY): Promise<void> {
+  await lastWrite.get(DB_KEY[field])
+}
+
 function persistSetting(key: string, value: unknown) {
   if (threadWindowSession) {
     void invoke('threadWindow.setSetting', { key, value }).catch(console.error)
@@ -674,7 +707,9 @@ function persistSetting(key: string, value: unknown) {
   }
   const seq = (writeSeq.get(key) ?? 0) + 1
   writeSeq.set(key, seq)
-  void invoke('app.prefsSet', { key, value, seq, session: WRITE_SESSION, notify_windows: true }).catch(() => {})
+  const write = invoke('app.prefsSet', { key, value, seq, session: WRITE_SESSION, notify_windows: true })
+  lastWrite.set(key, write)
+  void write.catch(() => {})
 }
 
 // Apply through hydration to validate/normalise the incoming value, then write
@@ -1184,6 +1219,9 @@ export function hydrateSettings(prefs: Record<string, unknown>) {
       settings$.kanbanBoards.set(boards)
     }
 
+    const customViews = sanitizeCustomViews(prefs[DB_KEY.customViews])
+    if (customViews) settings$.customViews.set(customViews)
+
     const threadListWidth = prefs[DB_KEY.threadListWidth]
     if (typeof threadListWidth === 'number' && Number.isFinite(threadListWidth)) {
       settings$.threadListWidth.set(Math.min(560, Math.max(280, threadListWidth)))
@@ -1201,6 +1239,10 @@ export function hydrateSettings(prefs: Record<string, unknown>) {
 
     if (typeof prefs[DB_KEY.kanbanLockScroll] === 'boolean') {
       settings$.kanbanLockScroll.set(prefs[DB_KEY.kanbanLockScroll] as boolean)
+    }
+
+    if (typeof prefs[DB_KEY.conversationTabs] === 'boolean') {
+      settings$.conversationTabs.set(prefs[DB_KEY.conversationTabs] as boolean)
     }
 
     const minimizedColumns = sanitizeBooleanMap(prefs[DB_KEY.kanbanMinimizedColumns])

@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -13,8 +15,9 @@ import (
 	"strings"
 )
 
-// userID names a user's profile folder: derived from the address they sign in
-// with, so the folder name gives the address away to no one browsing the disk.
+// userID is the id users who signed in before user records existed were
+// given, derived from their address; their profile folders are named by it.
+// New users get a random id (Users.create).
 func userID(email string) string {
 	sum := sha256.Sum256([]byte("meron-user:" + mailboxIdentity(email)))
 	return hex.EncodeToString(sum[:16])
@@ -69,7 +72,36 @@ func loadKeys(path string) (*Keys, error) {
 	if len(key) != 32 {
 		return nil, fmt.Errorf("%s: want 32 bytes, found %d", path, len(key))
 	}
+	if err := checkKeyPrivate(path); err != nil {
+		return nil, err
+	}
 	return &Keys{master: key}, nil
+}
+
+// checkKeyPrivate refuses a key others may read: it opens every user's data
+// for them. One systemd hands over (LoadCredential) is the service's alone
+// whatever its mode shows: systemd lets the service's user read it through
+// an ACL, whose mask is the mode's group bits.
+func checkKeyPrivate(path string) error {
+	if dir := os.Getenv("CREDENTIALS_DIRECTORY"); dir != "" {
+		// Where both lead, not how they're spelled: a link then ".." may
+		// lead out of the credentials.
+		resolvedDir, dirErr := filepath.EvalSymlinks(dir)
+		resolved, pathErr := filepath.EvalSymlinks(path)
+		if dirErr == nil && pathErr == nil {
+			if rel, err := filepath.Rel(resolvedDir, resolved); err == nil && filepath.IsLocal(rel) {
+				return nil
+			}
+		}
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return fmt.Errorf("%s can be read by other users (mode %04o): chmod 600 it", path, perm)
+	}
+	return nil
 }
 
 // storeKey is the user's raw SQLCipher key, as the worker bootstrap takes it.
@@ -81,3 +113,65 @@ func (k *Keys) storeKey(user string) string {
 
 // profileDir is where a user's store, media and caches live.
 func profileDir(data, user string) string { return filepath.Join(data, "users", user) }
+
+// cacheDir is the folder of the user's files kept only while the gateway
+// runs: mail images and attachments (media/, secure-media/), composer
+// uploads (outgoing/) and the worker's other caches (cache/).
+func cacheDir(cache, user string) string { return filepath.Join(cache, "media-cache", user) }
+
+// MailAccount is one mailbox in a user's store, as the worker bootstrap
+// takes it: the one a user signs in with, or one they added.
+type MailAccount struct {
+	ID    string   `json:"id"`
+	Email string   `json:"email"`
+	Name  string   `json:"name"`
+	IMAP  Endpoint `json:"imap"`
+	SMTP  Endpoint `json:"smtp"`
+	// Username is who the mailbox signs in as, when not its address.
+	Username string `json:"username,omitempty"`
+	// Auth is how it signs in: a password (empty), or through its
+	// provider's OAuth (authGmail, authOutlook), with tokens for secrets.
+	Auth string `json:"auth,omitempty"`
+}
+
+// The ways other than a password a mailbox signs in, as the core names them.
+const (
+	authGmail   = "gmail_oauth"
+	authOutlook = "outlook_oauth"
+)
+
+// passwordSecret is a password account's secret, in the core's shape.
+func passwordSecret(password string) json.RawMessage {
+	secret, _ := json.Marshal(map[string]string{"password": password})
+	return secret
+}
+
+// user is who the mailbox signs in to its servers as.
+func (a MailAccount) user() string {
+	if a.Username != "" {
+		return a.Username
+	}
+	return a.Email
+}
+
+// Credentials gives a worker the secrets of a user's mail accounts, in the
+// core's shape ({"password":..}). Where they come from is the provider's
+// business: today the password typed at sign-in, kept with the session; later
+// encrypted stored secrets, OAuth tokens or IMAP master-user auth.
+type Credentials interface {
+	Secrets(ctx context.Context, account string) (json.RawMessage, error)
+}
+
+// sessionPassword is the password the user signed in with, held for the
+// session only (sealed on disk by sessionStore), for every account they have.
+type sessionPassword string
+
+func (p sessionPassword) Secrets(context.Context, string) (json.RawMessage, error) {
+	return json.Marshal(map[string]string{"password": string(p)})
+}
+
+// signedInAccounts is what a web sign-in gives a user: the one mailbox they
+// signed in with, on the administrator's servers.
+func signedInAccounts(cfg Config, email string) []MailAccount {
+	return []MailAccount{{ID: mailAccount, Email: email, Name: email, IMAP: cfg.IMAP, SMTP: cfg.SMTP}}
+}

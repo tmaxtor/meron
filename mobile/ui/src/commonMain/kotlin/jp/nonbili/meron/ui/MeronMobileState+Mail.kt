@@ -368,6 +368,8 @@ internal suspend fun MeronMobileState.setThreadTags(
         )
     updateThreadEverywhere(thread) { it.copy(tags = tags) }
     reloadTagColumns()
+    // A saved search may no longer list the thread, which no sync announces.
+    if (customViewFor(selectedCoreAccountId)?.isSavedSearch == true) syncCoreThreads(syncFirst = false)
     return tags
 }
 
@@ -382,8 +384,8 @@ private fun MeronMobileState.reloadTagColumns() {
 
 /**
  * Rename [tag] everywhere, or delete it with no [to], and report to [onDone] whether
- * the core took it. It handles mail and rules; boards live here, so their saved
- * searches go through it to be rewritten. Two columns that come to mean the same
+ * the core took it. It handles mail, rules and views; boards live here, so their
+ * saved searches go through it to be rewritten. Two columns that come to mean the same
  * search become one, and a search scoped to a column stays on it. On the app's
  * scope, not a dialog's: closing one mid-way must not leave the boards behind.
  */
@@ -398,7 +400,11 @@ internal fun MeronMobileState.replaceTag(
             runCatching {
                 requireCoreOk(withContext(ioDispatcher) { MobileMailCommandClient(core).replaceTag(tag, to, queries) })
             }.getOrNull()
-        if (answer != null) applyTagReplacement(tag, parseReplaceTagResponse(answer), queries.zip(parseReplacedQueries(answer)).toMap())
+        if (answer != null) {
+            applyTagReplacement(tag, parseReplaceTagResponse(answer), queries.zip(parseReplacedQueries(answer)).toMap())
+            // The core rewrote saved search views itself.
+            reloadCustomViews()
+        }
         onDone(answer != null)
     }
 }
@@ -887,21 +893,43 @@ internal fun MeronMobileState.deleteMessage(
 }
 
 internal fun MeronMobileState.markVisibleMailboxAllRead() {
-    val unread = coreThreads.filter { it.unread }
+    val viewFolders = viewFoldersOf(selectedCoreAccountId).map { it.accountId to it.folderId }
+    val inFolders = { row: ThreadSummary, folders: List<Pair<String, String>> ->
+        folders.any { (accountId, folderId) -> row.accountId == accountId && kanbanFolderIdsEqual(folderId, row.folder) }
+    }
+    // A search in a view lists mail from outside its folders, which stays unread.
+    val unread = coreThreads.filter { it.unread && (!isViewAccount(selectedCoreAccountId) || inFolders(it, viewFolders)) }
     if (!coreLoaded) {
         status = coreUnavailableMessage
         return
     }
     val accountsById = coreAccounts.associateBy { it.id }
     val unifiedStarred = selectedCoreAccountId == UNIFIED_ACCOUNT_ID && isUnifiedStarredFolder(selectedCoreFolder)
+    // A saved search lists only part of its folders: never marked folder-wide.
+    val savedSearch = customViewFor(selectedCoreAccountId)?.isSavedSearch == true
+    // Only its own rows: an edited one keeps the last list's up until its
+    // search answers.
+    if (savedSearch &&
+        visibleMailboxKey !=
+        mailboxCacheKey(selectedCoreAccountId, selectedCoreFolder, mailSearch, mailFilter, mailAttachmentsOnly, mailSearchScope)
+    ) {
+        status = trs("mobile.status.noUnreadMessages")
+        return
+    }
     // Starred rows are single items spread across folders, so there is no
-    // mailbox to mark: read them item by item, the way their column does.
+    // mailbox to mark: read them item by item, the way their column does. So
+    // are a saved search's matches.
     val starredTargets =
-        if (unifiedStarred) {
+        if (unifiedStarred || savedSearch) {
             unread
                 .filterNot { threadIdIsRss(it.id) }
                 .groupBy { it.backendThreadId() }
-                .map { (threadId, rows) -> threadId to rows.map { it.id } }
+                .map { (threadId, rows) ->
+                    // A starred card is one message; a saved search's card is the
+                    // whole thread (its id is the thread's), which the core marks
+                    // only when no message ids narrow it, as on a board.
+                    threadId to if (rows.any { it.id == threadId }) emptyList() else rows.map { it.id }
+                }
         } else {
             emptyList()
         }
@@ -916,13 +944,15 @@ internal fun MeronMobileState.markVisibleMailboxAllRead() {
     // account; the core resolves the mailbox itself, and the resolved names
     // here only steer the optimistic badges and rows.
     val mailTargets =
-        if (unifiedStarred) {
+        if (unifiedStarred || savedSearch) {
             emptyList()
         } else if (selectedCoreAccountId == UNIFIED_ACCOUNT_ID) {
             unifiedMailAccounts.mapNotNull { account ->
                 val folders = foldersByAccount[account.id] ?: coreFolders.filter { it.accountId == account.id }
                 unifiedAccountFolder(folders, unifiedRole)?.let { account.id to it }
             }
+        } else if (isViewAccount(selectedCoreAccountId)) {
+            viewFolders
         } else {
             val account = accountsById[selectedCoreAccountId]
             if (account != null && !accountSummaryIsRss(account)) listOf(selectedCoreAccountId to selectedCoreFolder) else emptyList()
@@ -932,6 +962,7 @@ internal fun MeronMobileState.markVisibleMailboxAllRead() {
         status = trs("mobile.status.noUnreadMessages")
         return
     }
+    val viewAccount = selectedCoreAccountId
     val threadsBefore = coreThreads
     val kanbanBefore = kanbanColumns
     val foldersBefore = foldersByAccount
@@ -939,12 +970,8 @@ internal fun MeronMobileState.markVisibleMailboxAllRead() {
     // Only cards this mark covers: the loaded rows, and anything else in a
     // mailbox marked folder-wide. Other columns keep their unread state.
     val clearedIds = unread.map { it.id }.toSet()
-    val inMarkedFolder = { card: ThreadSummary ->
-        mailTargets.any { (accountId, folder) ->
-            card.accountId == accountId && card.folder.equals(folder, ignoreCase = folder.equals(INBOX_FOLDER, ignoreCase = true))
-        }
-    }
-    coreThreads = coreThreads.map { if (it.unread) it.copy(unread = false) else it }
+    val inMarkedFolder = { card: ThreadSummary -> inFolders(card, mailTargets) }
+    coreThreads = coreThreads.map { if (it.id in clearedIds) it.copy(unread = false) else it }
     kanbanColumns =
         kanbanColumns.mapValues { (_, state) ->
             state.copy(
@@ -969,6 +996,9 @@ internal fun MeronMobileState.markVisibleMailboxAllRead() {
                         requireCoreAllOk(
                             client.markAllRead(MarkAllReadParams(accountId = UNIFIED_ACCOUNT_ID, folderId = unifiedRole)),
                         )
+                } else if (viewFolders.isNotEmpty() && !savedSearch) {
+                    viewFolders.map { it.first }.distinct().forEach { withManagedGoogleAuth(client, it) { "" } }
+                    responses += requireCoreAllOk(client.markAllRead(MarkAllReadParams(accountId = viewAccount, folderId = INBOX_FOLDER)))
                 } else {
                     mailTargets.forEach { (accountId, folderId) ->
                         responses +=
@@ -1002,7 +1032,11 @@ internal fun MeronMobileState.markVisibleMailboxAllRead() {
             kanbanColumns = kanbanBefore
             foldersByAccount = foldersBefore
             coreFolders = coreFoldersBefore
-            status = trsError("mobile.status.markAllReadFailed", it)
+            val failed = trsError("mobile.status.markAllReadFailed", it)
+            status = failed
+            // Some of a view's folders can be marked all the same: show
+            // what the store has for each.
+            if (isViewAccount(viewAccount)) syncCoreThreads(syncFirst = false, successStatus = failed)
         }
     }
 }
@@ -1353,6 +1387,8 @@ internal fun MeronMobileState.deleteMailFolder(
             selectedMailThreadIds = emptySet()
             mailSelectionMenuOpen = false
             removed.forEach { removeKanbanColumnsForFolder(accountId, it) }
+            // The core took the folders out of the custom views too.
+            reloadCustomViews()
             // Core stopped watching the deleted folders; have the live-push
             // service drop the ones it was counting on.
             mobileHost.syncLiveMailPush(liveMailPushEnabled)
@@ -1517,6 +1553,8 @@ internal fun MeronMobileState.renameMailFolder(
             selectedMailThreadIds = emptySet()
             mailSelectionMenuOpen = false
             renameKanbanColumnsForFolder(accountId, renames)
+            // The core renamed the folders in the custom views too.
+            reloadCustomViews()
             renameRecentTransferTargets(accountId, renames)
             renameMailFolderForAccount(prefs, accountId, renames)
             // The core moved the opt-ins along; have the live-push service
@@ -1524,14 +1562,14 @@ internal fun MeronMobileState.renameMailFolder(
             mobileHost.syncLiveMailPush(liveMailPushEnabled)
             // Cached mailboxes hold the old folder list (and threads under the
             // old names), which restoring one would write back.
-            mailboxCache = mailboxCache.filterKeys { it.accountId != accountId && it.accountId != UNIFIED_ACCOUNT_ID }
+            mailboxCache = mailboxCache.filterKeys { it.accountId != accountId && !isMergedAccount(it.accountId) }
             val renamedSelected = renames[selectedCoreFolder].takeIf { selectedCoreAccountId == accountId }
             if (renamedSelected != null) {
                 selectCoreMailbox(accountId, renamedSelected)
                 // The rename dropped the folder's cached mail, so fetch it from
                 // the server rather than reading an empty cache.
                 syncCoreThreads(accountOverride = accountId, folderOverride = renamedSelected)
-            } else if (selectedCoreAccountId == accountId || selectedCoreAccountId == UNIFIED_ACCOUNT_ID) {
+            } else if (selectedCoreAccountId == accountId || isMergedAccount(selectedCoreAccountId)) {
                 // Supersedes any read in flight, which would show the old names.
                 syncCoreThreads(syncFirst = false)
             }
@@ -1581,7 +1619,7 @@ private fun MeronMobileState.resyncRenamedFolders(
             if (selectedCoreAccountId == account.id) coreFolders = reconciled
             // These syncs raise no mail event, so re-read the views that can
             // show the fetched mail (Starred, unified) from the cache.
-            if (selectedCoreAccountId == account.id || selectedCoreAccountId == UNIFIED_ACCOUNT_ID) {
+            if (selectedCoreAccountId == account.id || isMergedAccount(selectedCoreAccountId)) {
                 syncCoreThreads(syncFirst = false)
             }
             kanbanBoards

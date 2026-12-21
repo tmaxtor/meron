@@ -64,7 +64,9 @@ impl Secrets {
 ///   * `service` — force the D-Bus Secret Service even inside Flatpak, for
 ///     sandboxes that can reach the host service directly.
 ///   * `file` — force the local file keyring, skipping D-Bus entirely. The
-///     supported workaround when a desktop has no working secret storage.
+///     supported workaround when a desktop has no working secret storage. On
+///     macOS, skips the Keychain for the same file keyring: the web version
+///     sets it, as a server may have no login keychain to unlock.
 fn keyring_disabled() -> bool {
     std::env::var_os("MERON_KEYRING").is_some_and(|v| v == "off")
 }
@@ -150,7 +152,7 @@ fn split_blob(blob: &str) -> Vec<&str> {
     chunks
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn keyring_forced_to(mode: &str) -> bool {
     std::env::var_os("MERON_KEYRING").is_some_and(|v| v == mode)
 }
@@ -179,11 +181,6 @@ fn use_oo7_keyring() -> bool {
 #[cfg(target_os = "linux")]
 fn flatpak_detected(flatpak_id: Option<&std::ffi::OsStr>, marker_exists: bool) -> bool {
     flatpak_id.is_some_and(|id| !id.is_empty()) || marker_exists
-}
-
-#[cfg(not(target_os = "linux"))]
-fn use_portal_keyring() -> bool {
-    false
 }
 
 // Serialize mutations so a sync write cannot clobber a local keychain edit
@@ -268,6 +265,61 @@ pub fn delete_meronpan_token() -> Result<()> {
     backend_delete(MERONPAN_TOKEN_ACCOUNT)
 }
 
+// Reserved keychain "accounts" holding the desktop app's device tokens for the
+// meron-servers it signed in to, one per server profile:
+// `__meron_server_token__<profile id>`.
+const SERVER_TOKEN_PREFIX: &str = "__meron_server_token__";
+
+/// With the keychain `off`, the server tokens kept for the rest of this run.
+static SERVER_TOKENS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The keychain entry of a server profile's token. A profile id is the
+/// desktop app's own: 1 to 64 lowercase letters, digits and dashes.
+fn server_token_account(profile: &str) -> Result<String> {
+    let valid = !profile.is_empty()
+        && profile.len() <= 64
+        && profile
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    anyhow::ensure!(valid, "bad server profile id");
+    Ok(format!("{SERVER_TOKEN_PREFIX}{profile}"))
+}
+
+/// Store a server profile's device token in the OS keychain.
+pub fn store_server_token(profile: &str, token: &str) -> Result<()> {
+    let account = server_token_account(profile)?;
+    anyhow::ensure!(!token.is_empty(), "empty server token");
+    if keyring_disabled() {
+        SERVER_TOKENS
+            .lock()
+            .unwrap()
+            .insert(account, token.to_string());
+        return Ok(());
+    }
+    backend_store(&account, token)
+}
+
+/// Load a server profile's device token, or `None` if there is none.
+pub fn load_server_token(profile: &str) -> Result<Option<String>> {
+    let account = server_token_account(profile)?;
+    if keyring_disabled() {
+        return Ok(SERVER_TOKENS.lock().unwrap().get(&account).cloned());
+    }
+    backend_load(&account)
+}
+
+/// Delete a server profile's device token from the OS keychain.
+pub fn delete_server_token(profile: &str) -> Result<()> {
+    let account = server_token_account(profile)?;
+    if keyring_disabled() {
+        SERVER_TOKENS.lock().unwrap().remove(&account);
+        return Ok(());
+    }
+    backend_delete(&account)
+}
+
 // ---- Backends ---------------------------------------------------------------
 //
 // On Linux the keychain is a D-Bus service that may be absent (a Flatpak with
@@ -275,7 +327,8 @@ pub fn delete_meronpan_token() -> Result<()> {
 // was never connected) and, when it is, may never answer. Every call is
 // therefore bounded, and an unavailable service demotes the process to the
 // local file keyring instead of failing every operation for the rest of the
-// run. macOS and Windows keep the plain synchronous path.
+// run. macOS and Windows keep the plain synchronous path, except that
+// `MERON_KEYRING=file` puts macOS on that local file keyring too.
 
 #[cfg(target_os = "linux")]
 fn backend_store(account: &str, blob: &str) -> Result<()> {
@@ -294,7 +347,16 @@ fn backend_store(account: &str, blob: &str) -> Result<()> {
     )
 }
 
-#[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
+#[cfg(target_os = "macos")]
+fn backend_store(account: &str, blob: &str) -> Result<()> {
+    if keyring_forced_to("file") {
+        return crate::secrets_portal::store(account, blob)
+            .with_context(|| format!("write keyring entry for {account}"));
+    }
+    write_entry(account, blob)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn backend_store(account: &str, blob: &str) -> Result<()> {
     write_entry(account, blob)
 }
@@ -393,7 +455,16 @@ fn backend_load_within(account: &str, timeout: std::time::Duration) -> Result<Op
     )
 }
 
-#[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
+#[cfg(target_os = "macos")]
+fn backend_load(account: &str) -> Result<Option<String>> {
+    if keyring_forced_to("file") {
+        return crate::secrets_portal::load(account)
+            .with_context(|| format!("read keyring entry for {account}"));
+    }
+    read_entry(account)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn backend_load(account: &str) -> Result<Option<String>> {
     read_entry(account)
 }
@@ -452,7 +523,16 @@ fn backend_delete(account: &str) -> Result<()> {
     delete_entry(account)
 }
 
-#[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
+#[cfg(target_os = "macos")]
+fn backend_delete(account: &str) -> Result<()> {
+    if keyring_forced_to("file") {
+        return crate::secrets_portal::delete(account)
+            .with_context(|| format!("delete keyring entry for {account}"));
+    }
+    delete_entry(account)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn backend_delete(account: &str) -> Result<()> {
     delete_entry(account)
 }
@@ -758,6 +838,22 @@ pub fn delete(account: &str) -> Result<()> {
     }
     let _writer = SECRET_WRITES.lock().unwrap();
     backend_delete(account)
+}
+
+#[cfg(test)]
+mod server_token_tests {
+    use super::server_token_account;
+
+    #[test]
+    fn profile_ids_are_the_apps_own() {
+        assert_eq!(
+            server_token_account("srv-1a2b").unwrap(),
+            "__meron_server_token__srv-1a2b"
+        );
+        for bad in ["", "Srv", "srv/../x", "srv_1", "srv 1", &"a".repeat(65)] {
+            assert!(server_token_account(bad).is_err(), "{bad:?}");
+        }
+    }
 }
 
 #[cfg(test)]

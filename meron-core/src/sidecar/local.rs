@@ -69,8 +69,8 @@ pub(crate) fn archive(main: &Engine) -> anyhow::Result<Arc<Engine>> {
         let db = archive.db.lock().unwrap();
         match store::repair_local_index(&db, &parse::media_root()) {
             Ok(0) => {}
-            Ok(repaired) => eprintln!("meron-core: reindexed {repaired} archived messages"),
-            Err(err) => eprintln!("meron-core: archive index repair failed: {err:#}"),
+            Ok(repaired) => meron_core::elog!("meron-core: reindexed {repaired} archived messages"),
+            Err(err) => meron_core::elog!("meron-core: archive index repair failed: {err:#}"),
         }
         store::sync_local_identity(&main.db.lock().unwrap(), &db)?;
     }
@@ -251,7 +251,8 @@ async fn local_mail(
     let p = &req.params;
     match req.method.as_str() {
         "folders.list" => {
-            let folders = store::get_folders(&archive.db.lock().unwrap(), LOCAL_ACCOUNT_ID)?;
+            let folders =
+                store::get_folders_for_display(&archive.db.lock().unwrap(), LOCAL_ACCOUNT_ID)?;
             Ok(json!({ "folders": serde_json::to_value(folders)? }))
         }
 
@@ -349,6 +350,6 @@ fn canon_local(p: &Value) -> String {
 fn refresh_identity(main: &Arc<Engine>, archive: &Arc<Engine>) {
     let result = store::sync_local_identity(&main.db.lock().unwrap(), &archive.db.lock().unwrap());
     if let Err(err) = result {
-        eprintln!("meron-core: local identity sync failed: {err:#}");
+        meron_core::elog!("meron-core: local identity sync failed: {err:#}");
     }
 }

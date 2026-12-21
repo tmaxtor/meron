@@ -1,10 +1,13 @@
-//go:build darwin
+//go:build darwin && !server
 
 package meron
 
 import "fyne.io/systray"
 
-var traySetTemplateIconWithBadge = systray.SetTemplateIconWithBadge
+var (
+	traySetIcon                  = systray.SetIcon
+	traySetTemplateIconWithBadge = systray.SetTemplateIconWithBadge
+)
 
 func applyPlatformTrayIcon(unread, monochrome bool) error {
 	if monochrome {

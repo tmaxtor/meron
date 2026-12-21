@@ -17,92 +17,45 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
 const sessionCookie = "meron_session"
 
-// allowedMethods are the frontend commands a browser may have a worker run:
-// those the core answers itself (meron-core/src/commands), listed one by one
-// as they move there. Everything else, account management above all, is the
-// gateway's to decide.
-//
-// The outbox (scheduled.*) is answered there too but not offered: a worker
-// runs no scheduler, so mail kept to send later would never go.
-// avatar.resolve is not offered yet either: it would have the server look
-// up its users' correspondents at Gravatar and DuckDuckGo.
-// Nor is mail.folderSetNotify: a worker watches no folder and notifies
-// nobody, so opting one in would promise live mail that never comes.
-var allowedMethods = map[string]bool{
-	"ping":              true,
-	"account.list":      true,
-	"mail.folderList":   true,
-	"mail.threadList":   true,
-	"mail.search":       true,
-	"mail.threadRead":   true,
-	"mail.markRead":     true,
-	"mail.markStarred":  true,
-	"mail.sync":         true,
-	"mail.send":         true,
-	"mail.saveDraft":    true,
-	"mail.discardDraft": true,
-	"mail.delete":       true,
-	"mail.move":         true,
-	"mail.copy":         true,
-	"mail.archive":      true,
-	"mail.setTags":      true,
-	"mail.tagList":      true,
-	"mail.replaceTag":   true,
-	"mail.rules":        true,
-	"mail.parseRule":    true,
-	"mail.ruleSource":   true,
-	"mail.setRules":     true,
-	"mail.ruleMatches":  true,
-	"mail.runRule":      true,
-	"mail.ruleStatus":   true,
-	"mail.stopRule":     true,
-	// Folders, and the commands over a whole one.
-	"mail.folderCreate": true,
-	"mail.folderDelete": true,
-	"mail.folderRename": true,
-	"mail.emptyFolder":  true,
-	"mail.markAllRead":  true,
-	"mail.starredItems": true,
-	// Boards: the user's own task lists. A worker has no CalDAV or Google
-	// account to sync them with.
-	"tasks.lists":          true,
-	"tasks.items":          true,
-	"tasks.forThread":      true,
-	"tasks.listCreate":     true,
-	"tasks.listRename":     true,
-	"tasks.listDelete":     true,
-	"tasks.listReorder":    true,
-	"tasks.create":         true,
-	"tasks.update":         true,
-	"tasks.setDone":        true,
-	"tasks.delete":         true,
-	"tasks.reorder":        true,
-	"tasks.clearCompleted": true,
-	"tasks.restore":        true,
-	// Settings. A worker refuses a proxy of the user's choosing.
-	"app.prefsGet": true,
-	"app.prefsSet": true,
-	// Contacts: correspondents from the user's own mail, and notes on them.
-	"mail.suggestContacts": true,
-	"mail.contactThreads":  true,
-	"contacts.noteGet":     true,
-	"contacts.noteSet":     true,
-	// The calendar and invitations in mail. Importing and exporting files
-	// stay the desktop's.
-	"calendar.events":           true,
-	"calendar.get":              true,
-	"calendar.create":           true,
-	"calendar.update":           true,
-	"calendar.delete":           true,
-	"calendar.restore":          true,
-	"invite.addToCalendar":      true,
-	"invite.removeFromCalendar": true,
-	"invite.respond":            true,
+// allowedMethod reports whether a client may have the user's worker run
+// method: a ping, one of the core's commands its manifest offers
+// (workerCommands, generated from meron-core/src/commands/manifest.rs), or
+// where mailboxes may be on any server, one of anyHostCommands. Everything
+// else is refused, but what the gateway answers itself: account management
+// above all (accountCommands).
+func (s *Server) allowedMethod(method string) bool {
+	return method == "ping" || workerCommands[method] ||
+		(s.cfg.MailboxHosts == mailboxHostsAny && anyHostCommands[method])
+}
+
+// anyHostCommands are the core commands the manifest refuses that a worker
+// runs where mailboxes may be on servers of the user's choosing, which it
+// reaches as its guard allows: showing a server's certificate, to pin, and
+// the servers an address suggests, its HTTP lookups guarded too.
+var anyHostCommands = map[string]bool{
+	"account.probeCert":    true,
+	"account.autodiscover": true,
+}
+
+// fileError reports a failure with the user's files: the message of one
+// meant for them, a generic one for the rest, which may name server paths.
+func fileError(w http.ResponseWriter, method string, err error) {
+	var message *userError
+	switch {
+	case errors.As(err, &message):
+		apiError(w, http.StatusUnprocessableEntity, message.Error())
+	case errors.Is(err, errBusy):
+		apiError(w, http.StatusServiceUnavailable, err.Error())
+	default:
+		log.Printf("call %s: %v", method, err)
+		apiError(w, http.StatusInternalServerError, "could not handle the file")
+	}
 }
 
 // callTimeout is how long the gateway waits for a worker's answer. A send
@@ -150,26 +103,143 @@ var gatewayAnswers = map[string]func() any{
 type Server struct {
 	cfg      Config
 	sessions *Sessions
-	pool     *Pool
-	events   *Hub
-	byEmail  *limiter
-	byClient *limiter
+	// devices are the sessions of devices apps signed in on, by bearer
+	// token (/api/sign-in); nil takes none.
+	devices *Sessions
+	users   *Users
+	pool    *Pool
+	events  *Hub
+	// watchers watches the mail of sessions with a page open; nil watches
+	// nothing.
+	watchers *Watchers
+	// byClient counts a client's sign-ins, byClientEmail its sign-ins as
+	// one address, and failedByEmail an address's failed sign-ins from
+	// anywhere: someone else trying a user's address mostly limits
+	// themselves, and can lock the user out only by failing many times.
+	byClient      *limiter
+	byClientEmail *limiter
+	failedByEmail *limiter
+	// inflight bounds each user's API calls at once; uploads, their uploads.
+	inflight, uploads *perUser
 	// login checks a sign-in against the mail server.
 	login func(ctx context.Context, email, password string) error
+	// guard is where the gateway connects for users' mailboxes.
+	guard *netGuard
+	// checkMailbox signs in to an account's mail server as it is added.
+	checkAccount func(ctx context.Context, account MailAccount, password string) error
+	// background keeps users' secrets for background work, pushes their
+	// devices to push new mail to, and pusher pushes it; all nil while
+	// background work is off.
+	background *Background
+	// oauth are the OAuth sign-ins under way (oauth.go).
+	oauth  oauthAttempts
+	pushes *Pushes
+	pusher *pusher
+	// syncs are the background syncs under way; polled, when each mailbox
+	// no watch covers was last polled (pollUncovered).
+	syncs  coalesce
+	pollMu sync.Mutex
+	polled map[string]time.Time
+	// neverEnded is the end of the sessions background work runs as.
+	neverEnded chan struct{}
+	// syncEnds hands the end of an INBOX's sync to a background sync waiting
+	// for it; lifecycles order each user's background work's changes.
+	syncEnds   waits
+	lifecycles [64]sync.Mutex
 }
 
-func newServer(cfg Config, sessions *Sessions, pool *Pool, events *Hub) *Server {
-	return &Server{
-		cfg:      cfg,
-		sessions: sessions,
-		pool:     pool,
-		events:   events,
-		byEmail:  newLimiter(10, 15*time.Minute),
-		byClient: newLimiter(30, 15*time.Minute),
+func newServer(cfg Config, sessions *Sessions, users *Users, pool *Pool, events *Hub) *Server {
+	srv := &Server{
+		cfg:           cfg,
+		sessions:      sessions,
+		users:         users,
+		pool:          pool,
+		events:        events,
+		watchers:      newWatchers(cfg.MaxWatchers, events.publish),
+		byClient:      newLimiter(30, 15*time.Minute),
+		byClientEmail: newLimiter(10, 15*time.Minute),
+		failedByEmail: newLimiter(50, 15*time.Minute),
+		inflight:      newPerUser(32),
+		uploads:       newPerUser(4),
 		login: func(ctx context.Context, email, password string) error {
-			return checkIMAPLogin(ctx, cfg.IMAP, email, password)
+			return checkIMAPLogin(ctx, nil, cfg.IMAP, email, password)
 		},
+		guard:      newNetGuard(cfg),
+		neverEnded: make(chan struct{}),
 	}
+	srv.checkAccount = func(ctx context.Context, account MailAccount, password string) error {
+		return checkIMAPLogin(ctx, srv.guard, account.IMAP, account.user(), password)
+	}
+	srv.watchers.dial = func(ctx context.Context, server Endpoint, user string, secret imapSecret) (imapConn, error) {
+		return dialIMAP(ctx, srv.guard, server, user, secret)
+	}
+	srv.watchers.accessToken = srv.accessToken
+	pool.onSecrets = srv.keepRenewed
+	pool.latest = srv.latestSecret
+	srv.watchers.rejected = srv.passwordRefused
+	srv.watchers.changed = srv.mailChanged
+	return srv
+}
+
+// recheckEvery is how often a session's password is tried on the mail
+// server again: one changed there, or a mailbox closed, signs it out.
+const recheckEvery = 24 * time.Hour
+
+// recheckRetry is how soon a check the mail server couldn't answer is tried
+// again.
+const recheckRetry = 5 * time.Minute
+
+// recheck tries session's password on the mail server, in the background,
+// if it is due.
+func (s *Server) recheck(session *Session) {
+	session.checkMu.Lock()
+	due := !session.checking && time.Since(session.checked) >= recheckEvery
+	if due {
+		session.checking = true
+	}
+	session.checkMu.Unlock()
+	// A user of the gateway's own signs in with no mailbox to try.
+	if !due || session.Credentials == nil || s.cfg.SignIn == signInLocal {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		err := errBadCredentials
+		raw, secretErr := session.Credentials.Secrets(ctx, mailAccount)
+		var secret struct {
+			Password string `json:"password"`
+		}
+		if secretErr == nil && json.Unmarshal(raw, &secret) == nil && secret.Password != "" {
+			err = s.login(ctx, session.Email, secret.Password)
+		}
+		session.checkMu.Lock()
+		session.checking = false
+		session.checked = time.Now()
+		if err != nil && !errors.Is(err, errBadCredentials) {
+			// A server that can't be reached, or can't sign in now, is
+			// asked again in a while, not at every request.
+			session.checked = session.checked.Add(-recheckEvery + recheckRetry)
+		}
+		session.checkMu.Unlock()
+		if errors.Is(err, errBadCredentials) {
+			s.passwordRefused(session)
+		}
+	}()
+}
+
+// passwordRefused signs out a session whose password the mail server no
+// longer takes, and stops the worker it may have started with it.
+func (s *Server) passwordRefused(session *Session) {
+	log.Printf("session of %s: the mail server refused its password; signed out", shortUser(session.User))
+	s.sessions.endSession(session)
+	if s.devices != nil {
+		s.devices.endSession(session)
+	}
+	if device, ok := s.pushDevice(session); ok && s.pushes != nil {
+		_ = s.unregisterPush(session.User, device, "")
+	}
+	s.pool.Stop(session.User)
 }
 
 func (s *Server) routes() http.Handler {
@@ -177,8 +247,13 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /sign-in", s.signInPage)
 	mux.HandleFunc("POST /sign-in", s.signIn)
 	mux.HandleFunc("POST /sign-out", s.signOut)
+	mux.HandleFunc("GET /api/info", s.info)
+	mux.HandleFunc("POST /api/sign-in", s.deviceSignIn)
+	mux.HandleFunc("POST /api/sign-out", s.deviceSignOut)
 	mux.HandleFunc("POST /api/call", s.call)
 	mux.HandleFunc("GET /api/events", s.eventStream)
+	mux.HandleFunc("GET /media/", s.media)
+	mux.HandleFunc("POST /composer/upload", s.composerUpload)
 	mux.HandleFunc("GET /", s.app)
 	return headers(mux)
 }
@@ -191,16 +266,37 @@ func headers(next http.Handler) http.Handler {
 		// same-origin, not no-referrer: that makes a form post's Origin "null".
 		h.Set("Referrer-Policy", "same-origin")
 		h.Set("X-Frame-Options", "DENY")
+		if r.TLS != nil {
+			// Served over HTTPS by the gateway itself, never over plain HTTP
+			// from now on. Behind a proxy, the proxy says so.
+			h.Set("Strict-Transport-Security", "max-age=63072000")
+		}
 		next.ServeHTTP(w, r)
 	})
 }
 
+// session is the session a request comes from: a device's, when it carries a
+// bearer token, whatever cookie it also has, or else a browser's.
 func (s *Server) session(r *http.Request) (*Session, bool) {
+	if token, ok := bearerToken(r); ok {
+		if s.devices == nil || token == "" {
+			return nil, false
+		}
+		session, ok := s.devices.get(token)
+		if ok {
+			s.recheck(session)
+		}
+		return session, ok
+	}
 	cookie, err := r.Cookie(sessionCookie)
 	if err != nil {
 		return nil, false
 	}
-	return s.sessions.get(cookie.Value)
+	session, ok := s.sessions.get(cookie.Value)
+	if ok {
+		s.recheck(session)
+	}
+	return session, ok
 }
 
 // sameOrigin refuses a request another site's page sent: a browser names the
@@ -213,8 +309,26 @@ func sameOrigin(r *http.Request) bool {
 		site := r.Header.Get("Sec-Fetch-Site")
 		return site == "" || site == "same-origin"
 	}
+	// A browser that also says where the request came from must say the
+	// same site: http://host:port isn't the same origin as https://host:port.
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" {
+		return false
+	}
 	u, err := url.Parse(origin)
-	return err == nil && u.Host == r.Host
+	if err != nil || u.Host != r.Host {
+		return false
+	}
+	// Served over HTTPS here, a page served over plain HTTP at the same
+	// address is another origin. Behind a proxy, the proxy terminates TLS.
+	return r.TLS == nil || u.Scheme == "https"
+}
+
+// bodyTimeout bounds how long a small request body may take to arrive, so a
+// client that sends headers and then nothing doesn't hold its handler.
+const bodyTimeout = 15 * time.Second
+
+func readBodyBefore(w http.ResponseWriter, timeout time.Duration) {
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(timeout))
 }
 
 var signInTemplate = template.Must(template.New("sign-in").Parse(`<!DOCTYPE html>
@@ -236,7 +350,7 @@ p{margin:0;color:#b00020}
 <form method="post" action="/sign-in">
 <h1>Sign in to Meron</h1>
 {{if .Error}}<p role="alert">{{.Error}}</p>{{end}}
-<input name="email" type="email" autocomplete="username" placeholder="Email" value="{{.Email}}" required autofocus>
+{{if .Local}}<input name="email" type="text" autocomplete="username" autocapitalize="none" placeholder="User name" value="{{.Email}}" required autofocus>{{else}}<input name="email" type="email" autocomplete="username" placeholder="Email" value="{{.Email}}" required autofocus>{{end}}
 <input name="password" type="password" autocomplete="current-password" placeholder="Password" required>
 <button type="submit">Sign in</button>
 </form>
@@ -253,7 +367,10 @@ func (s *Server) renderSignIn(w http.ResponseWriter, status int, email, message 
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
-	_ = signInTemplate.Execute(w, struct{ Email, Error string }{email, message})
+	_ = signInTemplate.Execute(w, struct {
+		Email, Error string
+		Local        bool
+	}{email, message, s.cfg.SignIn == signInLocal})
 }
 
 func (s *Server) signIn(w http.ResponseWriter, r *http.Request) {
@@ -261,38 +378,108 @@ func (s *Server) signIn(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cross-site request refused", http.StatusForbidden)
 		return
 	}
+	readBodyBefore(w, bodyTimeout)
 	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
 	email := strings.TrimSpace(r.PostFormValue("email"))
 	password := r.PostFormValue("password")
-	if email == "" || password == "" || len(email) > 320 || len(password) > 1024 {
-		s.renderSignIn(w, http.StatusBadRequest, email, "Enter your email and password.")
+	user, name, status, message := s.checkSignIn(r, email, password)
+	if user == nil {
+		s.renderSignIn(w, status, email, message)
 		return
 	}
-	if !s.byClient.allow(s.clientIP(r)) || !s.byEmail.allow(normalizeEmail(email)) {
-		s.renderSignIn(w, http.StatusTooManyRequests, email, "Too many attempts. Try again later.")
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-	if err := s.login(ctx, email, password); err != nil {
-		if errors.Is(err, errBadCredentials) {
-			s.renderSignIn(w, http.StatusUnauthorized, email, "Wrong email or password.")
-			return
-		}
-		log.Printf("sign-in: %v", err)
-		s.renderSignIn(w, http.StatusBadGateway, email, "The mail server can't be reached. Try again later.")
-		return
-	}
-	id := s.sessions.create(userID(email), email, password)
+	id := s.sessions.createFor(user, name, "", password)
+	s.signedIn(s.sessions, id)
+	s.setSessionCookie(w, id, time.Time{})
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// setSessionCookie gives a browser its session's cookie: kept until expires,
+// or, when that is zero, until the browser closes.
+func (s *Server) setSessionCookie(w http.ResponseWriter, id string, expires time.Time) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
 		Value:    id,
 		Path:     "/",
+		Expires:  expires,
 		HttpOnly: true,
 		Secure:   !s.cfg.InsecureCookies,
 		SameSite: http.SameSiteLaxMode,
 	})
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// checkSignIn tries a sign-in as name with password, under the sign-in rate
+// limits, and returns the user and name as their sessions keep it, or the
+// status and message to answer with.
+func (s *Server) checkSignIn(r *http.Request, name, password string) (user *User, as string, status int, message string) {
+	if name == "" || password == "" || len(name) > 320 || len(password) > 1024 {
+		return nil, "", http.StatusBadRequest, s.signInPrompt()
+	}
+	client, address := s.clientIP(r), normalizeEmail(name)
+	if !s.byClient.allow(client) || !s.byClientEmail.allow(client+"\x00"+address) {
+		return nil, "", http.StatusTooManyRequests, "Too many attempts. Try again later."
+	}
+	// Counted as a failure until it turns out not to be, so attempts in
+	// flight count too; a full table refuses, as the other limits do.
+	notFailed, ok := s.failedByEmail.take(address)
+	if !ok {
+		return nil, "", http.StatusTooManyRequests, "Too many attempts. Try again later."
+	}
+	user, err := s.authenticate(r.Context(), name, password)
+	if !errors.Is(err, errBadCredentials) {
+		notFailed()
+	}
+	switch {
+	case errors.Is(err, errBadCredentials):
+		// For the administrator, and fail2ban: who tried, and a tag for the
+		// name tried, never the name, which may be a password typed in the
+		// wrong field.
+		log.Printf("sign-in failed from %s as %s", client, s.users.keys.logTag(address))
+		if s.cfg.SignIn == signInLocal {
+			return nil, "", http.StatusUnauthorized, "Wrong user name or password."
+		}
+		return nil, "", http.StatusUnauthorized, "Wrong email or password."
+	case errors.Is(err, errMailServer):
+		return nil, "", http.StatusBadGateway, "The mail server can't be reached. Try again later."
+	case err != nil:
+		log.Printf("sign-in: %v", err)
+		return nil, "", http.StatusInternalServerError, "Something went wrong. Try again later."
+	}
+	if s.cfg.SignIn == signInLocal {
+		// Kept as the index has it: a stored session finds its user by it.
+		name = normalizeUserName(name)
+	}
+	return user, name, http.StatusOK, ""
+}
+
+func (s *Server) signInPrompt() string {
+	if s.cfg.SignIn == signInLocal {
+		return "Enter your user name and password."
+	}
+	return "Enter your email and password."
+}
+
+// authenticate returns the user who signs in as name with password: a user
+// of the gateway's own, or the one a mailbox on the mail server leads to,
+// created on its first sign-in. errBadCredentials is a wrong name or
+// password; errMailServer, a mail server that can't say.
+func (s *Server) authenticate(ctx context.Context, name, password string) (*User, error) {
+	if s.cfg.SignIn == signInLocal {
+		return s.users.signInLocal(name, password)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := s.login(ctx, name, password); err != nil {
+		if errors.Is(err, errBadCredentials) {
+			return nil, err
+		}
+		log.Printf("sign-in: %v", err)
+		return nil, errMailServer
+	}
+	user, err := s.users.signIn(s.cfg, name)
+	if err != nil {
+		return nil, fmt.Errorf("user record: %w", err)
+	}
+	return user, nil
 }
 
 func (s *Server) signOut(w http.ResponseWriter, r *http.Request) {
@@ -301,7 +488,13 @@ func (s *Server) signOut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cookie, err := r.Cookie(sessionCookie); err == nil {
-		s.sessions.remove(cookie.Value)
+		device := browserPush + s.sessions.fileID(cookie.Value)
+		if user := s.sessions.remove(cookie.Value); user != "" {
+			s.pool.Stop(user)
+			if s.pushes != nil {
+				_ = s.unregisterPush(user, device, "")
+			}
+		}
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
@@ -391,7 +584,7 @@ func apiError(w http.ResponseWriter, status int, message string) {
 // a cross-site form can't send, and that a cross-site script can't send
 // without a CORS preflight this gateway never grants.
 func (s *Server) call(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("X-Meron-Request") != "1" || !sameOrigin(r) {
+	if !fromApp(r) && (r.Header.Get("X-Meron-Request") != "1" || !sameOrigin(r)) {
 		apiError(w, http.StatusForbidden, "cross-site request refused")
 		return
 	}
@@ -404,6 +597,7 @@ func (s *Server) call(w http.ResponseWriter, r *http.Request) {
 		Method string          `json:"method"`
 		Params json.RawMessage `json:"params"`
 	}
+	readBodyBefore(w, bodyTimeout)
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 		apiError(w, http.StatusBadRequest, "bad request")
@@ -413,13 +607,60 @@ func (s *Server) call(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"result": answer()})
 		return
 	}
-	if !allowedMethods[request.Method] {
-		apiError(w, http.StatusForbidden, "not available")
-		return
-	}
 	if len(request.Params) > 0 && request.Params[0] != '{' {
 		apiError(w, http.StatusBadRequest, "params must be an object")
 		return
+	}
+	if len(request.Params) == 0 {
+		request.Params = json.RawMessage("{}")
+	}
+	if accountCommands[request.Method] || (s.cfg.MailboxHosts == mailboxHostsAny && oauthCommands[request.Method]) {
+		s.accountCommand(w, r, session, request.Method, request.Params)
+		return
+	}
+	if pushCommands[request.Method] {
+		s.pushCommand(w, r, session, request.Method, request.Params)
+		return
+	}
+	// The user's cache: where their mail's files and uploads are.
+	profile := cacheDir(s.cfg.Cache, session.User)
+	if answer, ok := composerAnswers[request.Method]; ok {
+		result, err := answer(profile, request.Params)
+		if err != nil {
+			fileError(w, request.Method, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"result": result})
+		return
+	}
+	if !s.allowedMethod(request.Method) {
+		apiError(w, http.StatusForbidden, "not available")
+		return
+	}
+	done, ok := s.inflight.take(session.User)
+	if !ok {
+		apiError(w, http.StatusTooManyRequests, "too many requests at once")
+		return
+	}
+	defer done()
+	if carriesAttachments[request.Method] {
+		// Every such request is checked (no paths); one naming files reads
+		// them in a turn of its own. The core refuses paths from a browser
+		// too.
+		params, release, err := withAttachmentData(profile, request.Params, func() (func(), error) {
+			return acquireAttachmentSend(r.Context(), session.User)
+		})
+		if err != nil {
+			fileError(w, request.Method, err)
+			return
+		}
+		// The turn bounds the files read into memory at once: it ends once
+		// they are handed to the worker, not when the mail server is done.
+		var once sync.Once
+		release = func(release func()) func() { return func() { once.Do(release) } }(release)
+		defer release()
+		r = r.WithContext(withSent(r.Context(), release))
+		request.Params = params
 	}
 	parent := r.Context()
 	if delivers[request.Method] {
@@ -429,15 +670,31 @@ func (s *Server) call(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(parent, callTimeout(request.Method))
 	defer cancel()
-	result, err := s.pool.Call(ctx, session, request.Method, request.Params)
+	// Handed over, not kept: the worker call drops it once sent.
+	params := request.Params
+	request.Params = nil
+	var pref prefWrite
+	if request.Method == "app.prefsSet" {
+		_ = json.Unmarshal(params, &pref)
+	}
+	result, err := s.pool.Call(ctx, session, request.Method, params)
 	var coreErr *CoreError
 	switch {
 	case err == nil:
+		// Where a page is (session_account, session_folder, ...) is its own,
+		// written as it moves: not a setting for the others to read.
+		if pref.Key != "" && !strings.HasPrefix(pref.Key, "session_") {
+			if written, ok := writtenPrefs(pref.Key, result); ok {
+				s.announcePref(session.User, written, pref.Session)
+			}
+		}
 		writeJSON(w, http.StatusOK, map[string]json.RawMessage{"result": result})
 	case errors.As(err, &coreErr):
 		apiError(w, http.StatusUnprocessableEntity, coreErr.Message)
 	case errors.Is(err, errBusy):
 		apiError(w, http.StatusServiceUnavailable, err.Error())
+	case errors.Is(err, errSignedOut):
+		apiError(w, http.StatusUnauthorized, "signed out")
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		apiError(w, http.StatusGatewayTimeout, "timed out")
 	default:
@@ -445,6 +702,50 @@ func (s *Server) call(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadGateway, "worker failed")
 	}
 }
+
+// prefChangedEvent tells the user's pages and devices that a setting of
+// theirs was written, from any of them: each reads it again, but the one that
+// wrote it (its session), which has it already.
+const prefChangedEvent = "gateway.prefsChanged"
+
+// prefWrite is what app.prefsSet's params say of the setting written.
+type prefWrite struct {
+	Key     string `json:"key"`
+	Session string `json:"session"`
+}
+
+// writtenPrefs is the settings app.prefsSet's answer says it wrote: key,
+// and the other app's spelling of it where the two apps share it ("paired");
+// none where the core dropped the write, an older one of its session's than
+// one it has.
+func writtenPrefs(key string, result json.RawMessage) ([]string, bool) {
+	var answer struct {
+		Stale  bool   `json:"stale"`
+		Paired string `json:"paired"`
+	}
+	if json.Unmarshal(result, &answer) != nil || answer.Stale {
+		return nil, false
+	}
+	if answer.Paired != "" {
+		return []string{key, answer.Paired}, true
+	}
+	return []string{key}, true
+}
+
+// announcePref sends prefChangedEvent for written settings to the user's
+// devices, with the session that wrote them, for it to skip.
+func (s *Server) announcePref(user string, keys []string, writer string) {
+	line, _ := json.Marshal(map[string]any{
+		"event":  prefChangedEvent,
+		"detail": map[string]any{"keys": keys, "session": writer},
+	})
+	s.events.publish(user, line)
+}
+
+// streamOpenedEvent starts each event stream.
+const streamOpenedEvent = "gateway.streamOpened"
+
+var streamOpenedLine = `{"event":"` + streamOpenedEvent + `","detail":{}}`
 
 // eventStream relays the user's worker events (sync progress, new mail) as
 // server-sent events while the page is open.
@@ -459,11 +760,23 @@ func (s *Server) eventStream(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusInternalServerError, "streaming unsupported")
 		return
 	}
-	ch := s.events.subscribe(session.User)
+	ch, ok := s.events.subscribe(session.User)
+	if !ok {
+		apiError(w, http.StatusTooManyRequests, "too many open pages")
+		return
+	}
 	defer s.events.unsubscribe(session.User, ch)
+	if s.cfg.MaxWatchers > 0 {
+		defer s.watchers.attach(session)()
+	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
+	// Opened, or opened again after a drop: what was sent meanwhile is
+	// lost, so the page reads again what it must not miss (its accounts).
+	if _, err := io.WriteString(w, "data: "+streamOpenedLine+"\n\n"); err != nil {
+		return
+	}
 	flusher.Flush()
 	heartbeat := time.NewTicker(25 * time.Second)
 	defer heartbeat.Stop()
@@ -498,9 +811,23 @@ var signedInTemplate = template.Must(template.New("signed-in").Parse(`<!DOCTYPE 
 </html>
 `))
 
+// appContentSecurityPolicy is desktop's production policy (desktop/csp_prod.go):
+// the app's own scripts only, so mail that gets past the frontend's
+// sanitising runs nothing on the app's origin. Images and media may come from
+// anywhere, as remote content the user lets a message load.
+const appContentSecurityPolicy = "default-src 'self'; " +
+	"script-src 'self'; " +
+	"style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
+	"font-src 'self' https://fonts.gstatic.com; " +
+	"img-src 'self' data: blob: http: https:; " +
+	"media-src 'self' data: blob: http: https:; " +
+	"connect-src 'self'; " +
+	"object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+
 // app serves the built frontend to signed-in users, and sends everyone else
 // to sign in.
 func (s *Server) app(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Security-Policy", appContentSecurityPolicy)
 	session, ok := s.session(r)
 	if !ok {
 		// A page load goes to sign in; the app asking whether it is still

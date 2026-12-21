@@ -1,8 +1,16 @@
+import { onServerProfile } from './profileStorage'
 import { setServedToWebBrowser } from './servedToWebBrowser'
 
 // The multi-user web server (server/ in the repository) marks the page it
 // serves; the desktop app and its single-user web version don't.
 export const servedByGateway = () => document.querySelector('meta[name="meron-gateway"]') !== null
+
+/**
+ * Whether the mail is a Meron server's: in a browser on the gateway, or in
+ * the desktop app with a server profile open. Mail then syncs on the
+ * server's word and a minute's poll, and there is no send later.
+ */
+export const onMeronServer = () => servedByGateway() || onServerProfile()
 
 type Listener = (detail: unknown) => void
 
@@ -16,7 +24,76 @@ export class GatewayError extends Error {
   }
 }
 
+// What the desktop app does with files on its own machine, done the
+// browser's way: an attachment is downloaded from the gateway's /media/
+// route rather than saved through a dialog, and is never handed to another
+// app to open, so opening one downloads it too.
+const browserAnswers: Record<string, (payload: any) => unknown> = {
+  'mail.saveAttachment': ({ key, filename }: { key?: string; filename?: string }) => {
+    if (!key) throw new GatewayError('missing attachment key', 400)
+    const name = filename || key.split('/').pop() || 'attachment'
+    downloadFromGateway(`/media/${key}?download=${encodeURIComponent(name)}`, name)
+    // The browser shows the download itself: no "saved" toast for a file
+    // it may still ask where to put.
+    return { saved: false }
+  },
+  'mail.openAttachment': () => ({ opened: false }),
+  // The desktop window, tray, Dock and app icon: a browser tab has none.
+  'window.ready': () => ({ ok: true }),
+  'window.resized': () => ({ rounded: false, maximised: false }),
+  'window.setAppearance': () => ({ ok: true }),
+  'window.chrome': () => ({ supported: false, integrated: false, wanted: false, platform: '' }),
+  // The tray's labels have no use here; the notifications' are the service
+  // worker's (gatewayNotifications.ts).
+  'i18n.setNativeLabels': async (labels) => {
+    const { storeNotificationLabels } = await import('./gatewayNotifications')
+    await storeNotificationLabels(labels as Parameters<typeof storeNotificationLabels>[0])
+    return { ok: true }
+  },
+  'tray.setUnread': () => ({ ok: true }),
+  'tray.getStyle': () => ({ monochrome: false }),
+  'appIcon.get': () => ({ custom: false, colour: '', supported: false, platform: 'web' }),
+  // Unknown here: the page follows the browser's prefers-color-scheme, live.
+  'system.appearance': () => ({ dark: null }),
+  // No local store to migrate, no links handed over by the system, no other
+  // windows of the app. A notification clicked while no page was open
+  // opened this one, which carries its thread.
+  'core.status': () => ({ migrating: false }),
+  'mailto.consumePending': () => [],
+  'notification.consumePendingClicks': async () => (await import('./gatewayNotifications')).consumePendingClick(),
+  'threadWindow.drafts': () => [],
+  'threadWindow.sessions': () => [],
+  'composer.getDraft': () => null,
+  'composer.setMainDrafts': () => ({ ok: true }),
+  // Features the gateway doesn't offer, answered as off: device sync, send
+  // later (which needs a scheduler), OpenPGP and AI-tool approvals.
+  'sync.status': () => ({
+    enabled: false,
+    folder_path: null,
+    transport_kind: null,
+    webdav_url: null,
+    webdav_username: null,
+    error_kind: null,
+    group_id: null,
+  }),
+  'scheduled.list': () => ({ items: [] }),
+  'pgp.keys.forRecipients': () => ({ enabled: false, own_key_unusable: false, missing: [] }),
+  'mcp.pending': () => [],
+}
+
+function downloadFromGateway(url: string, name: string) {
+  const link = document.createElement('a')
+  link.href = url
+  link.download = name
+  link.style.display = 'none'
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+}
+
 export async function gatewayInvoke(command: string, payload: unknown): Promise<unknown> {
+  const answer = browserAnswers[command]
+  if (answer) return answer(payload ?? {})
   const response = await fetch('/api/call', {
     method: 'POST',
     credentials: 'same-origin',
@@ -24,12 +101,15 @@ export async function gatewayInvoke(command: string, payload: unknown): Promise<
     body: JSON.stringify({ method: command, params: payload ?? {} }),
   })
   if (response.status === 401) {
-    // Signed out elsewhere, or expired: nothing of the mail stays behind.
+    // Signed out elsewhere, or expired: nothing of the mail stays behind,
+    // in the notifications either (briefly waited for).
     try {
       localStorage.clear()
     } catch {
       // Storage turned off.
     }
+    const forgetting = import('./gatewayNotifications').then((m) => m.forgetGatewayNotifications())
+    await Promise.race([forgetting.catch(() => {}), new Promise((resolve) => setTimeout(resolve, 3_000))])
     window.location.assign('/sign-in')
   }
   let body: { result?: unknown; error?: string } = {}

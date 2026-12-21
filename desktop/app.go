@@ -44,7 +44,9 @@ type App struct {
 	trayStyleMu   sync.Mutex
 	trayStop      func()
 	appIcon       appIconState
-	trayStopOnce  sync.Once
+	// servers are the meron-servers the app signed in to (server_profiles.go).
+	servers      *serverProfiles
+	trayStopOnce sync.Once
 	// closeToTray is pushed by the frontend. Tray style is restored from
 	// native storage before publication.
 	closeToTray atomic.Bool
@@ -153,6 +155,7 @@ func NewApp() *App {
 	app.tray.desired.monochrome = loadTrayStyle(app.trayStylePath)
 	app.appIcon.path = filepath.Join(appConfigDir(), "appicon.json")
 	app.appIcon.choice = loadAppIconChoice(app.appIcon.path)
+	app.servers = newServerProfiles(filepath.Join(appConfigDir(), serverProfilesFileName), sidecarServerTokens{app: app})
 	return app
 }
 
@@ -195,6 +198,8 @@ func (a *App) Startup(ctx context.Context) {
 		a.logf("core started")
 	}
 	_ = os.RemoveAll(filepath.Join(mediaDir(), "_eml"))
+	// After the core: the profile's token is in its keyring.
+	a.openServerSession()
 	if serverMode {
 		go a.runReminders()
 	} else {
@@ -274,6 +279,9 @@ func (a *App) HandleSecondInstanceLaunch(args []string) {
 
 func (a *App) Shutdown(ctx context.Context) {
 	a.logf("shutdown")
+	if s := currentServerSession(); s != nil {
+		s.close()
+	}
 	// The core first: calls still waiting for it then fail at once instead
 	// of holding up whatever below waits on them (the core may never have
 	// started, waiting for another Meron app or for a choice).
@@ -539,7 +547,19 @@ func (a *App) InvokeContext(ctx context.Context, command string, payload map[str
 	return result, err
 }
 
+// invoke runs a command of the page's: on the open server profile's server
+// when there is one (server_session.go), else on this computer's mail.
 func (a *App) invoke(ctx context.Context, command string, payload map[string]any) (any, error) {
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	if s := currentServerSession(); s != nil && !serverMode {
+		return a.invokeOnServer(ctx, s, command, payload)
+	}
+	return a.invokeLocal(ctx, command, payload)
+}
+
+func (a *App) invokeLocal(ctx context.Context, command string, payload map[string]any) (any, error) {
 	if payload == nil {
 		payload = map[string]any{}
 	}
@@ -552,9 +572,11 @@ func (a *App) invoke(ctx context.Context, command string, payload map[string]any
 	switch command {
 	case "mcp.status", "mcp.enable", "mcp.setPort", "mcp.clientSave", "mcp.clientRegenerate", "mcp.clientRevoke", "mcp.pending", "mcp.resolve":
 		return a.mcpSettings(command, payload)
-	case "translate.status", "translate.languages", "translate.text", "translate.cancel", "translate.pair", "translate.pairCancel", "translate.forgetPairing", "translate.setPort", "translate.launch":
+	case "translate.status", "translate.languages", "translate.text", "translate.html", "translate.cancel", "translate.pair", "translate.pairCancel", "translate.forgetPairing", "translate.setPort", "translate.launch":
 		return a.translateCommand(command, payload)
-	case "translate.tokenGet", "translate.tokenSet", "translate.tokenDelete":
+	// The bridge's own calls into the core's keyring, never the page's.
+	case "translate.tokenGet", "translate.tokenSet", "translate.tokenDelete",
+		"server.tokenGet", "server.tokenSet", "server.tokenDelete":
 		return nil, fmt.Errorf("unknown command %q", command)
 	case "system.check":
 		return a.systemCheck()
@@ -574,6 +596,12 @@ func (a *App) invoke(ctx context.Context, command string, payload map[string]any
 		}
 		webNotifications.unsubscribe(webNotificationClient(ctx, payload))
 		return map[string]any{"ok": true}, nil
+	case "system.openURL":
+		// The web version opens links in the browser it runs in.
+		if serverMode {
+			return nil, fmt.Errorf("unknown command: %s", command)
+		}
+		return a.openExternalURL(payload)
 	case "system.appearance":
 		return a.systemAppearance()
 	case "system.pickImageFile":
@@ -596,6 +624,8 @@ func (a *App) invoke(ctx context.Context, command string, payload map[string]any
 		return a.consumePendingMailto(), nil
 	case "notification.consumePendingClicks":
 		return a.consumePendingNotificationClicks(), nil
+	case "profile.list", "profile.serverInfo", "profile.addServer", "profile.rename", "profile.switch", "profile.remove":
+		return a.profileCommand(ctx, command, payload)
 	case "core.status":
 		status := map[string]any{"migrating": a.sidecar != nil && a.sidecar.Migrating()}
 		if a.sidecar != nil {

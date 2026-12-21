@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -17,41 +18,78 @@ var errBadCredentials = errors.New("wrong email or password")
 
 // checkIMAPLogin signs in to the mail server as the user and out again: how
 // the gateway checks a password it never stores.
-func checkIMAPLogin(ctx context.Context, server Endpoint, user, password string) error {
-	if strings.ContainsAny(user+password, "\r\n\x00") {
-		return errBadCredentials
-	}
+func checkIMAPLogin(ctx context.Context, guard *netGuard, server Endpoint, user, password string) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	dialer := &net.Dialer{}
-	conn, err := dialer.DialContext(ctx, "tcp", server.Addr())
+	session, err := dialIMAP(ctx, guard, server, user, imapSecret{password: password})
 	if err != nil {
-		return fmt.Errorf("mail server unreachable: %w", err)
+		return err
 	}
-	defer func() { _ = conn.Close() }()
-	if deadline, ok := ctx.Deadline(); ok {
+	defer func() { _ = session.conn.Close() }()
+	_ = session.command("LOGOUT")
+	return nil
+}
+
+// imapSecret is what a mailbox signs in with: its password, or an OAuth
+// access token (bearer), sent with XOAUTH2.
+type imapSecret struct {
+	password string
+	bearer   string
+}
+
+// dialIMAP connects to server, as guard allows, and signs in as user. The
+// connection's deadline is ctx's, if it has one; the caller closes the
+// connection.
+func dialIMAP(ctx context.Context, guard *netGuard, server Endpoint, user string, secret imapSecret) (*imapSession, error) {
+	if strings.ContainsAny(user+secret.password+secret.bearer, "\r\n\x00\x01") {
+		return nil, errBadCredentials
+	}
+	conn, err := guard.dialer(server).DialContext(ctx, "tcp", server.Addr())
+	if errors.Is(err, errPrivateHost) {
+		return nil, err
+	}
+	if err != nil {
+		return nil, fmt.Errorf("mail server unreachable: %w", err)
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = conn.Close()
+		}
+	}()
+	if deadline, has := ctx.Deadline(); has {
 		_ = conn.SetDeadline(deadline)
 	}
+	// Closing the connection is how a cancelled sign-in stops reading: the
+	// TCP connection, which TLS below wraps without changing.
+	tcp := conn
+	stop := context.AfterFunc(ctx, func() { _ = tcp.Close() })
+	defer stop()
 	if server.Security == "tls" {
-		conn = tls.Client(conn, &tls.Config{ServerName: server.Host})
+		conn = tls.Client(conn, tlsConfig(server))
 	}
 	session := &imapSession{conn: conn, reader: bufio.NewReader(conn)}
 	if _, err := session.line(); err != nil { // greeting
-		return err
+		return nil, err
 	}
 	if server.Security == "starttls" {
 		if err := session.command("STARTTLS"); err != nil {
-			return err
+			return nil, err
 		}
-		conn = tls.Client(conn, &tls.Config{ServerName: server.Host})
+		conn = tls.Client(conn, tlsConfig(server))
 		session = &imapSession{conn: conn, reader: bufio.NewReader(conn), tag: session.tag}
 	}
-	// Synchronizing literals: any byte a password can hold, without quoting.
-	if err := session.login(user, password); err != nil {
-		return err
+	var login error
+	if secret.bearer != "" {
+		login = session.xoauth2(user, secret.bearer)
+	} else {
+		login = session.login(user, secret.password)
 	}
-	_ = session.command("LOGOUT")
-	return nil
+	if login != nil {
+		return nil, login
+	}
+	ok = true
+	return session, nil
 }
 
 type imapSession struct {
@@ -86,6 +124,30 @@ func (s *imapSession) finish(tag string) (ok bool, err error) {
 	}
 }
 
+// commandLines sends command and returns the untagged lines it got back.
+func (s *imapSession) commandLines(command string) ([]string, error) {
+	tag := s.nextTag()
+	if _, err := fmt.Fprintf(s.conn, "%s %s\r\n", tag, command); err != nil {
+		return nil, err
+	}
+	var untagged []string
+	for {
+		line, err := s.line()
+		if err != nil {
+			return nil, err
+		}
+		if rest, found := strings.CutPrefix(line, tag+" "); found {
+			if !strings.HasPrefix(strings.ToUpper(rest), "OK") {
+				return nil, fmt.Errorf("mail server refused %s", command)
+			}
+			return untagged, nil
+		}
+		if strings.HasPrefix(line, "* ") {
+			untagged = append(untagged, line)
+		}
+	}
+}
+
 func (s *imapSession) command(command string) error {
 	tag := s.nextTag()
 	if _, err := fmt.Fprintf(s.conn, "%s %s\r\n", tag, command); err != nil {
@@ -102,41 +164,83 @@ func (s *imapSession) command(command string) error {
 }
 
 func (s *imapSession) login(user, password string) error {
+	// Quoted strings, as the core's IMAP client sends them: some servers
+	// (mail.mailo.com) answer literals in LOGIN with BAD. dialIMAP has
+	// refused line breaks and NUL, which no quoted string may hold.
 	tag := s.nextTag()
-	if _, err := fmt.Fprintf(s.conn, "%s LOGIN {%d}\r\n", tag, len(user)); err != nil {
+	if _, err := fmt.Fprintf(s.conn, "%s LOGIN %s %s\r\n", tag, imapQuoted(user), imapQuoted(password)); err != nil {
 		return err
 	}
-	if err := s.continuation(); err != nil {
-		return err
+	for {
+		line, err := s.line()
+		if err != nil {
+			return err
+		}
+		rest, found := strings.CutPrefix(line, tag+" ")
+		if !found {
+			continue
+		}
+		if strings.HasPrefix(strings.ToUpper(rest), "OK") {
+			return nil
+		}
+		return loginRefusal(rest)
 	}
-	if _, err := fmt.Fprintf(s.conn, "%s {%d}\r\n", user, len(password)); err != nil {
-		return err
-	}
-	if err := s.continuation(); err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintf(s.conn, "%s\r\n", password); err != nil {
-		return err
-	}
-	ok, err := s.finish(tag)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return errBadCredentials
-	}
-	return nil
 }
 
-// continuation waits for the server's go-ahead to send a literal.
-func (s *imapSession) continuation() error {
-	line, err := s.line()
-	if err != nil {
+// xoauth2 signs in as user with an OAuth access token (AUTHENTICATE
+// XOAUTH2, its initial response in the command, as the core sends it).
+func (s *imapSession) xoauth2(user, token string) error {
+	response := base64.StdEncoding.EncodeToString([]byte("user=" + user + "\x01auth=Bearer " + token + "\x01\x01"))
+	tag := s.nextTag()
+	if _, err := fmt.Fprintf(s.conn, "%s AUTHENTICATE XOAUTH2 %s\r\n", tag, response); err != nil {
 		return err
 	}
-	if !strings.HasPrefix(line, "+") {
-		// A tagged NO here turns the login down before the password is sent.
-		return errBadCredentials
+	for {
+		line, err := s.line()
+		if err != nil {
+			return err
+		}
+		if strings.HasPrefix(line, "+") {
+			// A refusal's details (RFC 7628): answered with an empty line,
+			// the server then says NO.
+			if _, err := fmt.Fprint(s.conn, "\r\n"); err != nil {
+				return err
+			}
+			continue
+		}
+		rest, found := strings.CutPrefix(line, tag+" ")
+		if !found {
+			continue
+		}
+		if strings.HasPrefix(strings.ToUpper(rest), "OK") {
+			return nil
+		}
+		return loginRefusal(rest)
 	}
-	return nil
+}
+
+// loginRefusal is the error for a sign-in the server turned down with rest
+// (what follows the tag). A server that is busy or limits sign-ins says so
+// (RFC 5530): that is no verdict on the password, and signs no session out.
+func loginRefusal(rest string) error {
+	upper := strings.ToUpper(rest)
+	// BAD is a command the server couldn't take, no word on the password.
+	if strings.HasPrefix(upper, "BAD") {
+		return fmt.Errorf("mail server didn't take the sign-in: %s", rest)
+	}
+	for _, code := range []string{"[UNAVAILABLE]", "[INUSE]", "[LIMIT]", "[SERVERBUG]"} {
+		if strings.Contains(upper, code) {
+			return fmt.Errorf("mail server can't sign in now: %s", rest)
+		}
+	}
+	// The server's words stay with the error, for the log: they tell a
+	// password turned down from one the server wants elsewhere (an app
+	// password, a sign-in it disabled).
+	return fmt.Errorf("%w: %s", errBadCredentials, rest)
+}
+
+// imapQuoted is value as an IMAP quoted string: backslash and double
+// quote escaped, the rest as is.
+func imapQuoted(value string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(value) + `"`
 }

@@ -2,22 +2,28 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// The account id a user's mail account has in their store: each user signs in
-// with one address, so each store holds one account.
+// The account id of the mailbox a web user signs in with. Keep it stable:
+// existing stores hold their account under it.
 const mailAccount = "mail"
 
 // startTimeout bounds a worker's start, from launch to ready.
@@ -29,6 +35,8 @@ var (
 	// errNotSent is a request a closing worker never got: safe to send again.
 	errNotSent = errors.New("worker closing")
 	errBusy    = errors.New("server busy, try again")
+	// errSignedOut is a request of a session signed out while it ran.
+	errSignedOut = errors.New("signed out")
 )
 
 // Pool runs each signed-in user's requests in a meron-core worker of their own
@@ -39,6 +47,24 @@ type Pool struct {
 	keys   *Keys
 	events *Hub
 	slots  chan struct{}
+	// accounts is a user's mail accounts as their record has them now; nil
+	// takes the session's.
+	accounts func(user string) ([]MailAccount, error)
+	// onEvent sees each event a worker sends its user's pages; nil sees none.
+	onEvent func(user, event string, detail json.RawMessage)
+	// latest is the copy of user's account's secret to start a worker with:
+	// secret, or one of the same sign-in renewed since; nil takes secret.
+	latest func(user, account string, secret json.RawMessage) json.RawMessage
+	// onSecrets sees the secrets a worker of session's renewed for a grant,
+	// the refresh token it had; nil sees none.
+	onSecrets func(s *Session, detail json.RawMessage, grant string)
+
+	// evictMu orders evictions; waiting counts workers waiting for a slot
+	// (takeSlot) and evicting the workers evicted for them that still hold
+	// their slot.
+	evictMu  sync.Mutex
+	waiting  atomic.Int64
+	evicting atomic.Int64
 
 	mu   sync.Mutex
 	live map[string]*worker
@@ -60,12 +86,20 @@ func newPool(cfg Config, keys *Keys, events *Hub) *Pool {
 // Call runs method for the session's user and returns the core's result.
 // A core error comes back as a *CoreError.
 func (p *Pool) Call(ctx context.Context, s *Session, method string, params json.RawMessage) (json.RawMessage, error) {
+	// Held through w.call, which drops it once sent: from then on nothing
+	// here keeps the bytes (params, unused past this line, is no root).
+	held := params
 	for range 3 {
 		w, err := p.worker(ctx, s)
 		if err != nil {
 			return nil, err
 		}
-		result, err := w.call(ctx, method, params)
+		if vaultCredentials(s.Credentials) != nil {
+			w.mu.Lock()
+			w.vaulted = s
+			w.mu.Unlock()
+		}
+		result, err := w.call(ctx, method, &held)
 		// Closed for idleness between being found and being called: start
 		// another rather than fail a request that was never sent.
 		if errors.Is(err, errNotSent) {
@@ -105,7 +139,16 @@ func (p *Pool) worker(ctx context.Context, s *Session) (*worker, error) {
 	}
 	w, ok := p.live[s.User]
 	if !ok {
-		w = &worker{pool: p, user: s.User, ready: make(chan struct{}), exited: make(chan struct{}), pending: map[uint64]chan reply{}}
+		// Checked under the pool's lock: sign-out ends the session before
+		// it stops the user's worker, so a worker started from here is one
+		// Stop will find.
+		select {
+		case <-s.Ended():
+			p.mu.Unlock()
+			return nil, errSignedOut
+		default:
+		}
+		w = &worker{pool: p, user: s.User, ready: make(chan struct{}), exited: make(chan struct{}), pending: map[uint64]chan reply{}, grants: map[string]string{}}
 		p.live[s.User] = w
 		p.all.Add(1)
 		go w.run(s)
@@ -131,6 +174,89 @@ func (p *Pool) forget(w *worker) {
 	defer p.mu.Unlock()
 	if p.live[w.user] == w {
 		delete(p.live, w.user)
+	}
+}
+
+// Stop closes the user's worker, if one runs: it finishes the requests it
+// was given and exits, taking their credentials with it. Their next request,
+// from another session of theirs, starts a fresh one once it has exited.
+// Stop doesn't wait.
+func (p *Pool) Stop(user string) {
+	p.mu.Lock()
+	w, ok := p.live[user]
+	p.mu.Unlock()
+	if !ok {
+		return
+	}
+	// Closing at once: no further request reaches it, and one starting
+	// closes its stdin once ready.
+	w.close(true)
+}
+
+// slotWait bounds how long a worker waits to start while all slots are taken.
+const slotWait = 30 * time.Second
+
+// takeSlot takes a worker slot for w. With all taken, idle workers are
+// closed to make room, the longest idle first: they only save their users a
+// sign-in, and mustn't keep a user with a request waiting. It gives up after
+// slotWait, or once w itself is closed (its user signed out).
+func (p *Pool) takeSlot(w *worker) bool {
+	select {
+	case p.slots <- struct{}{}:
+		return true
+	default:
+	}
+	p.waiting.Add(1)
+	defer p.waiting.Add(-1)
+	deadline := time.NewTimer(slotWait)
+	defer deadline.Stop()
+	for {
+		if w.isClosing() {
+			return false
+		}
+		p.evictIdle()
+		select {
+		case p.slots <- struct{}{}:
+			return true
+		case <-deadline.C:
+			return false
+		case <-time.After(250 * time.Millisecond):
+			// An evicted worker frees its slot once it has exited; a
+			// worker gone idle meanwhile can be evicted next.
+		}
+	}
+}
+
+// evictIdle closes idle workers, the longest idle first, until one is on its
+// way out for each worker waiting for a slot.
+func (p *Pool) evictIdle() {
+	p.evictMu.Lock()
+	defer p.evictMu.Unlock()
+	for p.evicting.Load() < p.waiting.Load() {
+		p.mu.Lock()
+		workers := make([]*worker, 0, len(p.live))
+		for _, w := range p.live {
+			workers = append(workers, w)
+		}
+		p.mu.Unlock()
+		now := time.Now()
+		var oldest *worker
+		var since time.Time
+		for _, w := range workers {
+			w.mu.Lock()
+			idle := w.idleSince
+			w.mu.Unlock()
+			if idle.IsZero() || idle.After(now) || w.isClosing() {
+				continue
+			}
+			if oldest == nil || idle.Before(since) {
+				oldest, since = w, idle
+			}
+		}
+		if oldest == nil || !oldest.evict() {
+			return
+		}
+		p.evicting.Add(1)
 	}
 }
 
@@ -172,14 +298,107 @@ type worker struct {
 	startErr error
 	exited   chan struct{}
 
-	mu       sync.Mutex
-	stdin    io.WriteCloser
+	mu    sync.Mutex
+	stdin io.WriteCloser
+	// writeMu keeps lines written to stdin whole; it is never held with mu.
+	writeMu  sync.Mutex
 	nextID   uint64
 	pending  map[uint64]chan reply
 	inflight int
 	// closing is read under the pool's lock, which never waits on mu.
 	closing atomic.Bool
 	idle    *time.Timer
+	// idleSince is when the worker may be evicted for another user's
+	// (Pool.evictIdle): when it last ran out of requests, or shortly after it
+	// started, so the request it was started for reaches it first. Zero while
+	// it has a request, or before it is ready.
+	idleSince time.Time
+	// evicted marks a worker closed to free its slot.
+	evicted bool
+	// grants are the refresh tokens of the OAuth mailboxes the worker signs
+	// in to, as it was started with them or renewed them since: whose
+	// renewals the gateway keeps (onSecrets).
+	grants map[string]string
+	// vaulted is the session that last sent a request whose credentials open
+	// the user's vault, if any: where renewed tokens are kept.
+	vaulted *Session
+}
+
+// startGrace is how long a worker that just started can't be evicted.
+const startGrace = 2 * time.Second
+
+// bootstrap is the first line a worker reads: its store key, the user's
+// accounts and their secrets. A provider that stalls is cut off after
+// startTimeout, so it can't hold the user's slot for good.
+func (w *worker) bootstrap(s *Session) ([]byte, error) {
+	accounts := s.Accounts
+	if w.pool.accounts != nil {
+		current, err := w.pool.accounts(w.user)
+		if err != nil {
+			return nil, fmt.Errorf("accounts: %w", err)
+		}
+		accounts = current
+	}
+	secrets := map[string]json.RawMessage{}
+	if len(accounts) > 0 && s.Credentials == nil {
+		return nil, errors.New("session has no credentials")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), startTimeout)
+	defer cancel()
+	for _, account := range accounts {
+		secret, err := s.Credentials.Secrets(ctx, account.ID)
+		if errors.Is(err, errNoSecret) {
+			// An added mailbox whose password the vault no longer gives: it
+			// fails to sign in, and the user reconnects it.
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("credentials for %s: %w", account.ID, err)
+		}
+		secret = bytes.TrimSpace(secret)
+		if !json.Valid(secret) || secret[0] != '{' {
+			return nil, fmt.Errorf("credentials for %s: not an object", account.ID)
+		}
+		if w.pool.latest != nil {
+			secret = w.pool.latest(w.user, account.ID, secret)
+		}
+		secrets[account.ID] = secret
+		var grant struct {
+			RefreshToken string `json:"refresh_token"`
+		}
+		if json.Unmarshal(secret, &grant) == nil && grant.RefreshToken != "" {
+			w.grants[account.ID] = grant.RefreshToken
+		}
+	}
+	bootstrap := map[string]any{
+		"db_key":   w.pool.keys.storeKey(w.user),
+		"secrets":  secrets,
+		"any_host": w.pool.cfg.MailboxHosts == mailboxHostsAny,
+	}
+	// Servers a user named are reached on public addresses only, unless the
+	// administrator allows private ones; their own servers wherever they are.
+	if !w.pool.cfg.AllowPrivateHosts {
+		type server struct {
+			Host string `json:"host"`
+			Port int    `json:"port"`
+		}
+		bootstrap["guard"] = map[string]any{"trusted": []server{
+			{w.pool.cfg.IMAP.Host, w.pool.cfg.IMAP.Port},
+			{w.pool.cfg.SMTP.Host, w.pool.cfg.SMTP.Port},
+		}}
+	}
+	// A given list is every account the user has: the worker deletes stored
+	// ones it leaves out, with their mail. Read from the user's record, an
+	// empty list is theirs (a user of the gateway's own who removed their
+	// last mailbox); from a session without accounts it is none known, so
+	// leave it out and the stored accounts stay.
+	if len(accounts) > 0 || w.pool.accounts != nil {
+		if accounts == nil {
+			accounts = []MailAccount{}
+		}
+		bootstrap["accounts"] = accounts
+	}
+	return json.Marshal(map[string]any{"bootstrap": bootstrap})
 }
 
 func (w *worker) run(s *Session) {
@@ -190,21 +409,49 @@ func (w *worker) run(s *Session) {
 		w.pool.forget(w)
 		close(w.ready)
 	}
-	select {
-	case w.pool.slots <- struct{}{}:
-	case <-time.After(30 * time.Second):
+	if !w.pool.takeSlot(w) {
 		fail(errBusy)
 		return
 	}
-	defer func() { <-w.pool.slots }()
+	defer func() {
+		w.mu.Lock()
+		evicted := w.evicted
+		w.mu.Unlock()
+		if evicted {
+			w.pool.evicting.Add(-1)
+		}
+		<-w.pool.slots
+	}()
 
 	profile := profileDir(w.pool.cfg.Data, w.user)
-	if err := os.MkdirAll(profile, 0o700); err != nil {
+	cache := cacheDir(w.pool.cfg.Cache, w.user)
+	cacheMu.RLock()
+	// Its temporary files go in its cache (TMPDIR, workerEnv), made here:
+	// the worker's sandbox grants the cache, not a folder of its own.
+	for _, dir := range []string{profile, cache, filepath.Join(cache, "tmp")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			cacheMu.RUnlock()
+			fail(err)
+			return
+		}
+	}
+	cacheMu.RUnlock()
+	// No worker of the user runs (this one starts it): theirs to move.
+	if err := moveWorkerFiles(profile); err != nil {
+		fail(err)
+		return
+	}
+	bootstrap, err := w.bootstrap(s)
+	if err != nil {
 		fail(err)
 		return
 	}
 	cmd := exec.Command(w.pool.cfg.Core)
-	cmd.Env = workerEnv(profile)
+	cmd.Env, err = workerEnv(workerHome(profile), cache, w.pool.cfg)
+	if err != nil {
+		fail(err)
+		return
+	}
 	cmd.Stderr = &prefixWriter{prefix: "worker " + w.user[:8] + ": "}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -220,22 +467,13 @@ func (w *worker) run(s *Session) {
 		fail(fmt.Errorf("start worker: %w", err))
 		return
 	}
+	w.mu.Lock()
 	w.stdin = stdin
+	w.mu.Unlock()
 	// A worker that neither starts nor fails would hold its slot, and its
 	// user's requests, for good.
 	stalled := time.AfterFunc(startTimeout, func() { _ = cmd.Process.Kill() })
 	defer stalled.Stop()
-	bootstrap, _ := json.Marshal(map[string]any{"bootstrap": map[string]any{
-		"db_key": w.pool.keys.storeKey(w.user),
-		"accounts": []any{map[string]any{
-			"id":    mailAccount,
-			"email": s.Email,
-			"name":  s.Email,
-			"imap":  w.pool.cfg.IMAP,
-			"smtp":  w.pool.cfg.SMTP,
-		}},
-		"secrets": map[string]any{mailAccount: map[string]string{"password": s.Password}},
-	}})
 	_, _ = stdin.Write(append(bootstrap, '\n'))
 
 	lines := bufio.NewScanner(stdout)
@@ -264,8 +502,17 @@ func (w *worker) run(s *Session) {
 			// been given up on while it started.
 			w.mu.Lock()
 			w.idle = time.AfterFunc(w.pool.cfg.WorkerIdle, func() { w.close(false) })
+			if w.inflight == 0 {
+				w.idleSince = time.Now().Add(startGrace)
+			}
 			w.mu.Unlock()
 			close(w.ready)
+			// Stopped while it started: Stop couldn't close its stdin. Not
+			// here: this loop drains stdout, which a write holding writeMu
+			// may be waiting on.
+			if w.isClosing() {
+				go w.closeStdin(stdin)
+			}
 		case line.Event == "core.fatal" && !started:
 			var detail struct{ Message string }
 			_ = json.Unmarshal(line.Detail, &detail)
@@ -274,10 +521,35 @@ func (w *worker) run(s *Session) {
 			w.pool.forget(w)
 			close(w.ready)
 		case line.Event == "worker.secrets":
-			// Credentials stay out of the browser. A password account's never
-			// change; refreshed tokens will matter once OAuth accounts do.
+			// Credentials stay out of the browser: kept for the next worker.
+			var report struct {
+				Account string `json:"account"`
+				Secrets struct {
+					RefreshToken string `json:"refresh_token"`
+				} `json:"secrets"`
+			}
+			if json.Unmarshal(line.Detail, &report) == nil && report.Account != "" {
+				// The session that last asked, if it opens the vault: a worker
+				// started for background work may outlive what was kept for it.
+				w.mu.Lock()
+				renewer := w.vaulted
+				w.mu.Unlock()
+				if renewer == nil {
+					renewer = s
+				}
+				if w.pool.onSecrets != nil {
+					w.pool.onSecrets(renewer, line.Detail, w.grants[report.Account])
+				}
+				if report.Secrets.RefreshToken != "" {
+					w.grants[report.Account] = report.Secrets.RefreshToken
+				}
+			}
 		case line.Event != "":
 			w.pool.events.publish(w.user, lines.Bytes())
+			if w.pool.onEvent != nil {
+				// The scanner reuses its buffer: the detail is copied.
+				w.pool.onEvent(w.user, line.Event, append(json.RawMessage(nil), line.Detail...))
+			}
 		}
 	}
 	if err := lines.Err(); err != nil {
@@ -288,7 +560,7 @@ func (w *worker) run(s *Session) {
 	}
 	_ = cmd.Wait()
 	// The worker empties it on exit; a worker that crashed couldn't.
-	_ = os.RemoveAll(filepath.Join(profile, "secure-media"))
+	_ = os.RemoveAll(filepath.Join(cache, "secure-media"))
 	w.pool.forget(w)
 	w.mu.Lock()
 	w.closing.Store(true)
@@ -324,9 +596,13 @@ func (w *worker) answer(id uint64, result json.RawMessage, coreErr *struct {
 	ch <- reply{result: result}
 }
 
-func (w *worker) call(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
-	if len(params) == 0 {
-		params = json.RawMessage("{}")
+// call sends method to the worker and waits for its answer. *params is
+// dropped once written (set to nil), so a large one (attachments) isn't held
+// in memory while the worker works on it; it stays if the request wasn't
+// sent (errNotSent), for the caller to send again.
+func (w *worker) call(ctx context.Context, method string, params *json.RawMessage) (json.RawMessage, error) {
+	if len(*params) == 0 {
+		*params = json.RawMessage("{}")
 	}
 	w.mu.Lock()
 	if w.closing.Load() {
@@ -338,20 +614,41 @@ func (w *worker) call(ctx context.Context, method string, params json.RawMessage
 	ch := make(chan reply, 1)
 	w.pending[id] = ch
 	w.inflight++
+	w.idleSince = time.Time{}
 	if w.idle != nil {
 		w.idle.Stop()
 	}
-	line, _ := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
-	_, err := w.stdin.Write(append(line, '\n'))
-	if err != nil {
-		delete(w.pending, id)
-	}
+	stdin := w.stdin
 	w.mu.Unlock()
 	defer w.done()
+	// Written outside w.mu: a worker whose stdout is full stops reading its
+	// stdin until that is drained, and draining (answer) takes w.mu. Lines
+	// are written whole, one at a time.
+	line, _ := json.Marshal(map[string]any{"id": id, "method": method, "params": *params})
+	kept := *params
+	*params = nil
+	w.writeMu.Lock()
+	written, err := stdin.Write(append(line, '\n'))
+	w.writeMu.Unlock()
+	if err != nil && written == 0 && w.isClosing() {
+		// Closed (a sign-out of another session, an eviction) before any of
+		// it went: never sent, so another worker may take it.
+		*params = kept
+		w.mu.Lock()
+		delete(w.pending, id)
+		w.mu.Unlock()
+		return nil, errNotSent
+	}
 	if err != nil {
+		w.mu.Lock()
+		delete(w.pending, id)
+		w.mu.Unlock()
 		// A write that failed is a worker that exited: whatever reached it
 		// was cut short, so this request isn't sent again.
 		return nil, errWorkerGone
+	}
+	if sent, ok := ctx.Value(sentKey{}).(func()); ok {
+		sent()
 	}
 	select {
 	case r := <-ch:
@@ -371,7 +668,30 @@ func (w *worker) done() {
 	w.inflight--
 	if w.inflight == 0 && !w.closing.Load() {
 		w.idle = time.AfterFunc(w.pool.cfg.WorkerIdle, func() { w.close(false) })
+		w.idleSince = time.Now()
 	}
+}
+
+// evict closes the worker to free its slot, if it is still idle, and
+// reports whether it did.
+func (w *worker) evict() bool {
+	w.mu.Lock()
+	if w.closing.Load() || w.inflight > 0 || w.idleSince.IsZero() {
+		w.mu.Unlock()
+		return false
+	}
+	w.closing.Store(true)
+	w.evicted = true
+	stdin := w.stdin
+	w.mu.Unlock()
+	select {
+	case <-w.ready:
+		if stdin != nil {
+			w.closeStdin(stdin)
+		}
+	default:
+	}
+	return true
 }
 
 // close closes the worker's stdin: it finishes what it was asked, then exits.
@@ -383,27 +703,183 @@ func (w *worker) close(force bool) {
 		return
 	}
 	w.closing.Store(true)
+	stdin := w.stdin
 	w.mu.Unlock()
-	if w.stdin != nil {
-		_ = w.stdin.Close()
+	// Not ready yet, its stdin is closed once it is (run); closing it before
+	// would cut off its bootstrap.
+	select {
+	case <-w.ready:
+		if stdin != nil {
+			w.closeStdin(stdin)
+		}
+	default:
 	}
 }
 
-// workerEnv points a worker at the user's profile, and at nothing else of the
-// gateway's environment.
-func workerEnv(profile string) []string {
-	return []string{
+// workerHome is the worker's own folder in the user's profile, all of it the
+// worker may write: the profile's other files are the gateway's records of
+// the user (user.json, vault.json, background.json, push.json), which a
+// worker must neither change nor replace.
+func workerHome(profile string) string { return filepath.Join(profile, "core") }
+
+// workerFamily is the store a file of a worker's belongs to, kept in the
+// profile itself by gateways before workerHome: its database or its archive,
+// with SQLite's companions (-wal, -shm, -journal), or its keyring or
+// configuration folder. Empty for the rest: the gateway's own files, and
+// copies an administrator or the core made (meron.db.bak-…), which a worker
+// needs not and which stay where they are.
+func workerFamily(name string) string {
+	for _, family := range []string{"meron.db", "archive.db"} {
+		for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+			if name == family+suffix {
+				return family
+			}
+		}
+	}
+	if name == "keyring" || name == "config" {
+		return name
+	}
+	return ""
+}
+
+// moveWorkerFiles moves into workerHome what workers kept in the profile
+// before it, with no worker of the user running. A database moves with its
+// companions, and last: one interrupted is finished next time, and a
+// database is never paired with another's journal. One already in
+// workerHome is the worker's: the profile's copy, all of its family, stays
+// for the administrator to look at.
+func moveWorkerFiles(profile string) error {
+	home := workerHome(profile)
+	if err := os.Mkdir(home, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	// A folder, not a link: a worker from before could write the profile,
+	// and with it put one there for files to be moved through.
+	if info, err := os.Lstat(home); err != nil {
+		return err
+	} else if !info.IsDir() {
+		return fmt.Errorf("%s is not a folder: move it away", home)
+	}
+	entries, err := os.ReadDir(profile)
+	if err != nil {
+		return err
+	}
+	families := map[string][]string{}
+	for _, entry := range entries {
+		if family := workerFamily(entry.Name()); family != "" {
+			families[family] = append(families[family], entry.Name())
+		}
+	}
+	moved := false
+	for family, names := range families {
+		if _, err := os.Lstat(filepath.Join(home, family)); err == nil {
+			log.Printf("profile %s: %s is in both it and core/; core/'s is used, the other left as it is", filepath.Base(profile), family)
+			continue
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		// The database (or folder) itself last.
+		slices.SortFunc(names, func(a, b string) int {
+			return cmp.Compare(boolInt(a == family), boolInt(b == family))
+		})
+		for _, name := range names {
+			if err := os.Rename(filepath.Join(profile, name), filepath.Join(home, name)); err != nil {
+				return err
+			}
+			moved = true
+		}
+	}
+	if moved {
+		for _, dir := range []string{home, profile} {
+			if err := syncDir(dir); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// workerEnv points a worker at its own folder and cache, and at nothing
+// else of the gateway's environment: its temporary files too go in its
+// cache, which its sandbox lets it write, not in the folder all share. Its
+// sandbox is told what no rule of it may let it read: the master key, the
+// TLS key (not its certificate, which is public), and the folders of every
+// user's data and cache.
+func workerEnv(profile, cache string, cfg Config) ([]string, error) {
+	mediaCap := cfg.MediaCap
+	env := []string{
 		"PATH=/usr/bin:/bin",
 		"HOME=" + profile,
 		"XDG_CONFIG_HOME=" + filepath.Join(profile, "config"),
-		"XDG_CACHE_HOME=" + filepath.Join(profile, "cache"),
+		"XDG_CACHE_HOME=" + filepath.Join(cache, "cache"),
 		"MERON_CORE_DB=" + filepath.Join(profile, "meron.db"),
 		"MERON_ARCHIVE_DB=" + filepath.Join(profile, "archive.db"),
-		"MERON_MEDIA_DIR=" + filepath.Join(profile, "media"),
-		"MERON_SECURE_MEDIA_DIR=" + filepath.Join(profile, "secure-media"),
+		"MERON_MEDIA_DIR=" + filepath.Join(cache, "media"),
+		"MERON_SECURE_MEDIA_DIR=" + filepath.Join(cache, "secure-media"),
+		"MERON_MEDIA_CAP=" + strconv.FormatInt(mediaCap, 10),
 		"MERON_KEYRING=off",
 		"MERON_WORKER=1",
+		"TMPDIR=" + filepath.Join(cache, "tmp"),
 	}
+	if cfg.NoWorkerSandbox {
+		return append(env, "MERON_WORKER_SANDBOX=off"), nil
+	}
+	// Checked at start (main) too, but a key's link may have changed since:
+	// a worker is never told less than all, or not started.
+	private, err := privatePaths(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return append(env, "MERON_WORKER_PRIVATE="+strings.Join(private, "\n")), nil
+}
+
+// privatePaths are the paths a worker's sandbox must not let it read, one a
+// line for MERON_WORKER_PRIVATE; an error for one that can't be a line, so
+// the gateway doesn't start with a sandbox that would not check it.
+func privatePaths(cfg Config) ([]string, error) {
+	if cfg.NoWorkerSandbox {
+		return nil, nil
+	}
+	var private []string
+	// The users' folder too, which may lead elsewhere than the data's.
+	users := ""
+	if cfg.Data != "" {
+		users = filepath.Join(cfg.Data, "users")
+	}
+	for i, path := range []string{cfg.MasterKey, cfg.TLSKey, cfg.Data, cfg.Cache, users} {
+		if path == "" {
+			continue
+		}
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		// Where the path leads, as the gateway goes there: a key's opened
+		// as given (a link followed by ".." is not where cleaning says); the
+		// folders' paths are cleaned first (filepath.Join) by every user of
+		// them.
+		reached := path
+		if i >= 2 {
+			reached = abs
+		}
+		if resolved, err := filepath.EvalSymlinks(reached); err == nil {
+			if abs, err = filepath.Abs(resolved); err != nil {
+				return nil, fmt.Errorf("%s: %w", path, err)
+			}
+		}
+		if strings.ContainsRune(abs, '\n') {
+			return nil, fmt.Errorf("%q: workers' sandbox takes no path with a line break: rename it, or set MERON_SERVER_WORKER_SANDBOX=off", path)
+		}
+		private = append(private, abs)
+	}
+	return private, nil
 }
 
 type prefixWriter struct{ prefix string }
@@ -430,4 +906,60 @@ func splitLines(b []byte) []string {
 		out = append(out, string(b[start:]))
 	}
 	return out
+}
+
+// sentKey carries a func to call once a request is written to the worker.
+type sentKey struct{}
+
+// withSent has a call made with ctx call sent once its request has reached
+// the worker: its bytes are the worker's from then on.
+func withSent(ctx context.Context, sent func()) context.Context {
+	return context.WithValue(ctx, sentKey{}, sent)
+}
+
+// perUser bounds what each user may have going at once.
+type perUser struct {
+	mu    sync.Mutex
+	max   int
+	count map[string]int
+}
+
+func newPerUser(max int) *perUser { return &perUser{max: max, count: map[string]int{}} }
+
+// take counts one more for user, unless they have max going; done counts it
+// finished.
+func (p *perUser) take(user string) (done func(), ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.count[user] >= p.max {
+		return nil, false
+	}
+	p.count[user]++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if p.count[user]--; p.count[user] <= 0 {
+				delete(p.count, user)
+			}
+		})
+	}, true
+}
+
+// running reports whether user has a worker.
+func (p *Pool) running(user string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, ok := p.live[user]
+	return ok
+}
+
+// closeStdin closes the worker's stdin between lines, never in the middle
+// of one being written. Never called with w.mu held: a write waits on the
+// worker reading, which waits on its stdout being drained, which takes w.mu.
+func (w *worker) closeStdin(stdin io.WriteCloser) {
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+	_ = stdin.Close()
 }

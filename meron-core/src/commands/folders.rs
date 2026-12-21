@@ -3,7 +3,7 @@
 use serde_json::Value;
 use std::sync::Arc;
 
-use super::{CommandHost, bool_param, str_param};
+use super::{CommandHost, MailFolderListParams};
 use crate::engine::{Engine, run_db};
 use crate::mail_model::FolderItem;
 use crate::rss;
@@ -95,15 +95,15 @@ fn fallback_role(name: &str) -> &'static str {
 pub(super) async fn list(
     engine: &Arc<Engine>,
     host: &dyn CommandHost,
-    params: &Value,
+    params: MailFolderListParams,
 ) -> anyhow::Result<Value> {
-    let account = str_param(params, "account_id").to_string();
-    let refresh = bool_param(params, "refresh");
+    let account = params.account_id;
+    let refresh = params.refresh;
     let items = if account == LOCAL_ACCOUNT_ID {
         // Local folders live in the archive, and never sync.
         let archive = engine.host.local_archive(engine)?;
         run_db(&archive.db, "folders.list", |db| {
-            Ok(store::get_folders(db, LOCAL_ACCOUNT_ID)?
+            Ok(store::get_folders_for_display(db, LOCAL_ACCOUNT_ID)?
                 .into_iter()
                 .map(|folder| FolderItem::mail(LOCAL_ACCOUNT_ID, folder))
                 .collect())
@@ -135,7 +135,7 @@ pub async fn read(engine: &Arc<Engine>, account: &str) -> anyhow::Result<(Vec<Fo
                 .map(FolderItem::feed)
                 .collect()
         } else {
-            store::get_folders(db, &account)?
+            store::get_folders_for_display(db, &account)?
                 .into_iter()
                 .map(|folder| FolderItem::mail(&account, folder))
                 .collect()

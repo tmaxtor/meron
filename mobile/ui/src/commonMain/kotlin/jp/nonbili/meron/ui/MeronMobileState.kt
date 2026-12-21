@@ -74,6 +74,10 @@ internal class MeronMobileState(
     val snackbarHost = SnackbarHostState()
     val deviceSync = DeviceSyncState(core)
     var syncedSettingsRevision by mutableStateOf(0)
+
+    /** A server's settings reload waits for its turn: news of more writes
+     *  meanwhile is taken up by it. */
+    var serverSettingsReloadQueued = false
     var syncedRulesRevision by mutableStateOf(0)
     var syncedEncryptionRevision by mutableStateOf(0)
     var recentThreadTransfers by mutableStateOf(loadRecentThreadTransfers(prefs))
@@ -143,6 +147,9 @@ internal class MeronMobileState(
     var coreFolders by mutableStateOf(emptyList<FolderSummary>())
     var foldersByAccount by mutableStateOf(emptyMap<String, List<FolderSummary>>())
     var selectedCoreFolder by mutableStateOf(loadLastMailFolder(prefs))
+
+    /** Parent folders the folder pickers show closed (see [folderCollapseKey]). */
+    var collapsedFolders by mutableStateOf(loadAppStringSet(prefs, COLLAPSED_FOLDERS_PREF))
     var mailSearch by mutableStateOf("")
     var mailSearchScope by mutableStateOf(loadMailSearchScope(prefs))
     var mailFilter by mutableStateOf(FilterMode.All)
@@ -216,6 +223,9 @@ internal class MeronMobileState(
 
     // In-flight debounce for event-driven mailbox reloads.
     var mailboxReloadJob: Job? = null
+
+    // A server sign-in asking for its provider's address: another tap waits.
+    var serverSignInJob: Job? = null
     var mailListScrollToTopRequest by mutableStateOf(0L)
     var loadingMoreThreads by mutableStateOf(false)
     var selectedCoreThread by mutableStateOf<ThreadSummary?>(null)
@@ -242,6 +252,17 @@ internal class MeronMobileState(
     var conversationHtmlOverrides by mutableStateOf(emptyMap<String, Boolean>())
     var previousTopScreen by mutableStateOf(Screen.Mail)
     var composeReturnScreen by mutableStateOf(Screen.Mail)
+
+    // Custom views, in the core `settings` row desktop shares. Read with the
+    // accounts; an edit re-reads the row inside the lock, as it is one list.
+    var customViews by mutableStateOf(emptyList<CustomView>())
+    var customViewsLoaded = false
+    var customViewsGeneration = 0
+    val customViewsWrites = Mutex()
+    var customViewEditor by mutableStateOf<CustomViewEditor?>(null)
+    var customViewSaving by mutableStateOf(false)
+    var customViewError by mutableStateOf("")
+    var pendingDeleteView by mutableStateOf<CustomView?>(null)
 
     // Parse saved boards as-is here; the default board (seeded with the user's
     // accounts) is created later in applyAccounts once accounts are available, so a
@@ -481,6 +502,17 @@ internal class MeronMobileState(
 
     /** A thread is being filed in Tasks; a second tap meanwhile is dropped. */
     internal var filingMailToTasks = false
+
+    /** The open conversation's task, which its Tasks button toggles: its open
+     *  task, else the one finished last; null when it has none. Kept with the
+     *  thread it was read for, so a page beside the open one never shows it. */
+    var threadTask by mutableStateOf<ThreadTask?>(null)
+
+    /** The conversation whose task was just completed from its button, which
+     *  shows a tick for a moment; null when none is. */
+    var threadTaskFlash by mutableStateOf<String?>(null)
+    internal var threadTaskFlashJob: Job? = null
+    internal var threadTaskReads = 0
     var activeTaskListId by mutableStateOf("")
     var tasks by mutableStateOf(emptyList<TaskSummary>())
     var tasksLoading by mutableStateOf(false)

@@ -1099,7 +1099,7 @@ internal fun MeronMobileState.openMessageCompose(
             attachments = draft.attachments
             composeForwardHtml = draft.html
             composeForwardInlineAttachments = inlineAttachments
-            composeFromAccountId = selectedCoreThread?.accountId ?: selectedCoreAccountId.takeIf { it != UNIFIED_ACCOUNT_ID }.orEmpty()
+            composeFromAccountId = selectedCoreThread?.accountId ?: selectedCoreAccountId.takeUnless(::isMergedAccount).orEmpty()
             // A copy goes out as the identity that sent the original; a forward
             // (or a copy of someone else's mail) starts from the primary.
             composeFromEmail =
@@ -1378,6 +1378,7 @@ internal fun MeronMobileState.reconnectAccount(account: AccountSummary) {
             addSection = 0
             passwordServerSettingsOpen = false
             errorBanner = null
+            if (signInThroughServer(oauthProvider, reconnect = account.id)) return
             if (oauthProvider == "gmail") connectGoogleDeviceAccount() else launchOAuthFlow()
             return
         }

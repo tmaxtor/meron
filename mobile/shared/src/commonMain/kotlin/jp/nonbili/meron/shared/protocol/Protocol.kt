@@ -8,6 +8,8 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonClassDiscriminator
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 
 /**
  * An account as every frontend receives it from `account.list`. Mail, RSS
@@ -118,11 +120,20 @@ data class Account(
     val needsReconnect: Boolean? = null,
 )
 
+/** `account.autodiscover`: the servers an address suggests. */
+@Serializable
+data class AccountAutodiscoverParams(
+    val email: String,
+)
+
 /** An account the unified view could not read, and why. */
 @Serializable
 data class AccountFailure(
     @SerialName("account_id")
     val accountId: String = "",
+    /** A custom view: the folder that could not be read, as the view names it. */
+    @SerialName("folder_id")
+    val folderId: String? = null,
     val message: String = "",
 )
 
@@ -130,6 +141,23 @@ data class AccountFailure(
 @Serializable
 data class AccountList(
     val accounts: List<Account> = emptyList(),
+)
+
+/** `account.probeCert`: the certificate a server presents. */
+@Serializable
+data class AccountProbeCertParams(
+    val host: String = "",
+    /**
+     * The port to connect to. Nothing stands in for one left out: that
+     * is port 0, which fails.
+     */
+    val port: Int? = null,
+    /** `imap` or `smtp`, for `STARTTLS`. */
+    val protocol: String = "",
+    /** Upgrade a plain connection with `STARTTLS` rather than start in TLS. */
+    val starttls: Boolean = false,
+    /** The proxy to go through; left out, the app-wide one. */
+    val proxy: AccountProxy? = null,
 )
 
 /**
@@ -171,6 +199,162 @@ sealed class AccountProxy {
     ) : AccountProxy()
 }
 
+/** `account.reorder`: every account, in its new order. */
+@Serializable
+data class AccountReorderParams(
+    val accounts: List<String>,
+)
+
+/** `account.setAliasSmtp`: an alias's own SMTP server. */
+@Serializable
+data class AccountSetAliasSmtpParams(
+    /** The account; `account_id` names it too. */
+    val id: String = "",
+    @SerialName("account_id")
+    val accountId: String = "",
+    /** The alias's address. */
+    val email: String = "",
+    /** The server, signed in to first; none takes it away. */
+    val smtp: AliasSmtp? = null,
+    val password: String = "",
+)
+
+/** `account.setAliases`: its send-as aliases, the whole list. */
+@Serializable
+data class AccountSetAliasesParams(
+    /** The account; `account_id` names it too. */
+    val id: String = "",
+    @SerialName("account_id")
+    val accountId: String = "",
+    /** A list that can't be read is none. */
+    val aliases: List<Alias> = emptyList(),
+)
+
+/**
+ * `account.setCertPin`: the certificates the user accepted for an
+ * account's servers.
+ */
+@Serializable
+data class AccountSetCertPinParams(
+    val id: String = "",
+    /** The IMAP server's; blank leaves it as it is. */
+    @SerialName("cert_pin")
+    val certPin: String = "",
+    /** The submission server's; blank leaves it as it is. */
+    @SerialName("smtp_cert_pin")
+    val smtpCertPin: String = "",
+)
+
+/** `account.setChatWallpaper`: its chat wallpaper. */
+@Serializable
+data class AccountSetChatWallpaperParams(
+    /** The account; `account_id` names it too. */
+    val id: String = "",
+    @SerialName("account_id")
+    val accountId: String = "",
+    /**
+     * `{ kind: "preset", presetId }`, `{ kind: "custom", url }` under
+     * `/media/wallpapers/`, or none.
+     */
+    val wallpaper: JsonElement = JsonNull,
+)
+
+/** `account.setColor`: the colour of its rows in mixed lists. */
+@Serializable
+data class AccountSetColorParams(
+    /** The account; `account_id` names it too. */
+    val id: String = "",
+    @SerialName("account_id")
+    val accountId: String = "",
+    /** `#rrggbb`, or empty for none. */
+    val color: String = "",
+)
+
+/** `account.setInviteCalendar`: the calendar its accepted invitations go in. */
+@Serializable
+data class AccountSetInviteCalendarParams(
+    /** The account; `account_id` names it too. */
+    val id: String = "",
+    @SerialName("account_id")
+    val accountId: String = "",
+    /**
+     * A synced calendar's id, empty for this device, or none to follow the
+     * app-wide choice.
+     */
+    val value: String? = null,
+)
+
+/** `account.setName` and `account.setSenderName`: one of its names. */
+@Serializable
+data class AccountSetNameParams(
+    /** The account; `account_id` names it too. */
+    val id: String = "",
+    @SerialName("account_id")
+    val accountId: String = "",
+    val name: String = "",
+)
+
+/** `account.setProxy`: how one account connects. */
+@Serializable
+data class AccountSetProxyParams(
+    /** The account; `account_id` names it too. */
+    val id: String = "",
+    @SerialName("account_id")
+    val accountId: String = "",
+    /**
+     * Its own proxy, or a direct connection; anything else (or a custom
+     * one that names no server) follows the app-wide proxy.
+     */
+    val proxy: AccountProxy? = null,
+)
+
+/** `account.setRSSRetention`: how many articles its feeds keep. */
+@Serializable
+data class AccountSetRssRetentionParams(
+    /** The account; `account_id` names it too. */
+    val id: String = "",
+    @SerialName("account_id")
+    val accountId: String = "",
+    /** 0 keeps all. */
+    val limit: Double? = null,
+)
+
+/** `account.setRSSSyncInterval`: how often a feed account fetches. */
+@Serializable
+data class AccountSetRssSyncIntervalParams(
+    /** The account; `account_id` names it too. */
+    val id: String = "",
+    @SerialName("account_id")
+    val accountId: String = "",
+    /** Minutes, kept between five and a day. */
+    val minutes: Double? = null,
+)
+
+/** `account.setSaveSentCopy`: whether a sent message's copy goes to Sent. */
+@Serializable
+data class AccountSetSaveSentCopyParams(
+    /** The account; `account_id` names it too. */
+    val id: String = "",
+    @SerialName("account_id")
+    val accountId: String = "",
+    /** None follows the provider's default. */
+    val value: Boolean? = null,
+)
+
+/** `account.setSignature`: its own signature. */
+@Serializable
+data class AccountSetSignatureParams(
+    /** The account; `account_id` names it too. */
+    val id: String = "",
+    @SerialName("account_id")
+    val accountId: String = "",
+    /**
+     * The signature; anything but an object follows the app-wide one,
+     * keeping any named signatures it has.
+     */
+    val signature: JsonElement = JsonNull,
+)
+
 /**
  * How an account picks the signature appended to its outgoing mail: follow the
  * app-wide signature (the default when the pref is absent), send nothing, or
@@ -189,6 +373,20 @@ data class AccountSignature(
     val html: String = "",
     val signatures: List<NamedSignature> = emptyList(),
     val defaultId: String? = null,
+)
+
+/**
+ * `account.setImages`, `account.setConversationHtml`, `account.setUnified`,
+ * `account.setMuted` and `account.setPaused`: one of an account's toggles.
+ */
+@Serializable
+data class AccountToggleParams(
+    /** The account; `account_id` names it too. */
+    val id: String = "",
+    @SerialName("account_id")
+    val accountId: String = "",
+    /** Anything but true turns it off. */
+    val enabled: Boolean = false,
 )
 
 /**
@@ -240,6 +438,39 @@ data class AppPasswordHint(
     val url: String = "",
 )
 
+/** `app.prefsGet`: settings by key. */
+@Serializable
+data class AppPrefsGetParams(
+    val keys: List<String> = emptyList(),
+    /**
+     * The frontend session reading, which claims write ordering from the
+     * one before it (a window reloaded). The core's read loop takes it,
+     * in the order requests arrive, before the command runs.
+     */
+    val session: String = "",
+)
+
+/** `app.prefsSet`: one setting. */
+@Serializable
+data class AppPrefsSetParams(
+    val key: String,
+    /** Any JSON; none clears the setting. */
+    val value: JsonElement = JsonNull,
+    /**
+     * The write's place among the session's writes to the key, rising: an
+     * older one arriving late is dropped. None always applies.
+     */
+    val seq: Long? = null,
+    /** The frontend session the write comes from. */
+    val session: String = "",
+    /**
+     * Tell the desktop app's other windows the setting changed: the
+     * desktop bridge reads it, not the core.
+     */
+    @SerialName("notify_windows")
+    val notifyWindows: Boolean = false,
+)
+
 /** A file a message carries, as the reader shows it. */
 @Serializable
 data class Attachment(
@@ -276,6 +507,14 @@ data class Attendee(
      * `declined`, `delegated`), `needs-action` when absent as RFC 5545 says.
      */
     val partstat: String = "",
+)
+
+/** `avatar.resolve`: a sender's picture. */
+@Serializable
+data class AvatarResolveParams(
+    val email: String = "",
+    /** In pixels, kept between 16 and 512; 96 when left out. */
+    val size: Long? = null,
 )
 
 /** The backup document, or the private file the desktop host asked us to write. */
@@ -332,6 +571,39 @@ data class BodyLink(
 @Serializable
 data class BuiltSearch(
     val query: String = "",
+)
+
+/** `calendar.delete`: an event, or one date of a series. */
+@Serializable
+data class CalendarDeleteParams(
+    @SerialName("event_id")
+    val eventId: String,
+    /** One date of a series: only ever that date, never the series. */
+    @SerialName("recurrence_id")
+    val recurrenceId: Long? = null,
+)
+
+/** `calendar.events`: what the calendar shows over a span. */
+@Serializable
+data class CalendarEventsParams(
+    /** The span, in Unix seconds. */
+    val from: Long = 0L,
+    val to: Long = 0L,
+    /** Tasks with a due date too. */
+    @SerialName("include_tasks")
+    val includeTasks: Boolean = false,
+    @SerialName("hidden_calendars")
+    val hiddenCalendars: List<String> = emptyList(),
+    /** The client's IANA zone, which a browser's needn't be the host's. */
+    @SerialName("time_zone")
+    val timeZone: String? = null,
+)
+
+/** `calendar.get`: one event. */
+@Serializable
+data class CalendarGetParams(
+    @SerialName("event_id")
+    val eventId: String,
 )
 
 /**
@@ -423,6 +695,76 @@ data class CalendarItems(
     val events: List<CalendarItem> = emptyList(),
 )
 
+/** `calendar.update`: change an event made here, or one of its occurrences. */
+@Serializable
+data class CalendarUpdateParams(
+    @SerialName("event_id")
+    val eventId: String,
+    val title: String = "",
+    val notes: String = "",
+    val location: String = "",
+    /** In Unix seconds. */
+    val start: Long = 0L,
+    val end: Long = 0L,
+    @SerialName("all_day")
+    val allDay: Boolean = false,
+    /**
+     * Empty for once, a plain choice (`weekly`), or an RRULE the custom
+     * repeat editor made (see `super::rrule`).
+     */
+    val repeat: String = "",
+    /**
+     * When editing a repeating event, the start of the occurrence the editor
+     * was opened on: `start`/`end` are then that occurrence's new times, and
+     * the series moves by the same amount. 0 for the series itself.
+     */
+    @SerialName("occurrence_start")
+    val occurrenceStart: Long = 0L,
+    /**
+     * Changing one occurrence of a repeating event alone: when its rule
+     * puts it (the `occurrence` `calendar.events` gives it). `start`/`end`
+     * and the texts are then that occurrence's own, and the series, its
+     * repeat and its calendar stay as they are. `None` for the whole series.
+     */
+    @SerialName("recurrence_id")
+    val recurrenceId: Long? = null,
+    /**
+     * The event's own alerts, in minutes (days, all day) before it; null
+     * follows the app-wide default. Left out keeps the event's (`None`),
+     * for a caller that doesn't know them: the schema has editors send it.
+     */
+    val alerts: List<Long>?,
+    /**
+     * The synced calendar (`dav_calendars.id`) the event goes in; empty for
+     * this device. `None` leaves an edited event where it is (and creates on
+     * this device); a different calendar on update moves it there.
+     */
+    val calendar: String? = null,
+    /**
+     * On update, the fields as the editor showed them when it opened. A
+     * field still equal to them was not edited, so a synced event keeps
+     * whatever its server changed it to meanwhile instead of the stale value.
+     */
+    val original: EventInput? = null,
+    /**
+     * Whether `repeat` is the rule as the editor showed it for the start
+     * being saved, the editor having moved it with that start itself. Left
+     * unsaid, an editor that sends `original` is taken to; one that cannot
+     * place a series' days in its own zone (mobile's) says it does not, and
+     * a rule left as it was is then moved here, in the series' zone.
+     */
+    @SerialName("repeat_as_shown")
+    val repeatAsShown: Boolean? = null,
+    /**
+     * The series' first day (`YYYY-MM-DD`) the editor placed a rule it
+     * chose for. The core moves that rule to the first day as saved, in the
+     * series' own zone, where a time change can cross midnight that the
+     * editor's own calendar does not show.
+     */
+    @SerialName("repeat_from")
+    val repeatFrom: String? = null,
+)
+
 /** One attachment a thread card names, as the `files` column stores it. */
 @Serializable
 data class CardFile(
@@ -491,6 +833,22 @@ data class Contact(
 @Serializable
 data class ContactList(
     val contacts: List<Contact> = emptyList(),
+)
+
+/** `contacts.noteGet`: contact notes, by their settings key. */
+@Serializable
+data class ContactsNoteGetParams(
+    /** Keys under `contact_note:`; any other is left out. */
+    val keys: List<String> = emptyList(),
+)
+
+/** `contacts.noteSet`: one contact note. */
+@Serializable
+data class ContactsNoteSetParams(
+    /** A key under `contact_note:`. */
+    val key: String,
+    /** The note; none clears it. */
+    val value: JsonElement = JsonNull,
 )
 
 /** What went wrong, for the problem strip. `None` on a good message. */
@@ -599,6 +957,101 @@ enum class DiscoverySignIn {
     @SerialName("outlook")
     OUTLOOK,
 }
+
+/**
+ * What the editor sends to create or change an event made here. Each field
+ * reads leniently: a value of the wrong type is its empty one (or, for
+ * `recurrence_id`, one no series has), never an error.
+ */
+@Serializable
+data class EventInput(
+    val title: String = "",
+    val notes: String = "",
+    val location: String = "",
+    /** In Unix seconds. */
+    val start: Long = 0L,
+    val end: Long = 0L,
+    @SerialName("all_day")
+    val allDay: Boolean = false,
+    /**
+     * Empty for once, a plain choice (`weekly`), or an RRULE the custom
+     * repeat editor made (see `super::rrule`).
+     */
+    val repeat: String = "",
+    /**
+     * When editing a repeating event, the start of the occurrence the editor
+     * was opened on: `start`/`end` are then that occurrence's new times, and
+     * the series moves by the same amount. 0 for the series itself.
+     */
+    @SerialName("occurrence_start")
+    val occurrenceStart: Long = 0L,
+    /**
+     * Changing one occurrence of a repeating event alone: when its rule
+     * puts it (the `occurrence` `calendar.events` gives it). `start`/`end`
+     * and the texts are then that occurrence's own, and the series, its
+     * repeat and its calendar stay as they are. `None` for the whole series.
+     */
+    @SerialName("recurrence_id")
+    val recurrenceId: Long? = null,
+    /**
+     * The event's own alerts, in minutes (days, all day) before it; null
+     * follows the app-wide default. Left out keeps the event's (`None`),
+     * for a caller that doesn't know them: the schema has editors send it.
+     */
+    val alerts: List<Long>?,
+    /**
+     * The synced calendar (`dav_calendars.id`) the event goes in; empty for
+     * this device. `None` leaves an edited event where it is (and creates on
+     * this device); a different calendar on update moves it there.
+     */
+    val calendar: String? = null,
+    /**
+     * On update, the fields as the editor showed them when it opened. A
+     * field still equal to them was not edited, so a synced event keeps
+     * whatever its server changed it to meanwhile instead of the stale value.
+     */
+    val original: EventInput? = null,
+    /**
+     * Whether `repeat` is the rule as the editor showed it for the start
+     * being saved, the editor having moved it with that start itself. Left
+     * unsaid, an editor that sends `original` is taken to; one that cannot
+     * place a series' days in its own zone (mobile's) says it does not, and
+     * a rule left as it was is then moved here, in the series' zone.
+     */
+    @SerialName("repeat_as_shown")
+    val repeatAsShown: Boolean? = null,
+    /**
+     * The series' first day (`YYYY-MM-DD`) the editor placed a rule it
+     * chose for. The core moves that rule to the first day as saved, in the
+     * series' own zone, where a time change can cross midnight that the
+     * editor's own calendar does not show.
+     */
+    @SerialName("repeat_from")
+    val repeatFrom: String? = null,
+)
+
+/** A feed's own settings. */
+@Serializable
+data class FeedSettings(
+    /**
+     * Keep only articles whose title has one of these words (comma or
+     * line separated); none keeps all.
+     */
+    @SerialName("title_allowlist")
+    val titleAllowlist: String = "",
+    /** Drop articles whose title has one of these words. */
+    @SerialName("title_blocklist")
+    val titleBlocklist: String = "",
+    /** Fetch each article's page for its full text. */
+    @SerialName("fetch_full_article")
+    val fetchFullArticle: Boolean = false,
+    /**
+     * How many of the newest articles the feed keeps; 0 keeps all, and none
+     * follows the account's default (see `account_retention_limit`).
+     */
+    @SerialName("retention_limit")
+    val retentionLimit: Long? = null,
+)
 
 /**
  * A folder as the desktop and web frontends read it (`mail.folderList`
@@ -726,6 +1179,29 @@ data class ImportSummary(
     val openpgpMissingSecret: List<String> = emptyList(),
 )
 
+/**
+ * `invite.addToCalendar` and `invite.removeFromCalendar`: an invitation in
+ * mail.
+ */
+@Serializable
+data class InviteParams(
+    /** The message the invitation is in. */
+    val message: String,
+    /** Its thread. */
+    @SerialName("thread_id")
+    val threadId: String = "",
+)
+
+/** `invite.respond`: answer an invitation in mail. */
+@Serializable
+data class InviteRespondParams(
+    val message: String,
+    @SerialName("thread_id")
+    val threadId: String = "",
+    /** `accepted`, `tentative` or `declined`. */
+    val response: String,
+)
+
 /** Where a calendar item comes from. */
 @Serializable
 enum class ItemSource {
@@ -751,6 +1227,433 @@ enum class ListProvider {
     @SerialName("google")
     GOOGLE,
 }
+
+/** `mail.allocateIdentity`: a Message-ID for a message about to be written. */
+@Serializable
+data class MailAllocateIdentityParams(
+    @SerialName("account_id")
+    val accountId: String = "",
+    /** For a draft. */
+    val draft: Boolean = false,
+)
+
+/** `mail.archive`: a thread, archived as where it is viewed means. */
+@Serializable
+data class MailArchiveParams(
+    @SerialName("thread_id")
+    val threadId: String = "",
+)
+
+/**
+ * A file the composer attached: its bytes as `data` (base64), or a `path`
+ * the host put in place when it reads local files. A field that is not
+ * text is empty.
+ */
+@Serializable
+data class MailAttachmentParams(
+    val filename: String = "",
+    val mime: String = "",
+    /** Its `Content-ID`, when the HTML shows it inline. */
+    @SerialName("inline_id")
+    val inlineId: String = "",
+    val data: String = "",
+    val path: String = "",
+    /**
+     * The host's name for a file it keeps; one it could no longer find
+     * comes with neither `data` nor `path`, and is refused.
+     */
+    val key: String = "",
+)
+
+/** `mail.contactThreads`: a page of the threads with a correspondent. */
+@Serializable
+data class MailContactThreadsParams(
+    val addr: String,
+    /** How many; none is 50, and at most 200. */
+    val limit: Long? = null,
+    @SerialName("before_cursor")
+    val beforeCursor: String? = null,
+)
+
+/** `mail.delete`: a thread, or some of its messages, to Trash. */
+@Serializable
+data class MailDeleteParams(
+    @SerialName("thread_id")
+    val threadId: String = "",
+    /** The folder it is viewed in, when it is not the thread's own. */
+    val folder: String = "",
+    /** Ids of its messages, to delete only those. */
+    @SerialName("message_ids")
+    val messageIds: List<String> = emptyList(),
+)
+
+/** `mail.discardDraft`: remove a draft. */
+@Serializable
+data class MailDiscardDraftParams(
+    @SerialName("account_id")
+    val accountId: String = "",
+    @SerialName("draft_id")
+    val draftId: String = "",
+    /** The thread the draft is in, where it is looked for first. */
+    @SerialName("thread_id")
+    val threadId: String = "",
+)
+
+/**
+ * `mail.folderCreate`: a folder of an account, or a feed account's folder
+ * for its feeds.
+ */
+@Serializable
+data class MailFolderCreateParams(
+    @SerialName("account_id")
+    val accountId: String = "",
+    val name: String = "",
+)
+
+/** `mail.folderList`: an account's folders. */
+@Serializable
+data class MailFolderListParams(
+    @SerialName("account_id")
+    val accountId: String = "",
+    /** Also refresh the list from the server, in the background. */
+    val refresh: Boolean = false,
+)
+
+/**
+ * `mail.folderDelete`, `mail.emptyFolder` and `mail.markAllRead`: one
+ * folder of an account.
+ */
+@Serializable
+data class MailFolderParams(
+    /** The account, or for `mail.markAllRead` the unified view or a view. */
+    @SerialName("account_id")
+    val accountId: String = "",
+    /** `mail.markAllRead` takes the inbox for empty. */
+    @SerialName("folder_id")
+    val folderId: String = "",
+)
+
+/** `mail.folderRename`: a folder's new name. */
+@Serializable
+data class MailFolderRenameParams(
+    @SerialName("account_id")
+    val accountId: String = "",
+    @SerialName("folder_id")
+    val folderId: String = "",
+    val name: String = "",
+)
+
+/**
+ * `mail.folderSetNotify`: whether a folder's new mail raises a
+ * notification.
+ */
+@Serializable
+data class MailFolderSetNotifyParams(
+    @SerialName("account_id")
+    val accountId: String = "",
+    @SerialName("folder_id")
+    val folderId: String = "",
+    /** Anything but true turns it off. */
+    val enabled: Boolean = false,
+)
+
+/**
+ * `mail.markRead`: mark a thread, some of its messages, or feed items read
+ * or unread.
+ */
+@Serializable
+data class MailMarkReadParams(
+    @SerialName("thread_id")
+    val threadId: String = "",
+    /** Read unless false. */
+    val seen: Boolean? = null,
+    /** The folder the messages are in, when it is not the thread's. */
+    val folder: String = "",
+    /** Ids of its messages or feed items, to mark only those. */
+    @SerialName("message_ids")
+    val messageIds: List<String> = emptyList(),
+    /** A feed's items by key, as mobile names them. */
+    @SerialName("item_keys")
+    val itemKeys: List<String> = emptyList(),
+)
+
+/**
+ * `mail.markStarred`: star or unstar a thread, some of its messages, or
+ * feed items.
+ */
+@Serializable
+data class MailMarkStarredParams(
+    @SerialName("thread_id")
+    val threadId: String = "",
+    /** Starred unless false. */
+    val starred: Boolean? = null,
+    /** The folder the messages are in, when it is not the thread's. */
+    val folder: String = "",
+    /** Ids of its messages or feed items, to mark only those. */
+    @SerialName("message_ids")
+    val messageIds: List<String> = emptyList(),
+    /** A feed's items by key, as mobile names them. */
+    @SerialName("item_keys")
+    val itemKeys: List<String> = emptyList(),
+)
+
+/**
+ * `mail.move` and `mail.copy`: a thread, or some of its messages, to
+ * another folder.
+ */
+@Serializable
+data class MailMoveParams(
+    @SerialName("thread_id")
+    val threadId: String = "",
+    @SerialName("target_folder_id")
+    val targetFolderId: String = "",
+    /**
+     * The account the folder is in; `mail.move` takes empty for the
+     * thread's own, `mail.copy` needs one.
+     */
+    @SerialName("target_account_id")
+    val targetAccountId: String = "",
+    /** Ids of its messages, to move or copy only those. */
+    @SerialName("message_ids")
+    val messageIds: List<String> = emptyList(),
+)
+
+/** `mail.parseRule`: a shared rule, read back. */
+@Serializable
+data class MailParseRuleParams(
+    val source: String,
+)
+
+/** `mail.replaceTag`: rename a tag everywhere, or delete it. */
+@Serializable
+data class MailReplaceTagParams(
+    val tag: String = "",
+    /** What it becomes; none deletes it. */
+    val to: String? = null,
+    /** Saved searches, answered as they read after. */
+    val queries: List<String> = emptyList(),
+)
+
+/** `mail.stopRule`: a command on one rule. */
+@Serializable
+data class MailRuleIdParams(
+    val id: String,
+)
+
+/** `mail.ruleMatches` and `mail.runRule`: a rule over the mail already here. */
+@Serializable
+data class MailRuleRunParams(
+    val id: String,
+    /** The rule as the editor shows it: refused unless it still is. */
+    @SerialName("expected_rule")
+    val expectedRule: Rule? = null,
+    /**
+     * `mail.runRule`: only this mail, as testing the rule answered it with
+     * its uids (what was shown for approval), rather than all it matches.
+     */
+    val only: List<RuleRunScope>? = null,
+)
+
+/** `mail.ruleSource`: a rule, as text to share. */
+@Serializable
+data class MailRuleSourceParams(
+    val rule: Rule,
+)
+
+/**
+ * `mail.saveDraft`: a draft to keep, which need not have a recipient
+ * yet.
+ */
+@Serializable
+data class MailSaveDraftParams(
+    @SerialName("account_id")
+    val accountId: String = "",
+    val to: String = "",
+    val cc: String = "",
+    val bcc: String = "",
+    val subject: String = "",
+    val body: String = "",
+    val html: String = "",
+    @SerialName("in_reply_to")
+    val inReplyTo: String = "",
+    val references: String = "",
+    @SerialName("reply_to")
+    val replyTo: String = "",
+    /** The address it goes from, an alias's or the account's. */
+    val from: String = "",
+    /** The draft, so a later save replaces it. */
+    @SerialName("draft_id")
+    val draftId: String = "",
+    /**
+     * End-to-end encrypt it (PGP/MIME): refused rather than sent in
+     * the clear when a recipient has no key.
+     */
+    val encrypt: Boolean = false,
+    /**
+     * The user turned encryption off. Without it, a reply to
+     * encrypted mail, or a draft saved encrypted, stays encrypted
+     * whatever `encrypt` says. Not about the body's format.
+     */
+    val plain: Boolean = false,
+    /**
+     * Sign it; left out follows the account's "Sign unencrypted
+     * mail".
+     */
+    val sign: Boolean? = null,
+    val attachments: List<MailAttachmentParams>? = null,
+)
+
+/** `mail.send`: a message to send. */
+@Serializable
+data class MailSendParams(
+    @SerialName("account_id")
+    val accountId: String = "",
+    val to: String = "",
+    val cc: String = "",
+    val bcc: String = "",
+    val subject: String = "",
+    val body: String = "",
+    val html: String = "",
+    @SerialName("in_reply_to")
+    val inReplyTo: String = "",
+    val references: String = "",
+    @SerialName("reply_to")
+    val replyTo: String = "",
+    /** The address it goes from, an alias's or the account's. */
+    val from: String = "",
+    /** The `Message-ID` it goes out with, the composer's own. */
+    @SerialName("message_id")
+    val messageId: String = "",
+    /**
+     * End-to-end encrypt it (PGP/MIME): refused rather than sent in
+     * the clear when a recipient has no key.
+     */
+    val encrypt: Boolean = false,
+    /**
+     * The user turned encryption off. Without it, a reply to
+     * encrypted mail, or a draft saved encrypted, stays encrypted
+     * whatever `encrypt` says. Not about the body's format.
+     */
+    val plain: Boolean = false,
+    /**
+     * Sign it; left out follows the account's "Sign unencrypted
+     * mail".
+     */
+    val sign: Boolean? = null,
+    val attachments: List<MailAttachmentParams>? = null,
+)
+
+/** `mail.setRules`: every rule, replacing them. */
+@Serializable
+data class MailSetRulesParams(
+    val rules: List<Rule>,
+    /**
+     * The rules as the editor last read them: saved only while they still
+     * are, else the answer says `conflict`.
+     */
+    @SerialName("expected_rules")
+    val expectedRules: List<Rule>? = null,
+)
+
+/** `mail.setTags`: tags on a thread. */
+@Serializable
+data class MailSetTagsParams(
+    @SerialName("thread_id")
+    val threadId: String = "",
+    /** The folder it is seen in, when not its own. */
+    val folder: String = "",
+    val add: List<String> = emptyList(),
+    val remove: List<String> = emptyList(),
+)
+
+/** `mail.starredItems`: a page of the Starred view. */
+@Serializable
+data class MailStarredItemsParams(
+    val query: String = "",
+    /** `all` when left out. */
+    val filter: String? = null,
+    /** Only threads with attachments. */
+    val attachments: Boolean = false,
+    /** 200 when left out. */
+    val limit: Long? = null,
+    /** Where the last page ended. */
+    @SerialName("before_cursor")
+    val beforeCursor: String? = null,
+)
+
+/**
+ * `mail.suggestContacts`: correspondents, for autocomplete and the
+ * Contacts panel.
+ */
+@Serializable
+data class MailSuggestContactsParams(
+    /** One account's correspondents; empty for every account's. */
+    val account: String = "",
+    val query: String = "",
+    /** How many; none is 8. */
+    val limit: Long? = null,
+    /** The order: frequency when empty. */
+    val sort: String = "",
+    /** For the Contacts panel rather than autocomplete. */
+    val directory: Boolean = false,
+    /** Only addresses no address book holds. */
+    val unsaved: Boolean = false,
+    /** Which collected addresses autocomplete offers. */
+    val from: String = "",
+)
+
+/** `mail.sync`: bring a folder, or a feed account's feeds, up to date. */
+@Serializable
+data class MailSyncParams(
+    @SerialName("account_id")
+    val accountId: String = "",
+    /** The folder; empty is the inbox. */
+    val folder: String = "",
+)
+
+/** `mail.threadList` and `mail.search`: a page of threads. */
+@Serializable
+data class MailThreadListParams(
+    /**
+     * An account, `unified` for the unified view, or `view:<id>` for a
+     * smart folder.
+     */
+    @SerialName("account_id")
+    val accountId: String = "",
+    /** The folder; empty is the inbox. */
+    @SerialName("folder_id")
+    val folderId: String = "",
+    /** The unified view's folder role; empty is the folder. */
+    @SerialName("folder_role")
+    val folderRole: String = "",
+    val query: String = "",
+    val scope: String = "",
+    /** `unread`, `starred` or empty. */
+    val filter: String = "",
+    /** Only threads with attachments. */
+    val attachments: Boolean = false,
+    /** The page's cursor: empty for the first. */
+    @SerialName("before_cursor")
+    val beforeCursor: String = "",
+    /** Threads per page; none, or not above zero, is the default. */
+    val limit: Long? = null,
+    /** Also sync the folder, in the background. */
+    val refresh: Boolean = false,
+)
+
+/** `mail.threadRead`: a page of a thread. */
+@Serializable
+data class MailThreadReadParams(
+    @SerialName("thread_id")
+    val threadId: String = "",
+    /** Messages per page; none reads the whole thread. */
+    val limit: Long? = null,
+    /** The page's cursor: empty for the first. */
+    @SerialName("before_cursor")
+    val beforeCursor: String = "",
+    @SerialName("for_print")
+    val forPrint: Boolean = false,
+)
 
 /**
  * A message's OpenPGP status as the frontend gets it: stored facts plus what
@@ -870,10 +1773,89 @@ data class NamedSignature(
     val html: String = "",
 )
 
+/** The params of a command that reads none. */
+@Serializable
+data object NoParams
+
 @Serializable
 data class Person(
     val name: String = "",
     val addr: String = "",
+)
+
+/** `tasks.restore` and `calendar.restore`: undo a delete. */
+@Serializable
+data class RestoreParams(
+    /** The `restore` the delete answered, as it was. */
+    val restore: JsonElement = JsonNull,
+)
+
+/** `rss.addFeed`: subscribe a feed account to a feed. */
+@Serializable
+data class RssAddFeedParams(
+    @SerialName("account_id")
+    val accountId: String = "",
+    @SerialName("feed_url")
+    val feedUrl: String = "",
+    /** The folder to file it in; left out keeps a re-added feed's own. */
+    val folder: String? = null,
+    /**
+     * Its own settings; left out, a re-added feed keeps its own and a new
+     * one has the defaults.
+     */
+    val settings: FeedSettings? = null,
+)
+
+/** `rss.removeFeed`: unsubscribe from a feed. */
+@Serializable
+data class RssFeedParams(
+    /** The feed's thread id. */
+    @SerialName("thread_id")
+    val threadId: String = "",
+)
+
+/** `rss.feedSettings`: a feed's settings, read or written. */
+@Serializable
+data class RssFeedSettingsParams(
+    @SerialName("thread_id")
+    val threadId: String = "",
+    /** Left out, they are only read. */
+    val settings: FeedSettings? = null,
+)
+
+/** `rss.moveFeed`: a feed to another feed account. */
+@Serializable
+data class RssMoveFeedParams(
+    @SerialName("thread_id")
+    val threadId: String = "",
+    /** The account; `target_account` names it too. */
+    @SerialName("target_account_id")
+    val targetAccountId: String = "",
+    @SerialName("target_account")
+    val targetAccount: String = "",
+    /**
+     * Left out, the feed keeps its folder within the account, and has none
+     * in another.
+     */
+    val folder: String? = null,
+)
+
+/** `rss.renameFeed`: a feed's title. */
+@Serializable
+data class RssRenameFeedParams(
+    @SerialName("thread_id")
+    val threadId: String = "",
+    /** Empty restores the feed's own. */
+    val title: String = "",
+)
+
+/** `rss.setFeedFolder`: the folder a feed is filed in. */
+@Serializable
+data class RssSetFeedFolderParams(
+    @SerialName("thread_id")
+    val threadId: String = "",
+    /** Empty files it in none. */
+    val folder: String = "",
 )
 
 /**
@@ -1003,6 +1985,18 @@ data class RuleLogEntry(
     val detail: String = "",
 )
 
+/**
+ * Mail a run over existing mail may take in one folder, as `test_rule`
+ * answered `with_uids`: what was shown for approval.
+ */
+@Serializable
+data class RuleRunScope(
+    val account: String,
+    val folder: String,
+    val uidvalidity: Long? = null,
+    val uids: List<Long> = emptyList(),
+)
+
 @Serializable
 data class RuleSource(
     val source: String = "",
@@ -1041,6 +2035,54 @@ data class ScheduledContent(
     val attachments: List<ScheduledFile> = emptyList(),
 )
 
+/** `scheduled.create`: a message to keep in the outbox and send later. */
+@Serializable
+data class ScheduledCreateParams(
+    @SerialName("account_id")
+    val accountId: String = "",
+    val to: String = "",
+    val cc: String = "",
+    val bcc: String = "",
+    val subject: String = "",
+    val body: String = "",
+    val html: String = "",
+    @SerialName("in_reply_to")
+    val inReplyTo: String = "",
+    val references: String = "",
+    @SerialName("reply_to")
+    val replyTo: String = "",
+    /** The address it goes from, an alias's or the account's. */
+    val from: String = "",
+    /** The `Message-ID` it goes out with, the composer's own. */
+    @SerialName("message_id")
+    val messageId: String = "",
+    /**
+     * End-to-end encrypt it (PGP/MIME): refused rather than sent in
+     * the clear when a recipient has no key.
+     */
+    val encrypt: Boolean = false,
+    /**
+     * The user turned encryption off. Without it, a reply to
+     * encrypted mail, or a draft saved encrypted, stays encrypted
+     * whatever `encrypt` says. Not about the body's format.
+     */
+    val plain: Boolean = false,
+    /**
+     * Sign it; left out follows the account's "Sign unencrypted
+     * mail".
+     */
+    val sign: Boolean? = null,
+    val attachments: List<MailAttachmentParams>? = null,
+    /** Its outbox id, the composer's own. */
+    val id: String = "",
+    /** When to send it, in Unix seconds: in the future. */
+    @SerialName("send_at")
+    val sendAt: Long? = null,
+    /** The draft it replaces, which goes once it is kept. */
+    @SerialName("draft_id")
+    val draftId: String = "",
+)
+
 /** A file attached to a scheduled message, inline images left out. */
 @Serializable
 data class ScheduledFile(
@@ -1048,6 +2090,15 @@ data class ScheduledFile(
     val mime: String = "",
     /** Bytes. */
     val size: Long = 0L,
+)
+
+/**
+ * `scheduled.read`, `scheduled.cancel` and `scheduled.dismiss`: a message
+ * in the outbox.
+ */
+@Serializable
+data class ScheduledIdParams(
+    val id: String,
 )
 
 /** A message waiting to be sent, or one that needs the user. */
@@ -1080,6 +2131,28 @@ data class ScheduledList(
 )
 
 /**
+ * `scheduled.reschedule` and `scheduled.sendNow`: when to send a message
+ * in the outbox.
+ */
+@Serializable
+data class ScheduledRescheduleParams(
+    val id: String,
+    /** In Unix seconds, in the future; `scheduled.sendNow` sends at once. */
+    @SerialName("send_at")
+    val sendAt: Long? = null,
+    /** Send one whose earlier send may have gone out after all. */
+    @SerialName("confirm_uncertain")
+    val confirmUncertain: Boolean = false,
+)
+
+/** `search.build`: the search form's fields, as a search's text. */
+@Serializable
+data class SearchBuildParams(
+    /** None is a form left empty. */
+    val fields: SearchFields? = null,
+)
+
+/**
  * The search options form: one field per operator, read from and written
  * back to query text so the text stays the single source of truth. A term the
  * form has no field for (a second `from:`, `is:read`) is kept verbatim in
@@ -1104,6 +2177,12 @@ data class SearchFields(
     val starred: Boolean = false,
     @SerialName("has_attachment")
     val hasAttachment: Boolean = false,
+)
+
+/** `search.parse`: a search's text, as the search form's fields. */
+@Serializable
+data class SearchParseParams(
+    val query: String = "",
 )
 
 /** The `mail.send` answer: the message went out, though maybe not to everyone. */
@@ -1447,6 +2526,115 @@ data class TaskPage(
     @SerialName("thread_id")
     val threadId: String? = null,
     val tasks: List<TaskItem> = emptyList(),
+)
+
+/** `tasks.create`: a new task, perhaps pointing at a message. */
+@Serializable
+data class TasksCreateParams(
+    @SerialName("list_id")
+    val listId: String = "",
+    val title: String = "",
+    val notes: String = "",
+    /** When it is due, in Unix seconds; 0 for no date. */
+    @SerialName("due_at")
+    val dueAt: Long = 0L,
+    /**
+     * Whether the due date has a time of day; none leaves it as the list
+     * keeps it.
+     */
+    @SerialName("due_has_time")
+    val dueHasTime: Boolean? = null,
+    /** The account, thread and message it points at, if any. */
+    val account: String = "",
+    @SerialName("thread_id")
+    val threadId: String = "",
+    @SerialName("message_id")
+    val messageId: String = "",
+)
+
+/** `tasks.delete`. */
+@Serializable
+data class TasksDeleteParams(
+    @SerialName("task_id")
+    val taskId: String,
+)
+
+/** `tasks.forThread`: the tasks that point at a thread. */
+@Serializable
+data class TasksForThreadParams(
+    @SerialName("thread_id")
+    val threadId: String,
+)
+
+/** `tasks.items`: a list's tasks. */
+@Serializable
+data class TasksItemsParams(
+    @SerialName("list_id")
+    val listId: String,
+    @SerialName("include_completed")
+    val includeCompleted: Boolean = false,
+)
+
+/** `tasks.listCreate`: a new local list. */
+@Serializable
+data class TasksListCreateParams(
+    val title: String = "",
+)
+
+/** `tasks.listDelete` and `tasks.clearCompleted`: a command on one list. */
+@Serializable
+data class TasksListParams(
+    @SerialName("list_id")
+    val listId: String,
+)
+
+/** `tasks.listRename`. */
+@Serializable
+data class TasksListRenameParams(
+    @SerialName("list_id")
+    val listId: String,
+    val title: String,
+)
+
+/** `tasks.listReorder`: every list, in its new order. */
+@Serializable
+data class TasksListReorderParams(
+    @SerialName("list_ids")
+    val listIds: List<String>,
+)
+
+/** `tasks.reorder`: a list's tasks, in their new order. */
+@Serializable
+data class TasksReorderParams(
+    @SerialName("list_id")
+    val listId: String,
+    @SerialName("task_ids")
+    val taskIds: List<String>,
+)
+
+/** `tasks.setDone`. */
+@Serializable
+data class TasksSetDoneParams(
+    @SerialName("task_id")
+    val taskId: String,
+    val done: Boolean,
+)
+
+/** `tasks.update`: a patch, so a field left out is left alone. */
+@Serializable
+data class TasksUpdateParams(
+    @SerialName("task_id")
+    val taskId: String,
+    val title: String? = null,
+    val notes: String? = null,
+    /** When it is due, in Unix seconds; 0 for no date. */
+    @SerialName("due_at")
+    val dueAt: Long? = null,
+    @SerialName("due_has_time")
+    val dueHasTime: Boolean? = null,
+    /** Another list to move it to. */
+    @SerialName("list_id")
+    val listId: String? = null,
 )
 
 /**

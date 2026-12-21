@@ -6,6 +6,7 @@ import type { Account } from '../../types'
 import { ui$, openSettingsAt } from '../../states/ui'
 import { settings$ } from '../../states/settings'
 import { AccountPanel, SettingsDialog } from './SettingsDialog'
+import type { SystemCheck } from '../../types'
 
 const account = (avatar_url: string): Account =>
   testAccount({
@@ -61,6 +62,28 @@ describe('AccountPanel avatar', () => {
     accounts$.set([account('')])
     const view = render(<AccountPanel account={accounts$.peek()[0]} />)
     expect(view.queryByRole('button', { name: 'Remove avatar' })).toBeNull()
+  })
+})
+
+describe('AccountPanel on a server profile', () => {
+  beforeEach(() => {
+    document.head.innerHTML = '<meta name="meron-profile" content="server-1">'
+    ui$.system.set({ accounts_locked: true, mailboxes_addable: true } as SystemCheck)
+  })
+  afterEach(() => {
+    cleanup()
+    document.head.innerHTML = ''
+    ui$.system.set(null)
+  })
+
+  it('edits and removes the mailboxes added there, not the one its users sign in with', () => {
+    const added = render(<AccountPanel account={account('')} />)
+    expect(added.queryByText('Remove account')).not.toBeNull()
+    expect(added.queryByText('Edit')).not.toBeNull()
+    cleanup()
+    const signIn = render(<AccountPanel account={{ ...account(''), id: 'mail' }} />)
+    expect(signIn.queryByText('Remove account')).toBeNull()
+    expect(signIn.queryByText('Edit')).toBeNull()
   })
 })
 
@@ -163,5 +186,36 @@ describe('SettingsDialog remote senders', () => {
     expect(add.hasAttribute('disabled')).toBe(true)
     fireEvent.click(view.getByRole('button', { name: 'Stop allowing this sender' }))
     expect(add.hasAttribute('disabled')).toBe(false)
+  })
+})
+
+describe('SettingsDialog advanced pages', () => {
+  beforeEach(() => {
+    ;(window as any).go = { main: { App: { Invoke: async () => ({}) } } }
+  })
+  afterEach(() => {
+    cleanup()
+    ui$.settingsOpen.set(false)
+    ui$.accountSettingsId.set('')
+  })
+
+  it('folds MCP access and the rest away under Advanced until asked for', () => {
+    const view = render(<SettingsDialog />)
+    const advanced = view.getByRole('button', { name: 'Advanced' })
+    expect(advanced.getAttribute('aria-expanded')).toBe('false')
+    expect(view.queryByRole('button', { name: 'MCP access' })).toBeNull()
+    fireEvent.click(advanced)
+    expect(advanced.getAttribute('aria-expanded')).toBe('true')
+    fireEvent.click(view.getByRole('button', { name: 'MCP access' }))
+    expect(ui$.accountSettingsId.peek()).toBe('mcp')
+  })
+
+  it('is open while one of its pages shows, opened from elsewhere say', () => {
+    ui$.accountSettingsId.set('mcp')
+    const view = render(<SettingsDialog />)
+    const advanced = view.getByRole('button', { name: 'Advanced' })
+    expect(advanced.getAttribute('aria-expanded')).toBe('true')
+    fireEvent.click(advanced)
+    expect(view.getByRole('button', { name: 'MCP access' })).toBeTruthy()
   })
 })

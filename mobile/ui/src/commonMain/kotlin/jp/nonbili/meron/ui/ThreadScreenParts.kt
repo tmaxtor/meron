@@ -29,9 +29,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.DriveFileMove
+import androidx.compose.material.icons.automirrored.filled.PlaylistAddCheck
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.ReplyAll
 import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
@@ -87,6 +89,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import dev.chrisbanes.haze.HazeState
 import jp.nonbili.meron.shared.MessageBody
+import jp.nonbili.meron.shared.SendStatus
 import jp.nonbili.meron.shared.ThreadSummary
 import jp.nonbili.meron.shared.folderIsDrafts
 import kotlinx.coroutines.coroutineScope
@@ -277,11 +280,16 @@ internal class ThreadScreenUi {
         searchOpen = false
     }
 
-    fun requestEndFollow() {
+    /** Whether the next end follow lasts until the reader's own reply has
+     *  settled: sent, and swapped for its stored copy. */
+    var endFollowUntilSendSettles = false
+
+    fun requestEndFollow(untilSendSettles: Boolean = false) {
         // Following the end takes the list over from whatever message was being
         // held at the top; left running, the two would pull it opposite ways on
         // every layout change.
         anchorItem = null
+        endFollowUntilSendSettles = untilSendSettles
         endFollowRequest += 1
     }
 }
@@ -489,6 +497,10 @@ internal fun ThreadBarActions(
                         Icon(action.icon, contentDescription = deleteLabel)
                     }
 
+                    ConversationToolbarAction.Tasks -> {
+                        TasksActionIcon(toolbar, tr(tasksActionLabelKey(toolbar)))
+                    }
+
                     else -> {
                         Icon(action.icon, contentDescription = tr(action.labelKey))
                     }
@@ -503,6 +515,7 @@ internal fun ThreadBarActions(
                 ThreadOverflowMenuItems(
                     ui = ui,
                     thread = thread,
+                    toolbar = toolbar,
                     isRss = isRss,
                     deleteLabel = deleteLabel,
                     inMenu = ::inMenu,
@@ -530,6 +543,7 @@ internal fun ThreadBarActions(
 private fun ThreadOverflowMenuItems(
     ui: ThreadScreenUi,
     thread: ThreadSummary?,
+    toolbar: ThreadToolbar,
     isRss: Boolean,
     deleteLabel: String,
     inMenu: (ConversationToolbarAction) -> Boolean,
@@ -580,7 +594,11 @@ private fun ThreadOverflowMenuItems(
         menuItem(ConversationToolbarAction.Tags)
     }
     if (inMenu(ConversationToolbarAction.Tasks)) {
-        menuItem(ConversationToolbarAction.Tasks)
+        DropdownMenuItem(
+            text = { Text(tr(tasksActionLabelKey(toolbar))) },
+            leadingIcon = { TasksActionIcon(toolbar, null) },
+            onClick = { menuAction(ConversationToolbarAction.Tasks) },
+        )
     }
     if (inMenu(ConversationToolbarAction.Archive)) {
         DropdownMenuItem(
@@ -702,27 +720,12 @@ internal fun ThreadScrollEffects(
     val currentMessages by rememberUpdatedState(messages)
     val currentHeaderItemCount by rememberUpdatedState(threadHeaderItemCount(canLoadOlder || loadingOlder))
     val currentReplyOverlayPx by rememberUpdatedState(replyOverlayPx)
+    val currentActiveSearchId by rememberUpdatedState(activeSearchId)
     LaunchedEffect(ui.endFollowRequest) {
         if (ui.endFollowRequest == 0) return@LaunchedEffect
-        // IME resize and asynchronously measured message bodies can both move
-        // the end after the first scroll. Follow layout changes briefly, unless
-        // the user takes over by dragging the conversation.
-        withTimeoutOrNull(1_000) {
-            coroutineScope {
-                val follower =
-                    launch {
-                        snapshotFlow {
-                            listState.layoutInfo.run { totalItemsCount to visibleItemsInfo.map { Triple(it.index, it.offset, it.size) } }
-                        }.distinctUntilChanged()
-                            .collect {
-                                val last = listState.layoutInfo.totalItemsCount - 1
-                                if (last >= 0) listState.scrollToItem(last)
-                            }
-                    }
-                listState.interactionSource.interactions.first { it is DragInteraction.Start }
-                follower.cancel()
-            }
-        }
+        val untilSendSettles = ui.endFollowUntilSendSettles
+        ui.endFollowUntilSendSettles = false
+        followEnd(listState, ui, untilSendSettles, { currentMessages }, { currentActiveSearchId })
     }
     // Expand all / collapse all with the reader at the end of the thread. The
     // list holds the item at the top of the screen, which in a short thread is
@@ -768,7 +771,7 @@ internal fun ThreadScrollEffects(
     LaunchedEffect(messages.lastOrNull()?.id) {
         if (!ui.followNextLocalSend || messages.lastOrNull()?.id?.startsWith("local-send-") != true) return@LaunchedEffect
         ui.followNextLocalSend = false
-        ui.requestEndFollow()
+        ui.requestEndFollow(untilSendSettles = true)
     }
     LaunchedEffect(ui.keyboardAnchor) {
         val (messageId, bottomGapPx) = ui.keyboardAnchor ?: return@LaunchedEffect
@@ -889,6 +892,70 @@ internal fun ThreadScrollEffects(
         val messageIndex = messages.indexOfFirst { it.id == activeSearchId }
         if (messageIndex >= 0) {
             listState.animateScrollToItem(messageIndex + threadHeaderItemCount(canLoadOlder || loadingOlder))
+        }
+    }
+}
+
+/** Follows the end of the conversation while its layout settles: briefly,
+ *  or [untilSendSettles] until the reader's own reply has been sent and
+ *  swapped for its stored copy, up to a bound. */
+private suspend fun followEnd(
+    listState: LazyListState,
+    ui: ThreadScreenUi,
+    untilSendSettles: Boolean,
+    currentMessages: () -> List<MessageBody>,
+    currentActiveSearchId: () -> String,
+) {
+    // IME resize and asynchronously measured message bodies can both move
+    // the end after the first scroll. Follow layout changes briefly, unless
+    // the user takes over by dragging the conversation. The reader's own
+    // reply moves it again once sent, seconds later through a server: its
+    // bubble is swapped for the stored copy, drawn with its quote. That is
+    // followed too, up to a bound.
+    withTimeoutOrNull(if (untilSendSettles) SEND_FOLLOW_MAX_MS else 1_000) {
+        coroutineScope {
+            val follower =
+                launch {
+                    snapshotFlow {
+                        listState.layoutInfo.run { totalItemsCount to visibleItemsInfo.map { Triple(it.index, it.offset, it.size) } }
+                    }.distinctUntilChanged()
+                        .collect {
+                            val last = listState.layoutInfo.totalItemsCount - 1
+                            if (last >= 0) listState.scrollToItem(last)
+                        }
+                }
+            val dragWatch =
+                launch {
+                    listState.interactionSource.interactions.first { it is DragInteraction.Start }
+                    follower.cancel()
+                }
+            // Nor against the reader going elsewhere without a drag: a
+            // message tapped open (held by an anchor), or a search match.
+            val searchAtStart = currentActiveSearchId()
+            val navigationWatch =
+                launch {
+                    snapshotFlow {
+                        ui.anchorItem != null ||
+                            ui.scrollToExpandedId != null ||
+                            (currentActiveSearchId().isNotBlank() && currentActiveSearchId() != searchAtStart)
+                    }.first { it }
+                    follower.cancel()
+                }
+            if (untilSendSettles) {
+                // Settled: no bubble still sending, nor one waiting for
+                // its stored copy (a failed one stays as it is).
+                snapshotFlow {
+                    currentMessages().any {
+                        it.sendStatus == SendStatus.Sending ||
+                            (it.id.startsWith("local-send-") && it.sendStatus != SendStatus.Failed)
+                    }
+                }.first { !it }
+            }
+            // Bodies measured after the last change still move the end.
+            delay(1_000)
+            follower.cancel()
+            dragWatch.cancel()
+            navigationWatch.cancel()
         }
     }
 }
@@ -1806,4 +1873,24 @@ private fun FeedMenuItems(
             ui.feedFolder = filedIn
         },
     )
+}
+
+/** The tick's green, as on desktop. */
+private val TASK_DONE_TINT = Color(0xFF10B981)
+
+/** Tasks completes the conversation's open task, else adds it. */
+private fun tasksActionLabelKey(toolbar: ThreadToolbar): String = if (toolbar.taskOpen) "tasks.completeThreadTask" else ConversationToolbarAction.Tasks.labelKey
+
+/** Tasks' icon: lit while the conversation has an open task, as Star is while
+ *  starred, and a tick for a moment once a tap completes it. */
+@Composable
+private fun TasksActionIcon(
+    toolbar: ThreadToolbar,
+    contentDescription: String?,
+) {
+    when {
+        toolbar.taskJustDone -> Icon(Icons.Filled.Check, contentDescription, tint = TASK_DONE_TINT)
+        toolbar.taskOpen -> Icon(Icons.AutoMirrored.Filled.PlaylistAddCheck, contentDescription, tint = MaterialTheme.colorScheme.primary)
+        else -> Icon(ConversationToolbarAction.Tasks.icon, contentDescription)
+    }
 }

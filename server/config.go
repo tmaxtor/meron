@@ -1,20 +1,28 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// Endpoint is a mail server the administrator configured: every user signs in
-// to the same IMAP server and sends through the same SMTP server.
+// Endpoint is a mail server: one the administrator configured, which users
+// sign in to and send through, or one a user added a mailbox on.
 type Endpoint struct {
 	Host     string `json:"host"`
 	Port     int    `json:"port"`
 	Security string `json:"security"` // tls, starttls or none
+	// CertPin is the hex SHA-256 of a certificate the user accepted for a
+	// server of theirs whose certificate can't be checked as usual.
+	CertPin string `json:"cert_pin,omitempty"`
 }
 
 func (e Endpoint) Addr() string { return net.JoinHostPort(e.Host, strconv.Itoa(e.Port)) }
@@ -37,40 +45,148 @@ func parseEndpoint(value string) (Endpoint, error) {
 	return Endpoint{Host: parts[0], Port: port, Security: parts[2]}, nil
 }
 
+// How users sign in (MERON_SERVER_SIGNIN).
+const (
+	// signInIMAP: with the address and password of a mailbox on the
+	// configured IMAP server, which becomes their first account.
+	signInIMAP = "imap"
+	// signInLocal: with a user name and password of the gateway's own, its
+	// users created by the administrator (meron-server adduser); every
+	// mailbox is one they add.
+	signInLocal = "local"
+)
+
 type Config struct {
 	Listen string
-	// Data holds the master key and one profile folder per user.
+	// Name is what apps call the gateway where users don't name it
+	// themselves, "Studio mail" say. Optional: apps show its address.
+	Name string
+	// Data holds one profile folder per user, and the master key unless
+	// MasterKey puts it elsewhere.
 	Data string
+	// MasterKey is the file of the key every user's store, record and
+	// session keys derive from. Kept apart from Data, a backup of the one
+	// doesn't open the other.
+	MasterKey string
+	// Cache holds what users' workers and uploads keep only for a while:
+	// mail images and attachments, decrypted ones, composer uploads. It is
+	// emptied as the gateway starts, so none of it outlives a restart or
+	// lands in a backup of Data; memory-backed by default where the system
+	// has a place for it (/dev/shm). Each user's is under media-cache/.
+	Cache string
+	// cacheDefault: Cache is the default, not chosen by the operator.
+	cacheDefault bool
+	// MediaCap bounds each user's cache of mail images and attachments, in
+	// bytes: in memory, it is memory.
+	MediaCap int64
 	// Core is the meron-core binary each worker runs.
 	Core string
-	IMAP Endpoint
-	SMTP Endpoint
+	// SignIn is how users sign in: signInIMAP, with a mailbox on IMAP, or
+	// signInLocal, with an account of the gateway's own.
+	SignIn string
+	IMAP   Endpoint
+	SMTP   Endpoint
+	// MailboxHosts is where users may add mailboxes: mailboxHostsConfigured,
+	// on IMAP and SMTP only, or mailboxHostsAny.
+	MailboxHosts string
+	// AllowPrivateHosts lets a mailbox a user adds be on a private network
+	// (the machine itself, its LAN): for testing, or a mail server of one's
+	// own beside the gateway. Off, the gateway connects to none for a user.
+	AllowPrivateHosts bool
 	// Static is the built frontend, served to signed-in users. Optional.
 	Static     string
 	MaxWorkers int
+	// MaxWatchers bounds the IMAP connections kept idling for new mail, one
+	// per account of each session with a page open. 0 watches nothing.
+	MaxWatchers int
 	// WorkerIdle is how long a worker waits for its user's next request.
 	WorkerIdle time.Duration
+	// TLSCert and TLSKey, both set, have the gateway serve HTTPS itself
+	// rather than behind a reverse proxy that does.
+	TLSCert, TLSKey string
 	// InsecureCookies drops the Secure flag, for plain-HTTP development only.
 	InsecureCookies bool
 	// TrustedProxies are the reverse proxies whose X-Forwarded-For names the
 	// client, for sign-in rate limits.
 	TrustedProxies []netip.Prefix
+	// Background lets the gateway work for users while none of their
+	// sessions is around: watch their mail and push it to their devices.
+	// It keeps a copy of their mailboxes' secrets for that, which the master
+	// key opens (background.go). On unless MERON_SERVER_BACKGROUND=off,
+	// which destroys every copy as the gateway starts.
+	Background bool
+	// PushContact is how a push service may reach the administrator (a
+	// mailto: or https: URL), given in each push request. Optional.
+	PushContact string
+	// NoWorkerSandbox runs workers without their sandbox (meron-core's
+	// sidecar/sandbox.rs), where it gets in the way. Off by default.
+	NoWorkerSandbox bool
 }
 
 func configFromEnv(getenv func(string) string) (Config, error) {
 	cfg := Config{
-		Listen:          or(getenv("MERON_SERVER_LISTEN"), "127.0.0.1:8090"),
-		Data:            getenv("MERON_SERVER_DATA"),
-		Core:            getenv("MERON_SERVER_CORE"),
-		Static:          getenv("MERON_SERVER_STATIC"),
-		MaxWorkers:      64,
-		WorkerIdle:      5 * time.Second,
-		InsecureCookies: getenv("MERON_SERVER_INSECURE_COOKIES") == "1",
+		Listen:      or(getenv("MERON_SERVER_LISTEN"), "127.0.0.1:8090"),
+		Name:        strings.TrimSpace(getenv("MERON_SERVER_NAME")),
+		Data:        getenv("MERON_SERVER_DATA"),
+		Core:        getenv("MERON_SERVER_CORE"),
+		Static:      getenv("MERON_SERVER_STATIC"),
+		MaxWorkers:  64,
+		MaxWatchers: 1000,
+		// Long enough to keep a user reading warm (each start is a fresh
+		// IMAP sign-in), short enough to free the slot soon after.
+		WorkerIdle:        30 * time.Second,
+		InsecureCookies:   getenv("MERON_SERVER_INSECURE_COOKIES") == "1",
+		TLSCert:           getenv("MERON_SERVER_TLS_CERT"),
+		TLSKey:            getenv("MERON_SERVER_TLS_KEY"),
+		SignIn:            or(getenv("MERON_SERVER_SIGNIN"), signInIMAP),
+		MailboxHosts:      or(getenv("MERON_SERVER_MAILBOX_HOSTS"), mailboxHostsConfigured),
+		AllowPrivateHosts: getenv("MERON_SERVER_ALLOW_PRIVATE_HOSTS") == "1",
+		PushContact:       strings.TrimSpace(getenv("MERON_SERVER_PUSH_CONTACT")),
+	}
+	switch getenv("MERON_SERVER_WORKER_SANDBOX") {
+	case "", "on":
+	case "off":
+		cfg.NoWorkerSandbox = true
+	default:
+		return cfg, fmt.Errorf("MERON_SERVER_WORKER_SANDBOX: %q, want on or off", getenv("MERON_SERVER_WORKER_SANDBOX"))
+	}
+	switch getenv("MERON_SERVER_BACKGROUND") {
+	case "", "on":
+		cfg.Background = true
+	case "off":
+	default:
+		return cfg, fmt.Errorf("MERON_SERVER_BACKGROUND: %q, want on or off", getenv("MERON_SERVER_BACKGROUND"))
+	}
+	if cfg.PushContact != "" && !strings.HasPrefix(cfg.PushContact, "mailto:") && !strings.HasPrefix(cfg.PushContact, "https://") {
+		return cfg, fmt.Errorf("MERON_SERVER_PUSH_CONTACT: %q, want a mailto: or https: URL", cfg.PushContact)
+	}
+	if cfg.MailboxHosts != mailboxHostsConfigured && cfg.MailboxHosts != mailboxHostsAny {
+		return cfg, fmt.Errorf("MERON_SERVER_MAILBOX_HOSTS: %q, want configured or any", cfg.MailboxHosts)
+	}
+	if cfg.SignIn != signInIMAP && cfg.SignIn != signInLocal {
+		return cfg, fmt.Errorf("MERON_SERVER_SIGNIN: %q, want imap or local", cfg.SignIn)
+	}
+	if (cfg.TLSCert == "") != (cfg.TLSKey == "") {
+		return cfg, fmt.Errorf("MERON_SERVER_TLS_CERT and MERON_SERVER_TLS_KEY go together")
 	}
 	if cfg.Data == "" || cfg.Core == "" {
 		return cfg, fmt.Errorf("MERON_SERVER_DATA and MERON_SERVER_CORE are required")
 	}
+	cfg.MasterKey = or(getenv("MERON_SERVER_MASTER_KEY"), filepath.Join(cfg.Data, "master.key"))
+	if cache := getenv("MERON_SERVER_CACHE"); cache != "" {
+		// Cleaned: with a trailing slash, the link checks would follow a
+		// link planted at the folder's name.
+		cfg.Cache = filepath.Clean(cache)
+	} else {
+		cfg.Cache, cfg.cacheDefault = defaultCache(cfg.Data), true
+	}
+	cfg.MediaCap = 100 << 20
 	var err error
+	if value := getenv("MERON_SERVER_MEDIA_CAP"); value != "" {
+		if cfg.MediaCap, err = strconv.ParseInt(value, 10, 64); err != nil || cfg.MediaCap < 1<<20 {
+			return cfg, fmt.Errorf("MERON_SERVER_MEDIA_CAP: %q, in bytes, at least 1 MiB", value)
+		}
+	}
 	if cfg.IMAP, err = parseEndpoint(getenv("MERON_SERVER_IMAP")); err != nil {
 		return cfg, fmt.Errorf("MERON_SERVER_IMAP: %w", err)
 	}
@@ -80,6 +196,11 @@ func configFromEnv(getenv func(string) string) (Config, error) {
 	if value := getenv("MERON_SERVER_MAX_WORKERS"); value != "" {
 		if cfg.MaxWorkers, err = strconv.Atoi(value); err != nil || cfg.MaxWorkers < 1 {
 			return cfg, fmt.Errorf("MERON_SERVER_MAX_WORKERS: %q", value)
+		}
+	}
+	if value := getenv("MERON_SERVER_MAX_WATCHERS"); value != "" {
+		if cfg.MaxWatchers, err = strconv.Atoi(value); err != nil || cfg.MaxWatchers < 0 {
+			return cfg, fmt.Errorf("MERON_SERVER_MAX_WATCHERS: %q", value)
 		}
 	}
 	if value := getenv("MERON_SERVER_WORKER_IDLE"); value != "" {
@@ -101,9 +222,43 @@ func configFromEnv(getenv func(string) string) (Config, error) {
 	return cfg, nil
 }
 
+// plainHTTPWarning is what to tell an administrator whose gateway listens
+// beyond the machine in plain HTTP with no proxy named: passwords and tokens
+// would cross the network readable. Empty when it doesn't.
+func plainHTTPWarning(cfg Config) string {
+	if cfg.TLSCert != "" || len(cfg.TrustedProxies) > 0 {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(cfg.Listen)
+	if err != nil {
+		return ""
+	}
+	if addr, err := netip.ParseAddr(host); err == nil && addr.IsLoopback() || host == "localhost" {
+		return ""
+	}
+	return fmt.Sprintf("warning: listening on %s in plain HTTP: serve it over HTTPS, behind a reverse proxy (MERON_SERVER_TRUSTED_PROXIES) or with MERON_SERVER_TLS_CERT and MERON_SERVER_TLS_KEY", cfg.Listen)
+}
+
 func or(value, fallback string) string {
 	if value == "" {
 		return fallback
 	}
 	return value
+}
+
+// defaultCache is a folder in memory where the system offers one (Linux's
+// /dev/shm), else in the temporary folder, named after the data folder so
+// two gateways on one machine don't empty each other's.
+func defaultCache(data string) string {
+	if abs, err := filepath.Abs(data); err == nil {
+		data = abs
+	}
+	sum := sha256.Sum256([]byte(data))
+	name := "meron-server-" + hex.EncodeToString(sum[:6])
+	if runtime.GOOS == "linux" {
+		if info, err := os.Stat("/dev/shm"); err == nil && info.IsDir() {
+			return filepath.Join("/dev/shm", name)
+		}
+	}
+	return filepath.Join(os.TempDir(), name)
 }

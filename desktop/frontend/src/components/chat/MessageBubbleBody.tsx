@@ -49,6 +49,7 @@ export function MessageBubbleBody({
   message,
   useHtmlBody,
   translatedBody = null,
+  translatedHtml = null,
   outgoing = false,
   surface = 'bubble',
   allowRemote = false,
@@ -61,8 +62,9 @@ export function MessageBubbleBody({
 }: {
   message: Message
   useHtmlBody: boolean
-  /** Plain translated reply text; when set, overrides the HTML/original body. */
+  /** Plain translated reply text, also the fallback for HTML translation. */
   translatedBody?: string | null
+  translatedHtml?: string | null
   /** Whether this message sits in an outgoing bubble; its HTML frame is painted
    *  with that bubble's colors. */
   outgoing?: boolean
@@ -136,11 +138,11 @@ export function MessageBubbleBody({
     bodyStyle,
   }
   const Body = scrolls ? ScrollingBody : FoldableBody
-  if (useHtmlBody && !translatedBody) {
+  if (useHtmlBody && (!translatedBody || translatedHtml)) {
     return (
       <Body {...foldProps}>
         <BubbleHtmlFrame
-          html={message.body_html!}
+          html={translatedHtml ?? message.body_html!}
           attachments={message.attachments}
           outgoing={outgoing}
           surface={surface}

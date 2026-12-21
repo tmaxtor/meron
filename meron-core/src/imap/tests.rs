@@ -496,6 +496,56 @@ async fn serve_canned(listener: tokio::net::TcpListener, fetch_reply: &'static s
     }
 }
 
+/// Vodafone Germany's `* ID` line can arrive split across reads, and the parser
+/// took the first part for a malformed response (#331).
+#[tokio::test]
+async fn client_id_tolerates_split_and_bare_id_responses() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    for id_reply in [
+        &["* ID", " (\"name\" \"Dovecot\")\r\n"][..],
+        &["* ID\r\n"][..],
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            sock.set_nodelay(true).unwrap();
+            let (reader, mut writer) = sock.into_split();
+            writer.write_all(b"* OK ready\r\n").await.unwrap();
+            let mut lines = tokio::io::BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let mut words = line.split(' ');
+                let tag = words.next().unwrap();
+                match words.next().unwrap() {
+                    "CAPABILITY" => writer
+                        .write_all(b"* CAPABILITY IMAP4rev1 ID\r\n")
+                        .await
+                        .unwrap(),
+                    "ID" => {
+                        for part in id_reply {
+                            writer.write_all(part.as_bytes()).await.unwrap();
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                    }
+                    _ => {}
+                }
+                let done = format!("{tag} OK completed\r\n");
+                writer.write_all(done.as_bytes()).await.unwrap();
+            }
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut client = async_imap::Client::new(super::Stream::plain(tcp));
+        client.read_response().await.unwrap().unwrap();
+        let mut session = client.login("u", "p").await.map_err(|(e, _)| e).unwrap();
+        super::connect::send_client_id(&mut session, "imap.example.com")
+            .await
+            .unwrap();
+        // The stream is still in step for the next command.
+        session.noop().await.unwrap();
+    }
+}
+
 async fn fetch_recent_against(fetch_reply: &'static str) -> anyhow::Error {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -532,6 +582,14 @@ async fn unparseable_response_marker_matches_async_imap() {
     assert!(
         super::is_unparseable_response(&err),
         "should be recognised as unparseable: {err:#}"
+    );
+    // Logged, the response is withheld: neither its bytes nor its text.
+    let logged = crate::log::withhold_mail(&format!("{err:#}")).into_owned();
+    assert!(logged.contains(" during parsing of "), "{logged}");
+    assert!(!logged.contains("input: ["), "{logged}");
+    assert!(
+        !logged.contains("Re: caf") && !logged.contains("<c@d>"),
+        "{logged}"
     );
 }
 

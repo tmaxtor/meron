@@ -230,10 +230,9 @@ impl MovedCopies {
         let Some(batch) = &self.batch else {
             return Ok(());
         };
-        store::ensure_folder(conn, account, target)?;
-        store::upsert_messages(conn, account, target, &batch.messages)?;
-        store::set_folder_state(conn, account, target, batch.uidvalidity, batch.uid_next)?;
-        Ok(())
+        // A move always makes copies: none found means they are unknown.
+        let own = (!self.uids.is_empty()).then_some(self.uids.as_slice());
+        store_refreshed_window(conn, account, target, batch, own)
     }
 
     /// Record a finished move of `uids` from `source` in the cache: the
@@ -252,6 +251,79 @@ impl MovedCopies {
         store::delete_messages_by_uid(conn, account, source, uids)?;
         Ok(())
     }
+}
+
+/// Cache `folder`'s window, re-read after a write that put mail there from
+/// elsewhere in `account`. Mail in it that has arrived since the folder's last
+/// sync is left out, with UIDNEXT short of it, for that folder's own sync:
+/// storing it here would have it observed before the sync that runs its rules
+/// and announces it.
+///
+/// `own` is the write's copies, `None` when they are unknown. Then only mail
+/// the account has never seen under a lasting identity (a Gmail ID or a
+/// Message-ID) is left out: a copy of mail without one looks new here, and
+/// must not set off rules or a notification about the user's own move.
+pub fn store_refreshed_window(
+    conn: &rusqlite::Connection,
+    account: &str,
+    folder: &str,
+    batch: &imap::RecentBatch,
+    own: Option<&[u32]>,
+) -> anyhow::Result<()> {
+    store::ensure_folder(conn, account, folder)?;
+    // Sent mail's rules take everything past UIDNEXT, seen or not (see
+    // `store::new_sent_uids`): left out, a copy would be taken for sent mail.
+    let state = store::get_folder_state(conn, account, folder)?
+        .filter(|(validity, _)| *validity == batch.uidvalidity)
+        .filter(|_| !store::folder_role(conn, account, folder).is_ok_and(|role| role == "sent"));
+    let Some((validity, before)) = state else {
+        store::upsert_messages(conn, account, folder, &batch.messages)?;
+        return store::set_folder_state(conn, account, folder, batch.uidvalidity, batch.uid_next);
+    };
+    // Past UIDNEXT too: see the same bound in [`sync_messages_with_policy`].
+    let after = batch
+        .messages
+        .iter()
+        .map(|message| message.uid.saturating_add(1))
+        .fold(batch.uid_next, u32::max);
+    let identity = |message: &imap::MessageHeader| {
+        (
+            message.gmail_msg_id,
+            message.message_id.trim().to_lowercase(),
+        )
+    };
+    let first_seen =
+        store::first_seen_messages(conn, account, folder, before, after, &batch.messages)?;
+    // Every message sharing a new identity, not just the one standing for it:
+    // storing another would have that identity observed, and none of them new.
+    let new_identities: std::collections::HashSet<_> = first_seen
+        .iter()
+        .filter(|message| message.gmail_msg_id.is_some() || !message.message_id.trim().is_empty())
+        .map(identity)
+        .collect();
+    let arrived: Vec<u32> = batch
+        .messages
+        .iter()
+        .filter(|message| (before..after).contains(&message.uid))
+        .filter(|message| match own {
+            Some(own) => !own.contains(&message.uid),
+            None => true,
+        })
+        .filter(|message| {
+            new_identities.contains(&identity(message))
+                || (own.is_some() && first_seen.iter().any(|seen| seen.uid == message.uid))
+        })
+        .map(|message| message.uid)
+        .collect();
+    let kept: Vec<imap::MessageHeader> = batch
+        .messages
+        .iter()
+        .filter(|message| !arrived.contains(&message.uid))
+        .cloned()
+        .collect();
+    store::upsert_messages(conn, account, folder, &kept)?;
+    let uid_next = arrived.iter().copied().min().unwrap_or(after).max(before);
+    store::set_folder_state(conn, account, folder, validity, uid_next)
 }
 
 /// Move `uids` to `target` on the server and cache where they went.
@@ -576,12 +648,48 @@ pub(super) async fn recover_recent_batch(
     folder: &str,
     limit: u32,
 ) -> anyhow::Result<imap::RecentBatch> {
+    // Most often it is a body structure the parser rejects (a server sending
+    // NIL for a part's encoding): read without, the whole window lists at the
+    // cost of one connection, where isolating the message takes several,
+    // which on a slow server outlast the sync's budget, every sync. The
+    // attachment catch-up of later syncs reads the structures, isolating the
+    // bad one under its own deadline.
     let (uidvalidity, uid_next, uids) = engine
         .with_read_session(account, |session| {
             let folder = folder.to_string();
             Box::pin(async move { imap::recent_uids(session, &folder, limit).await })
         })
         .await?;
+    // A session of its own: one an unparseable response wedged is discarded.
+    let listed = match engine
+        .with_read_session(account, |session| {
+            let folder = folder.to_string();
+            let uids = uids.clone();
+            Box::pin(async move {
+                imap::fetch_headers_by_uid_without_structure(session, &folder, &uids).await
+            })
+        })
+        .await
+    {
+        Ok(messages) => Some(messages),
+        Err(err) if imap::is_unparseable_response(&err) => None,
+        Err(err) => return Err(err),
+    };
+    if let Some(messages) = listed {
+        crate::mlog!(
+            crate::log::Level::Warn,
+            "mail.sync",
+            "account={account} folder={folder}: read {} messages without their body \
+             structures, one of which could not be parsed",
+            messages.len()
+        );
+        return Ok(imap::RecentBatch {
+            without_structures: true,
+            uidvalidity,
+            uid_next,
+            messages,
+        });
+    }
     let (messages, skipped) =
         fetch_headers_isolating_unparseable(engine, account, folder, uids).await?;
     if !skipped.is_empty() {
@@ -594,6 +702,7 @@ pub(super) async fn recover_recent_batch(
         );
     }
     Ok(imap::RecentBatch {
+        without_structures: false,
         uidvalidity,
         uid_next,
         messages,
@@ -674,14 +783,46 @@ async fn fetch_headers_isolating_until(
             Ok(headers) => out.extend(headers),
             Err(err) if !imap::is_unparseable_response(&err) => return Err(err),
             Err(err) if chunk.len() == 1 => {
-                crate::mlog!(
-                    crate::log::Level::Warn,
-                    "mail.sync",
-                    "account={account} folder={folder}: skipping uid={}, its FETCH \
-                     response could not be parsed: {err:#}",
-                    chunk[0]
-                );
-                skipped.push(chunk[0]);
+                // Most often it is the body structure the parser rejects (a
+                // server sending NIL for a part's encoding): without it, the
+                // message still lists, its files unknown. Once per isolated
+                // message, so not counted against the isolation limit.
+                let uid = chunk[0];
+                let operation = engine.with_read_session(account, |session| {
+                    let folder = folder.to_string();
+                    Box::pin(async move {
+                        imap::fetch_headers_by_uid_without_structure(session, &folder, &[uid]).await
+                    })
+                });
+                let retried = if let Some(deadline) = deadline {
+                    match tokio::time::timeout_at(deadline, operation).await {
+                        Ok(result) => result,
+                        Err(_) => break,
+                    }
+                } else {
+                    operation.await
+                };
+                match retried {
+                    Ok(headers) if !headers.is_empty() => {
+                        crate::mlog!(
+                            crate::log::Level::Warn,
+                            "mail.sync",
+                            "account={account} folder={folder}: read uid={uid} without its \
+                             body structure, which could not be parsed"
+                        );
+                        out.extend(headers);
+                    }
+                    Err(retry) if !imap::is_unparseable_response(&retry) => return Err(retry),
+                    _ => {
+                        crate::mlog!(
+                            crate::log::Level::Warn,
+                            "mail.sync",
+                            "account={account} folder={folder}: skipping uid={uid}, its FETCH \
+                             response could not be parsed: {err:#}"
+                        );
+                        skipped.push(uid);
+                    }
+                }
             }
             Err(_) => {
                 // Push the tail first so the halves are attempted in UID order.
@@ -919,24 +1060,37 @@ async fn sync_messages_with_policy(
         }?;
         Ok(state)
     };
-    let (batch, flag_sync, server_uids, server_unseen) = if background {
+    let (mut batch, flag_sync, server_uids, server_unseen) = if background {
         retry_background_sync(&format!("sync {folder} for {account}"), || true, fetch).await?
     } else {
         fetch().await?
     };
+    // UIDNEXT comes from the SELECT, the window from the FETCH after it. Mail
+    // a server shows in that FETCH, having arrived in between, has a UID past
+    // UIDNEXT: this sync stores it, so this sync must count it as new, or no
+    // sync ever does and its rules never run.
+    if let Some(highest) = batch.messages.iter().map(|header| header.uid).max() {
+        batch.uid_next = batch.uid_next.max(highest.saturating_add(1));
+    }
     let synced_validity = batch.uidvalidity;
+    // What this sync read with its structure is attempted; the rest, those
+    // outside the window and a window read without structures (one being
+    // unparseable), is the catch-up's to read.
+    let read_with_structure = |uid: u32| {
+        !batch.without_structures && batch.messages.iter().any(|header| header.uid == uid)
+    };
     let catchup_uids: Vec<_> = if prior_validity != 0 && prior_validity == synced_validity {
         missing_files
             .iter()
             .copied()
-            .filter(|uid| !batch.messages.iter().any(|header| header.uid == *uid))
+            .filter(|uid| !read_with_structure(*uid))
             .collect()
     } else {
         Vec::new()
     };
     let attempted: Vec<_> = missing_files
         .into_iter()
-        .filter(|uid| batch.messages.iter().any(|header| header.uid == *uid))
+        .filter(|uid| read_with_structure(*uid))
         .collect();
     let tag_engine = engine.clone();
     let tag_account = account.to_string();
@@ -979,6 +1133,25 @@ async fn sync_messages_with_policy(
         }
         _ => Vec::new(),
     };
+    if let Some((validity, uid_next)) = current
+        && validity == batch.uidvalidity
+    {
+        let observed: Vec<u32> = batch
+            .messages
+            .iter()
+            .map(|message| message.uid)
+            .filter(|uid| (uid_next..batch.uid_next).contains(uid) && !first_seen.contains(uid))
+            .collect();
+        if !first_seen.is_empty() || !observed.is_empty() {
+            crate::mlog!(
+                crate::log::Level::Info,
+                "mail.rules",
+                "{account}/{folder}: uids {uid_next}..{}: first seen={first_seen:?}, \
+                 already observed={observed:?}",
+                batch.uid_next
+            );
+        }
+    }
     // Mail sent from another client: this sync is the first to see its copy.
     let sent: Vec<u32> = if store::folder_role(&db, account, folder)? == "sent" {
         store::new_sent_uids(&db, account, folder, batch.uidvalidity, batch.uid_next, &batch.messages)?
@@ -1211,9 +1384,20 @@ async fn sync_messages_with_policy(
     // Only now, with this sync's actions and what they spared from notifying
     // done: the backlog's actions go to a worker of their own.
     spawn_rule_body_backlog(&tag_engine, &tag_account, &rule_folder, synced_validity);
+    schedule_due_rules(&tag_engine, &tag_account, &rule_folder);
     result
         .arrivals
         .retain(|message| !silenced.contains(&message.uid));
+    // A rule worker running alongside, a timer's say, may have taken some of
+    // this sync's work: what it marked read or moved is not announced either.
+    if !result.arrivals.is_empty() {
+        let db = tag_engine.db.lock().unwrap();
+        let uids: Vec<u32> = result.arrivals.iter().map(|message| message.uid).collect();
+        let unread = store::unread_cached_uids(&db, &tag_account, &rule_folder, &uids)?;
+        result
+            .arrivals
+            .retain(|message| unread.contains(&message.uid));
+    }
     Ok(result)
 }
 
@@ -1358,6 +1542,22 @@ mod removal_guard_tests {
         tokio::task::JoinHandle<()>,
         Arc<std::sync::atomic::AtomicUsize>,
     ) {
+        metadata_test_server_with(total, poison_uids, stalled_uid, false).await
+    }
+
+    /// The test server; with `structure_only`, the poison UIDs' FETCH is
+    /// unparseable only when it asks for BODYSTRUCTURE, as a server that
+    /// sends NIL for a part's encoding.
+    async fn metadata_test_server_with(
+        total: u32,
+        poison_uids: Vec<u32>,
+        stalled_uid: Option<u32>,
+        structure_only: bool,
+    ) -> (
+        Arc<Engine>,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         use std::sync::atomic::AtomicUsize;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1409,7 +1609,11 @@ mod removal_guard_tests {
                                     uids.push(segment.parse::<u32>().unwrap());
                                 }
                             }
-                            if let Some(uid) = uids.iter().find(|uid| poison_uids.contains(uid)) {
+                            let poisoning = !structure_only || command.contains("BODYSTRUCTURE");
+                            if let Some(uid) = uids
+                                .iter()
+                                .find(|uid| poisoning && poison_uids.contains(uid))
+                            {
                                 poisoned = true;
                                 format!(
                                     "* {uid} FETCH (UID {uid} BODYSTRUCTURE (\"APPLICATION\" \"café\" NIL NIL NIL \"7BIT\" 1))\r\n"
@@ -1424,10 +1628,19 @@ mod removal_guard_tests {
                                 break;
                             } else {
                                 uids.iter().map(|uid| {
-                                    if *uid == 2 { format!("* 2 FETCH (UID 2 FLAGS (\\Seen) BODYSTRUCTURE (\"APPLICATION\" \"PDF\" (\"NAME\" \"older.pdf\") NIL NIL \"BASE64\" 4))\r\n") }
+                                    if *uid == 2 && command.contains("BODYSTRUCTURE") { format!("* 2 FETCH (UID 2 FLAGS (\\Seen) BODYSTRUCTURE (\"APPLICATION\" \"PDF\" (\"NAME\" \"older.pdf\") NIL NIL \"BASE64\" 4))\r\n") }
                                     else { format!("* {uid} FETCH (UID {uid} FLAGS (\\Seen))\r\n") }
                                 }).collect()
                             }
+                        } else if command.starts_with("FETCH")
+                            && structure_only
+                            && poison_uids.contains(&total)
+                            && command.contains("BODYSTRUCTURE")
+                        {
+                            poisoned = true;
+                            format!(
+                                "* {total} FETCH (UID {total} BODYSTRUCTURE (\"APPLICATION\" \"café\" NIL NIL NIL \"7BIT\" 1))\r\n"
+                            )
                         } else if command.starts_with("FETCH") {
                             format!(
                                 "* {total} FETCH (UID {total} FLAGS (\\Seen) BODYSTRUCTURE (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 4 1))\r\n"
@@ -1558,6 +1771,83 @@ mod removal_guard_tests {
             .0[0]
                 .uid,
             2
+        );
+        server.abort();
+    }
+
+    /// A window holding a message whose body structure alone can't be parsed
+    /// lists whole, read without structures, at the cost of one fetch.
+    #[tokio::test]
+    async fn a_window_with_an_unparseable_body_structure_still_lists() {
+        let (engine, server, _) = metadata_test_server_with(5, vec![5], None, true).await;
+        let batch = tokio::time::timeout(
+            Duration::from_secs(10),
+            recover_recent_batch(&engine, "acct", "INBOX", 5),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut uids: Vec<_> = batch.messages.iter().map(|m| m.uid).collect();
+        uids.sort_unstable();
+        assert_eq!(uids, vec![1, 2, 3, 4, 5]);
+        assert!(batch.messages.iter().all(|m| m.files.is_none()));
+        server.abort();
+    }
+
+    /// A window read without structures leaves its messages' files to the
+    /// catch-up rather than marking them attempted: UID 2's file is found in
+    /// the same sync.
+    #[tokio::test]
+    async fn a_window_read_without_structures_leaves_files_to_the_catchup() {
+        let (engine, server, _) = metadata_test_server_with(5, vec![5], None, true).await;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            sync_messages(&engine, "acct", "INBOX", 5),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let db = engine.db.lock().unwrap();
+        let (with_files, _) = store::get_recent_page(
+            &db,
+            "acct",
+            "INBOX",
+            50,
+            None,
+            store::RecentFilter {
+                unread_only: false,
+                attachments_only: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            with_files.iter().map(|m| m.uid).collect::<Vec<_>>(),
+            vec![2]
+        );
+        drop(db);
+        server.abort();
+    }
+
+    /// Isolating it (the attachment catch-up), the message is read without
+    /// its structure and its neighbours with theirs.
+    #[tokio::test]
+    async fn an_isolated_unparseable_body_structure_is_read_without_it() {
+        let (engine, server, _) = metadata_test_server_with(5, vec![5], None, true).await;
+        let (headers, skipped) = tokio::time::timeout(
+            Duration::from_secs(10),
+            fetch_headers_isolating_unparseable(&engine, "acct", "INBOX", vec![1, 2, 3, 4, 5]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(skipped.is_empty());
+        let read = |uid| headers.iter().find(|m| m.uid == uid).unwrap();
+        assert!(read(5).files.is_none(), "read without its structure");
+        assert!(
+            read(2)
+                .files
+                .as_ref()
+                .is_some_and(|files| !files.is_empty())
         );
         server.abort();
     }
@@ -1786,6 +2076,7 @@ mod moved_copies_tests {
     fn moved(batch: Option<Vec<imap::MessageHeader>>) -> MovedCopies {
         MovedCopies {
             batch: batch.map(|messages| imap::RecentBatch {
+                without_structures: false,
                 uidvalidity: 1,
                 uid_next: 10,
                 messages,
@@ -1818,6 +2109,154 @@ mod moved_copies_tests {
                 (3, "Q4 sync".to_string(), "Sophia".to_string()),
                 (9, "Lunch".to_string(), "Noah".to_string()),
             ]
+        );
+    }
+
+    // Mail that arrived in the target since its last sync shows up in the
+    // re-read too. Stored there it would count as seen, and the target's own
+    // sync would never run its rules or announce it.
+    #[test]
+    fn settling_a_move_leaves_new_arrivals_to_the_targets_own_sync() {
+        let conn = store::open_at(":memory:").unwrap();
+        for folder in ["Work", "INBOX"] {
+            store::ensure_folder(&conn, "acct", folder).unwrap();
+        }
+        store::upsert_messages(&conn, "acct", "Work", &[header(3, "Lunch", "Noah")]).unwrap();
+        store::upsert_messages(&conn, "acct", "INBOX", &[header(2, "Q4 sync", "Sophia")]).unwrap();
+        store::set_folder_state(&conn, "acct", "INBOX", 1, 5).unwrap();
+        let arrival = header(7, "Automatic reply: Newsletter", "Lucas");
+
+        let batch = vec![
+            header(2, "Q4 sync", "Sophia"),
+            arrival.clone(),
+            header(9, "Lunch", "Noah"),
+        ];
+        moved(Some(batch.clone()))
+            .settle(&conn, "acct", "Work", "INBOX", &[3])
+            .unwrap();
+
+        assert_eq!(
+            cached(&conn, "INBOX"),
+            vec![
+                (2, "Q4 sync".to_string(), "Sophia".to_string()),
+                (9, "Lunch".to_string(), "Noah".to_string()),
+            ]
+        );
+        assert_eq!(
+            store::get_folder_state(&conn, "acct", "INBOX").unwrap(),
+            Some((1, 7))
+        );
+        let first_seen: Vec<u32> =
+            store::first_seen_messages(&conn, "acct", "INBOX", 7, 10, &batch)
+                .unwrap()
+                .into_iter()
+                .map(|message| message.uid)
+                .collect();
+        assert_eq!(first_seen, vec![7]);
+    }
+
+    // UIDNEXT comes from the SELECT: mail arriving before the FETCH after it
+    // is past it, and is no less new for that.
+    #[test]
+    fn a_refreshed_window_leaves_mail_past_uidnext_to_the_folders_own_sync() {
+        let conn = store::open_at(":memory:").unwrap();
+        store::set_folder_state(&conn, "acct", "INBOX", 1, 5).unwrap();
+        let batch = imap::RecentBatch {
+            without_structures: false,
+            uidvalidity: 1,
+            uid_next: 10,
+            messages: vec![
+                header(9, "Lunch", "Noah"),
+                header(12, "Automatic reply", "Lucas"),
+            ],
+        };
+        store_refreshed_window(&conn, "acct", "INBOX", &batch, Some(&[9])).unwrap();
+        assert_eq!(
+            cached(&conn, "INBOX"),
+            vec![(9, "Lunch".to_string(), "Noah".to_string())]
+        );
+        assert_eq!(
+            store::get_folder_state(&conn, "acct", "INBOX").unwrap(),
+            Some((1, 12))
+        );
+    }
+
+    // Copies not told apart from other mail: one without a Message-ID may be
+    // a copy, which must not count as new mail, while mail with one the
+    // account has never seen can't be.
+    #[test]
+    fn a_refresh_with_unknown_copies_leaves_out_only_mail_new_to_the_account() {
+        let conn = store::open_at(":memory:").unwrap();
+        store::set_folder_state(&conn, "acct", "INBOX", 1, 5).unwrap();
+        let mut arrival = header(6, "Automatic reply", "Lucas");
+        arrival.message_id = "<reply@example.com>".into();
+        let batch = imap::RecentBatch {
+            without_structures: false,
+            uidvalidity: 1,
+            uid_next: 8,
+            messages: vec![arrival, header(7, "Lunch", "Noah")],
+        };
+        store_refreshed_window(&conn, "acct", "INBOX", &batch, None).unwrap();
+        assert_eq!(
+            cached(&conn, "INBOX"),
+            vec![(7, "Lunch".to_string(), "Noah".to_string())]
+        );
+        assert_eq!(
+            store::get_folder_state(&conn, "acct", "INBOX").unwrap(),
+            Some((1, 6))
+        );
+    }
+
+    // Two new messages with one Message-ID: storing either would have both
+    // taken as seen.
+    #[test]
+    fn a_refresh_leaves_out_every_new_message_sharing_an_identity() {
+        let conn = store::open_at(":memory:").unwrap();
+        store::set_folder_state(&conn, "acct", "INBOX", 1, 5).unwrap();
+        let twin = |uid| {
+            let mut message = header(uid, "Automatic reply", "Lucas");
+            message.message_id = "<reply@example.com>".into();
+            message
+        };
+        let batch = imap::RecentBatch {
+            without_structures: false,
+            uidvalidity: 1,
+            uid_next: 9,
+            messages: vec![twin(6), twin(7), header(8, "Lunch", "Noah")],
+        };
+        store_refreshed_window(&conn, "acct", "INBOX", &batch, Some(&[8])).unwrap();
+        assert_eq!(
+            cached(&conn, "INBOX"),
+            vec![(8, "Lunch".to_string(), "Noah".to_string())]
+        );
+    }
+
+    // In Sent everything past UIDNEXT counts as sent, seen or not: nothing is
+    // left out there, or a moved copy would be.
+    #[test]
+    fn a_refresh_of_sent_leaves_nothing_out() {
+        let conn = store::open_at(":memory:").unwrap();
+        store::ensure_folder(&conn, "acct", "Sent").unwrap();
+        conn.execute(
+            "UPDATE folders SET special_use = '\\Sent' WHERE account = 'acct' AND name = 'Sent'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(store::folder_role(&conn, "acct", "Sent").unwrap(), "sent");
+        store::set_folder_state(&conn, "acct", "Sent", 1, 5).unwrap();
+        let mut sent = header(6, "Report", "Me");
+        sent.message_id = "<report@example.com>".into();
+        let batch = imap::RecentBatch {
+            without_structures: false,
+            uidvalidity: 1,
+            uid_next: 8,
+            messages: vec![sent, header(7, "Lunch", "Noah")],
+        };
+        store_refreshed_window(&conn, "acct", "Sent", &batch, Some(&[7])).unwrap();
+        assert_eq!(cached(&conn, "Sent").len(), 2);
+        assert_eq!(
+            store::get_folder_state(&conn, "acct", "Sent").unwrap(),
+            Some((1, 8))
         );
     }
 

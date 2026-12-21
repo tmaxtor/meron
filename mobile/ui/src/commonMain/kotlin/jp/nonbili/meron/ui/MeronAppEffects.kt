@@ -10,6 +10,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import jp.nonbili.meron.shared.ComposeDraft
 import jp.nonbili.meron.shared.MobileMailCommandClient
+import jp.nonbili.meron.shared.threadIdIsRss
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -33,6 +34,27 @@ internal fun CoreEventSubscription(
                 if (failure is CancellationException) throw failure
                 scheduledLoadError = failure.message
             }
+        }
+
+        // A server sign-in's redirect, finished once its server session is
+        // open: the activity that began it may since have been recreated.
+        LaunchedEffect(core, coreLoaded) {
+            val session = core.remote
+            if (!coreLoaded || session == null) return@LaunchedEffect
+            ServerOAuthRedirects.pending.collect { redirect ->
+                if (redirect != null &&
+                    redirect.session.sameSession(session) &&
+                    ServerOAuthRedirects.pending.compareAndSet(redirect, null)
+                ) {
+                    finishServerSignIn(redirect)
+                }
+            }
+        }
+
+        DisposableEffect(state) {
+            val predicate: (String) -> Boolean = { inboxListShowsArrivals(it) }
+            MailOnScreen.publish(predicate)
+            onDispose { MailOnScreen.withdraw(predicate) }
         }
 
         DisposableEffect(core, coreLoaded) {
@@ -142,6 +164,7 @@ internal fun CoreEventSubscription(
                             "tasks.changed" -> {
                                 val method = event.detailJson.jsonStringValue("method")
                                 scope.launch {
+                                    selectedCoreThread?.id?.let { loadThreadTask(it) }
                                     if (screen == Screen.Tasks) refreshTasksAfterChange(method)
                                     // The calendar shows tasks due, too.
                                     if (screen == Screen.Calendar && tasksEnabled) loadCalendar()
@@ -158,6 +181,13 @@ internal fun CoreEventSubscription(
 
                             "account.needsReconnect" -> {
                                 refreshAccountReconnectState(event.detailJson.jsonStringValue("account"))
+                            }
+
+                            // On a server profile: a mailbox or a setting
+                            // changed, on this device or another, or the event
+                            // stream opened again.
+                            "gateway.accountChanged", "gateway.prefsChanged", "gateway.streamOpened" -> {
+                                onGatewayEvent(event.name, event.detailJson)
                             }
 
                             "error" -> {
@@ -216,6 +246,12 @@ internal fun CoreSyncEffects(
         // the app's however it changes, a restored backup included.
         LaunchedEffect(coreLoaded, tasksEnabled) {
             if (coreLoaded) mirrorTasksEnabled()
+        }
+        // The open conversation's Tasks button shows whether it has an open task.
+        LaunchedEffect(coreLoaded, tasksEnabled, selectedCoreThread?.id) {
+            val threadId = selectedCoreThread?.id
+            if (!coreLoaded || !tasksEnabled || threadId == null || threadIdIsRss(threadId)) return@LaunchedEffect
+            loadThreadTask(threadId)
         }
         // Calendars, task lists and Google Tasks at their own intervals while
         // the app is open, as desktop's sidecar polls them. The first round

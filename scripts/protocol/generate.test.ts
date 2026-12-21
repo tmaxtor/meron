@@ -1,5 +1,18 @@
 import { describe, expect, it } from 'bun:test'
-import { go, goName, kotlin, type Schema, typescript } from './generate'
+import {
+  allTypes,
+  commandsOf,
+  desktopCommands,
+  go,
+  goName,
+  kotlin,
+  kotlinCommands,
+  type Manifest,
+  type Schema,
+  serverCommands,
+  typescript,
+  typescriptCommands,
+} from './generate'
 
 const schemas: Record<string, Schema> = {
   Folder: {
@@ -273,4 +286,141 @@ it('keeps untagged object alternatives on the wire and makes variant fields opti
   rows.Article.properties!.id = { type: 'integer' }
   expect(() => kotlin(rows)).toThrow('Row.id: variants disagree')
   expect(() => go({ Row: { anyOf: [{ type: 'string' }, { type: 'boolean' }] } })).toThrow('unsupported schema')
+})
+
+describe('command manifest generator', () => {
+  const params: Record<string, Schema> = {
+    FolderListParams: { type: 'object', properties: { account_id: { type: 'string', default: '' } } },
+  }
+  const manifest: Manifest = {
+    types: schemas,
+    params,
+    commands: [
+      {
+        name: 'mail.folderList',
+        remote: 'allowed',
+        params: { $ref: '#/$defs/FolderListParams' },
+        result: { $ref: '#/$defs/Folder' },
+      },
+      { name: 'mail.folderSetNotify', remote: 'refused', result: null },
+    ],
+  }
+
+  it('names every command, the ones a server runs and their result types in TypeScript', () => {
+    const ts = typescriptCommands(manifest)
+    expect(ts).toContain("export const coreCommands = [\n  'mail.folderList',\n  'mail.folderSetNotify',\n] as const")
+    expect(ts).toContain("new Set([\n  'mail.folderList',\n])")
+    expect(ts).toContain("export type CoreCommandResults = {\n  'mail.folderList': Folder\n}")
+  })
+
+  it('writes untyped params and reads an untyped answer as JSON in Kotlin', () => {
+    const kt = kotlinCommands(manifest)
+    expect(kt).toContain(
+      'val mailFolderList =\n        CoreCommand("mail.folderList", remote = true, FolderListParams.serializer(), Folder.serializer())',
+    )
+    expect(kt).toContain(
+      'CoreCommand("mail.folderSetNotify", remote = false, JsonObject.serializer(), JsonElement.serializer())',
+    )
+  })
+
+  it('takes params from the types the core reads, which may not reshape a type it writes', () => {
+    const ts = typescriptCommands(manifest)
+    expect(ts).toContain("import type { Folder, FolderListParams } from './protocol'")
+    expect(ts).toContain("export type CoreCommandParams = {\n  'mail.folderList': FolderListParams\n}")
+    expect(allTypes(manifest).FolderListParams).toEqual({ ...params.FolderListParams, 'x-reads': true })
+    expect(typescript(allTypes(manifest))).toContain('export type FolderListParams = {\n  account_id?: string\n}')
+    expect(typescript({ None: { type: 'object' } })).toContain('export type None = Record<string, never>')
+    expect(kotlin({ None: { type: 'object' } })).toContain('data object None')
+    // A type both read and written keeps its written shape, if only which
+    // fields may be left out differs.
+    const loose = { ...schemas.Folder, required: [] }
+    expect(allTypes({ ...manifest, params: { ...params, Folder: loose } }).Folder).toBe(schemas.Folder)
+    // It may read more than it writes, if that may be left out.
+    const older = { ...loose, properties: { ...loose.properties, legacy: { type: 'string' } } }
+    expect(allTypes({ ...manifest, params: { ...params, Folder: older } }).Folder).toBe(schemas.Folder)
+    const needed = { ...older, required: ['legacy'] }
+    expect(() => allTypes({ ...manifest, params: { ...params, Folder: needed } })).toThrow('Folder: read and written')
+    const clash = { ...manifest, params: { Folder: params.FolderListParams } }
+    expect(() => allTypes(clash)).toThrow('Folder: read and written in different shapes')
+    const unknown = { ...manifest, params: {} }
+    expect(() => commandsOf(unknown)).toThrow('mail.folderList: no type FolderListParams')
+  })
+
+  it('lists every command for the desktop bridge and only the allowed ones for the server', () => {
+    expect(desktopCommands(manifest)).toContain('"mail.folderList",\n\t"mail.folderSetNotify",\n}')
+    const server = serverCommands(manifest)
+    expect(server).toContain('"mail.folderList": true')
+    expect(server).not.toContain('mail.folderSetNotify')
+  })
+
+  it('refuses commands it cannot name or type', () => {
+    const one = (command: Manifest['commands'][number]) => typescriptCommands({ types: schemas, commands: [command] })
+    expect(() => one({ name: 'folders', remote: 'allowed', result: null })).toThrow('folders: a command is named')
+    expect(() => one({ name: 'mail.sync', remote: 'sometimes', result: null })).toThrow('unknown remote')
+    expect(() => one({ name: 'mail.sync', remote: 'allowed', result: { $ref: '#/$defs/Missing' } })).toThrow(
+      'mail.sync: no type Missing',
+    )
+    expect(() => one({ name: 'mail.sync', remote: 'allowed', result: { type: 'string' } })).toThrow(
+      'mail.sync: its result must be one protocol type',
+    )
+    const twice = { name: 'mail.sync', remote: 'allowed', result: null }
+    expect(() => typescriptCommands({ types: schemas, commands: [twice, twice] })).toThrow('listed twice')
+  })
+})
+
+it('keeps any JSON as it came', () => {
+  const setting: Record<string, Schema> = {
+    Setting: {
+      type: 'object',
+      properties: { key: { type: 'string' }, value: { description: 'Any JSON.', default: null } },
+      required: ['key'],
+    },
+  }
+  expect(typescript(setting)).toContain('  value?: unknown\n')
+  const kt = kotlin(setting)
+  expect(kt).toContain('import kotlinx.serialization.json.JsonElement\nimport kotlinx.serialization.json.JsonNull\n')
+  expect(kt).toContain('    val value: JsonElement = JsonNull,\n')
+  const goOut = go(setting)
+  expect(goOut).toContain('import "encoding/json"')
+  expect(goOut).toContain('Value json.RawMessage `json:"value,omitempty"`')
+})
+
+it('keeps a params list that may be left out apart from an empty one', () => {
+  const run: Record<string, Schema> = {
+    Run: {
+      type: 'object',
+      properties: { id: { type: 'string' }, only: { type: ['array', 'null'], items: { type: 'string' } } },
+      required: ['id'],
+      'x-reads': true,
+    },
+  }
+  expect(kotlin(run)).toContain('    val only: List<String>? = null,\n')
+  expect(go(run)).toContain('Only *[]string `json:"only,omitempty"`')
+  expect(typescript(run)).toContain('  only?: string[] | null\n')
+  // What the core writes stays as it was: `omitempty` there is only ever nil.
+  const { 'x-reads': _, ...written } = run.Run
+  expect(go({ Run: written })).toContain('Only []string `json:"only,omitempty"`')
+  expect(kotlin({ Run: written })).toContain('    val only: List<String> = emptyList(),\n')
+})
+
+it('has a client say every params field the core needs', () => {
+  const update: Record<string, Schema> = {
+    Update: {
+      type: 'object',
+      properties: {
+        event_id: { type: 'string' },
+        // What schemars gives an `Option` with `#[serde(default)]`.
+        alerts: { type: ['array', 'null'], items: { type: 'integer', format: 'int64' }, default: null },
+        title: { type: 'string', default: '' },
+      },
+      required: ['event_id', 'alerts'],
+      'x-reads': true,
+    },
+  }
+  const out = kotlin(update)
+  expect(out).toContain('    val eventId: String,\n')
+  expect(out).toContain('    val alerts: List<Long>?,\n')
+  expect(out).toContain('    val title: String = "",\n')
+  expect(go(update)).toMatch(/Alerts +\[\]int64 `json:"alerts"`/)
+  expect(typescript(update)).toContain('  alerts: number[] | null\n')
 })

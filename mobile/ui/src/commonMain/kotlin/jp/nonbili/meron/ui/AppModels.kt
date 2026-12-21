@@ -275,6 +275,10 @@ internal const val KANBAN_COLUMN_WIDTH_PREF = "kanban_column_width_v1"
 internal const val LAST_TOP_SCREEN_PREF = "last_top_screen_v1"
 internal const val LAST_MAIL_ACCOUNT_PREF = "last_mail_account_v1"
 internal const val LAST_MAIL_FOLDER_PREF = "last_mail_folder_v1"
+
+// Parent folders collapsed in the folder pickers, as folderCollapseKey makes
+// them. Per device, so cache-only like the last opened folder.
+internal const val COLLAPSED_FOLDERS_PREF = "collapsed_folders_v1"
 internal const val OAUTH_PENDING_PROVIDER_PREF = "oauth_pending_provider_v1"
 internal const val OAUTH_PENDING_STATE_PREF = "oauth_pending_state_v1"
 internal const val OAUTH_PENDING_VERIFIER_PREF = "oauth_pending_verifier_v1"
@@ -311,7 +315,7 @@ internal data class MailboxLoadResult(
     // mailbox so switching away and back keeps the pages the user paged in.
     // Loaders leave it at the default; the mailbox sets it when caching.
     val pageDepth: Int = MAILBOX_PAGE_SIZE,
-    val unsyncedFolders: Map<String, String> = emptyMap(),
+    val unsyncedFolders: List<Pair<String, String>> = emptyList(),
 )
 
 internal data class MailboxCacheKey(

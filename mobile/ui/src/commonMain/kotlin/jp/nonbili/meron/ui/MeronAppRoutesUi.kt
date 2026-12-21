@@ -223,6 +223,7 @@ internal fun KanbanRouteContent(
                     currentScreen = screen,
                     showUnreadBadges = showUnreadBadges,
                     showUnifiedInboxNav = showUnifiedInboxNav,
+                    customViews = customViews,
                     kanbanBoards = kanbanBoards,
                     activeKanbanBoardId = activeKanbanBoardId,
                     tasksEnabled = tasksEnabled,
@@ -239,6 +240,21 @@ internal fun KanbanRouteContent(
                             openCoreMailbox(account.id)
                         }
                         screen = Screen.Mail
+                        scope.launch { drawerState.close() }
+                    },
+                    onSelectCustomView = { view ->
+                        if (screen != Screen.Mail || selectedCoreAccountId != viewAccountId(view.id)) {
+                            openCoreMailbox(viewAccountId(view.id))
+                        }
+                        screen = Screen.Mail
+                        scope.launch { drawerState.close() }
+                    },
+                    onAddCustomView = {
+                        openCustomViewEditor()
+                        scope.launch { drawerState.close() }
+                    },
+                    onAddKanbanBoard = {
+                        openNewKanbanBoard()
                         scope.launch { drawerState.close() }
                     },
                     onSelectKanbanBoard = { board ->
@@ -709,6 +725,7 @@ internal fun MailRouteContent(
         BackHandler(enabled = showMailSearch && !mailSelectionActive && drawerState.isClosed, onBack = closeMailSearch)
         if (searchOptionsOpen) {
             val starredView = selectedCoreAccountId == UNIFIED_ACCOUNT_ID && isUnifiedStarredFolder(selectedCoreFolder)
+            val savedSearchView = customViewFor(selectedCoreAccountId)?.isSavedSearch == true
             SearchOptionsSheet(
                 state = state,
                 query = mailSearch,
@@ -717,9 +734,17 @@ internal fun MailRouteContent(
                     mailSearch = query
                     syncCoreThreads(syncFirst = false)
                 },
-                contactsAccountId = selectedCoreAccountId.takeUnless { it == UNIFIED_ACCOUNT_ID }.orEmpty(),
-                folderScope = if (starredView || selectedAccountIsRss) null else mailSearchScope,
+                contactsAccountId = selectedCoreAccountId.takeUnless(::isMergedAccount).orEmpty(),
+                // A saved search keeps to its own folders, whatever the scope.
+                folderScope = if (starredView || selectedAccountIsRss || savedSearchView) null else mailSearchScope,
                 onFolderScopeChange = ::persistMailSearchScope,
+                // A saved search narrowed by a search isn't saved again, as on a board.
+                onSaveView =
+                    if (starredView || selectedAccountIsRss || savedSearchView) {
+                        null
+                    } else {
+                        { query -> openCustomViewEditor(initial = CustomView(id = "", name = query, folders = listedViewFolders(query), query = query)) }
+                    },
             )
         }
         val mailListKey =
@@ -820,6 +845,7 @@ private fun MeronMobileState.MailRouteDrawer(
         currentScreen = screen,
         showUnreadBadges = showUnreadBadges,
         showUnifiedInboxNav = showUnifiedInboxNav,
+        customViews = customViews,
         kanbanBoards = kanbanBoards,
         activeKanbanBoardId = activeKanbanBoardId,
         tasksEnabled = tasksEnabled,
@@ -836,6 +862,21 @@ private fun MeronMobileState.MailRouteDrawer(
                 openCoreMailbox(account.id)
             }
             screen = Screen.Mail
+            scope.launch { drawerState.close() }
+        },
+        onSelectCustomView = { view ->
+            if (screen != Screen.Mail || selectedCoreAccountId != viewAccountId(view.id)) {
+                openCoreMailbox(viewAccountId(view.id))
+            }
+            screen = Screen.Mail
+            scope.launch { drawerState.close() }
+        },
+        onAddCustomView = {
+            openCustomViewEditor()
+            scope.launch { drawerState.close() }
+        },
+        onAddKanbanBoard = {
+            openNewKanbanBoard()
             scope.launch { drawerState.close() }
         },
         onSelectKanbanBoard = { board ->
@@ -922,7 +963,10 @@ private fun MeronMobileState.MailRouteTitle(
             val feedFolders =
                 selectedAccountIsRss &&
                     feedFoldersOffered(foldersByAccount[selectedCoreAccountId].orEmpty(), selectedCoreFolder)
-            if (!selectedAccountIsRss || feedFolders) {
+            val customView = customViewFor(selectedCoreAccountId)
+            if (isViewAccount(selectedCoreAccountId)) {
+                Text(customView?.name.orEmpty(), fontSize = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            } else if (!selectedAccountIsRss || feedFolders) {
                 FolderSwitcher(
                     label =
                         folderTitle(
@@ -1180,6 +1224,7 @@ private fun MeronMobileState.MailboxMenuItems(
     importOpml: (PickedFile?) -> Unit,
 ) {
     val loadedUnread = coreThreads.any { it.unread }
+    val customView = customViewFor(selectedCoreAccountId)
     val folderUnreadTotal =
         if (selectedCoreAccountId == UNIFIED_ACCOUNT_ID) {
             val includedAccountIds =
@@ -1189,6 +1234,8 @@ private fun MeronMobileState.MailboxMenuItems(
                 .groupBy { it.accountId }
                 .values
                 .sumOf { accountFolders -> folderUnread(accountFolders, INBOX_FOLDER) }
+        } else if (customView != null) {
+            viewUnread(customView, coreFolders)
         } else {
             folderUnread(
                 coreFolders.filter { it.accountId == selectedCoreAccountId },
@@ -1200,7 +1247,7 @@ private fun MeronMobileState.MailboxMenuItems(
     // Emptying is offered only in a per-account Trash or Junk
     // folder — never the unified inbox, which spans accounts.
     val emptiableFolder =
-        if (selectedAccountIsRss || selectedCoreAccountId == UNIFIED_ACCOUNT_ID) {
+        if (selectedAccountIsRss || isMergedAccount(selectedCoreAccountId)) {
             null
         } else {
             coreFolders.firstOrNull { folder ->
@@ -1245,7 +1292,7 @@ private fun MeronMobileState.MailboxMenuItems(
             syncCoreThreads(syncFirst = false)
         },
     )
-    if (showMarkAllRead || showAccountActions) {
+    if (showMarkAllRead || showAccountActions || customView != null) {
         HorizontalDivider(Modifier.padding(vertical = 4.dp))
     }
     if (showMarkAllRead) {
@@ -1260,6 +1307,7 @@ private fun MeronMobileState.MailboxMenuItems(
             },
         )
     }
+    customView?.let { CustomViewMenuItems(it) }
     emptiableFolder?.let { folder ->
         DropdownMenuItem(
             text = {
@@ -1330,6 +1378,27 @@ private fun MeronMobileState.MailboxMenuItems(
     if (showAccountActions) {
         MailboxAccountMenuItems(selectedAccount, divider = showMarkAllRead || showFolderActions, importOpml = importOpml)
     }
+}
+
+/** The ⋯ menu's items for a custom view: changing its name and folders, and deleting it. */
+@Composable
+private fun MeronMobileState.CustomViewMenuItems(view: CustomView) {
+    DropdownMenuItem(
+        text = { Text(tr("views.edit")) },
+        leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
+        onClick = {
+            mailboxMenuOpen = false
+            openCustomViewEditor(view)
+        },
+    )
+    DropdownMenuItem(
+        text = { Text(tr("views.delete"), color = MaterialTheme.colorScheme.error) },
+        leadingIcon = { Icon(Icons.Filled.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+        onClick = {
+            mailboxMenuOpen = false
+            pendingDeleteView = view
+        },
+    )
 }
 
 /** The ⋯ menu's items that change the folder: a new one, and renaming or deleting this one. */
@@ -1810,7 +1879,7 @@ private fun MeronMobileState.MailRouteList(
                         loadMoreCoreThreads(quiet = !userInitiated)
                     },
                     showSenderImages = showSenderImages,
-                    showAccountBadge = selectedCoreAccountId == UNIFIED_ACCOUNT_ID,
+                    showAccountBadge = isMergedAccount(selectedCoreAccountId),
                     viewedAccountId = selectedCoreAccountId,
                     viewedFolderId = selectedCoreFolder,
                     folders = coreFolders,

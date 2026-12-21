@@ -75,15 +75,36 @@ type Account struct {
 	NeedsReconnect *bool `json:"needs_reconnect,omitempty"`
 }
 
+// `account.autodiscover`: the servers an address suggests.
+type AccountAutodiscoverParams struct {
+	Email string `json:"email"`
+}
+
 // An account the unified view could not read, and why.
 type AccountFailure struct {
 	AccountID string `json:"account_id"`
-	Message   string `json:"message"`
+	// A custom view: the folder that could not be read, as the view names it.
+	FolderID *string `json:"folder_id,omitempty"`
+	Message  string  `json:"message"`
 }
 
 // The answer to `account.list`.
 type AccountList struct {
 	Accounts []Account `json:"accounts"`
+}
+
+// `account.probeCert`: the certificate a server presents.
+type AccountProbeCertParams struct {
+	Host *string `json:"host,omitempty"`
+	// The port to connect to. Nothing stands in for one left out: that
+	// is port 0, which fails.
+	Port *uint16 `json:"port,omitempty"`
+	// `imap` or `smtp`, for `STARTTLS`.
+	Protocol *string `json:"protocol,omitempty"`
+	// Upgrade a plain connection with `STARTTLS` rather than start in TLS.
+	StartTLS *bool `json:"starttls,omitempty"`
+	// The proxy to go through; left out, the app-wide one.
+	Proxy *AccountProxy `json:"proxy,omitempty"`
 }
 
 // How an account proxies its connections, as the frontends receive it (see
@@ -104,6 +125,126 @@ const (
 	AccountProxySocks5 = "socks5"
 )
 
+// `account.reorder`: every account, in its new order.
+type AccountReorderParams struct {
+	Accounts []string `json:"accounts"`
+}
+
+// `account.setAliasSmtp`: an alias's own SMTP server.
+type AccountSetAliasSMTPParams struct {
+	// The account; `account_id` names it too.
+	ID        *string `json:"id,omitempty"`
+	AccountID *string `json:"account_id,omitempty"`
+	// The alias's address.
+	Email *string `json:"email,omitempty"`
+	// The server, signed in to first; none takes it away.
+	SMTP     *AliasSMTP `json:"smtp,omitempty"`
+	Password *string    `json:"password,omitempty"`
+}
+
+// `account.setAliases`: its send-as aliases, the whole list.
+type AccountSetAliasesParams struct {
+	// The account; `account_id` names it too.
+	ID        *string `json:"id,omitempty"`
+	AccountID *string `json:"account_id,omitempty"`
+	// A list that can't be read is none.
+	Aliases []Alias `json:"aliases,omitempty"`
+}
+
+// `account.setCertPin`: the certificates the user accepted for an
+// account's servers.
+type AccountSetCertPinParams struct {
+	ID *string `json:"id,omitempty"`
+	// The IMAP server's; blank leaves it as it is.
+	CertPin *string `json:"cert_pin,omitempty"`
+	// The submission server's; blank leaves it as it is.
+	SMTPCertPin *string `json:"smtp_cert_pin,omitempty"`
+}
+
+// `account.setChatWallpaper`: its chat wallpaper.
+type AccountSetChatWallpaperParams struct {
+	// The account; `account_id` names it too.
+	ID        *string `json:"id,omitempty"`
+	AccountID *string `json:"account_id,omitempty"`
+	// `{ kind: "preset", presetId }`, `{ kind: "custom", url }` under
+	// `/media/wallpapers/`, or none.
+	Wallpaper json.RawMessage `json:"wallpaper,omitempty"`
+}
+
+// `account.setColor`: the colour of its rows in mixed lists.
+type AccountSetColorParams struct {
+	// The account; `account_id` names it too.
+	ID        *string `json:"id,omitempty"`
+	AccountID *string `json:"account_id,omitempty"`
+	// `#rrggbb`, or empty for none.
+	Color *string `json:"color,omitempty"`
+}
+
+// `account.setInviteCalendar`: the calendar its accepted invitations go in.
+type AccountSetInviteCalendarParams struct {
+	// The account; `account_id` names it too.
+	ID        *string `json:"id,omitempty"`
+	AccountID *string `json:"account_id,omitempty"`
+	// A synced calendar's id, empty for this device, or none to follow the
+	// app-wide choice.
+	Value *string `json:"value,omitempty"`
+}
+
+// `account.setName` and `account.setSenderName`: one of its names.
+type AccountSetNameParams struct {
+	// The account; `account_id` names it too.
+	ID        *string `json:"id,omitempty"`
+	AccountID *string `json:"account_id,omitempty"`
+	Name      *string `json:"name,omitempty"`
+}
+
+// `account.setProxy`: how one account connects.
+type AccountSetProxyParams struct {
+	// The account; `account_id` names it too.
+	ID        *string `json:"id,omitempty"`
+	AccountID *string `json:"account_id,omitempty"`
+	// Its own proxy, or a direct connection; anything else (or a custom
+	// one that names no server) follows the app-wide proxy.
+	Proxy *AccountProxy `json:"proxy,omitempty"`
+}
+
+// `account.setRSSRetention`: how many articles its feeds keep.
+type AccountSetRSSRetentionParams struct {
+	// The account; `account_id` names it too.
+	ID        *string `json:"id,omitempty"`
+	AccountID *string `json:"account_id,omitempty"`
+	// 0 keeps all.
+	Limit *float64 `json:"limit,omitempty"`
+}
+
+// `account.setRSSSyncInterval`: how often a feed account fetches.
+type AccountSetRSSSyncIntervalParams struct {
+	// The account; `account_id` names it too.
+	ID        *string `json:"id,omitempty"`
+	AccountID *string `json:"account_id,omitempty"`
+	// Minutes, kept between five and a day.
+	Minutes *float64 `json:"minutes,omitempty"`
+}
+
+// `account.setSaveSentCopy`: whether a sent message's copy goes to Sent.
+type AccountSetSaveSentCopyParams struct {
+	// The account; `account_id` names it too.
+	ID        *string `json:"id,omitempty"`
+	AccountID *string `json:"account_id,omitempty"`
+	// None follows the provider's default.
+	Value *bool `json:"value,omitempty"`
+}
+
+// `account.setSignature`: its own signature.
+type AccountSetSignatureParams struct {
+	// The account; `account_id` names it too.
+	ID        *string `json:"id,omitempty"`
+	AccountID *string `json:"account_id,omitempty"`
+	// The signature; anything but an object follows the app-wide one,
+	// keeping any named signatures it has.
+	Signature json.RawMessage `json:"signature,omitempty"`
+}
+
 // How an account picks the signature appended to its outgoing mail: follow the
 // app-wide signature (the default when the pref is absent), send nothing, or
 // use one of this account's own signatures.
@@ -119,6 +260,16 @@ type AccountSignature struct {
 	HTML       string           `json:"html"`
 	Signatures []NamedSignature `json:"signatures,omitempty"`
 	DefaultID  *string          `json:"defaultId,omitempty"`
+}
+
+// `account.setImages`, `account.setConversationHtml`, `account.setUnified`,
+// `account.setMuted` and `account.setPaused`: one of an account's toggles.
+type AccountToggleParams struct {
+	// The account; `account_id` names it too.
+	ID        *string `json:"id,omitempty"`
+	AccountID *string `json:"account_id,omitempty"`
+	// Anything but true turns it off.
+	Enabled *bool `json:"enabled,omitempty"`
 }
 
 // A send-as identity for an account: an address the user owns and an optional
@@ -162,6 +313,30 @@ type AppPasswordHint struct {
 	URL      string `json:"url"`
 }
 
+// `app.prefsGet`: settings by key.
+type AppPrefsGetParams struct {
+	Keys []string `json:"keys,omitempty"`
+	// The frontend session reading, which claims write ordering from the
+	// one before it (a window reloaded). The core's read loop takes it,
+	// in the order requests arrive, before the command runs.
+	Session *string `json:"session,omitempty"`
+}
+
+// `app.prefsSet`: one setting.
+type AppPrefsSetParams struct {
+	Key string `json:"key"`
+	// Any JSON; none clears the setting.
+	Value json.RawMessage `json:"value,omitempty"`
+	// The write's place among the session's writes to the key, rising: an
+	// older one arriving late is dropped. None always applies.
+	Seq *int64 `json:"seq,omitempty"`
+	// The frontend session the write comes from.
+	Session *string `json:"session,omitempty"`
+	// Tell the desktop app's other windows the setting changed: the
+	// desktop bridge reads it, not the core.
+	NotifyWindows *bool `json:"notify_windows,omitempty"`
+}
+
 // A file a message carries, as the reader shows it.
 type Attachment struct {
 	Filename string `json:"filename"`
@@ -188,6 +363,13 @@ type Attendee struct {
 	// Lowercase PARTSTAT (`needs-action`, `accepted`, `tentative`,
 	// `declined`, `delegated`), `needs-action` when absent as RFC 5545 says.
 	Partstat string `json:"partstat"`
+}
+
+// `avatar.resolve`: a sender's picture.
+type AvatarResolveParams struct {
+	Email *string `json:"email,omitempty"`
+	// In pixels, kept between 16 and 512; 96 when left out.
+	Size *uint32 `json:"size,omitempty"`
 }
 
 // The backup document, or the private file the desktop host asked us to write.
@@ -219,6 +401,30 @@ type BodyLink struct {
 
 type BuiltSearch struct {
 	Query string `json:"query"`
+}
+
+// `calendar.delete`: an event, or one date of a series.
+type CalendarDeleteParams struct {
+	EventID string `json:"event_id"`
+	// One date of a series: only ever that date, never the series.
+	RecurrenceID *int64 `json:"recurrence_id,omitempty"`
+}
+
+// `calendar.events`: what the calendar shows over a span.
+type CalendarEventsParams struct {
+	// The span, in Unix seconds.
+	From *int64 `json:"from,omitempty"`
+	To   *int64 `json:"to,omitempty"`
+	// Tasks with a due date too.
+	IncludeTasks    *bool    `json:"include_tasks,omitempty"`
+	HiddenCalendars []string `json:"hidden_calendars,omitempty"`
+	// The client's IANA zone, which a browser's needn't be the host's.
+	TimeZone *string `json:"time_zone,omitempty"`
+}
+
+// `calendar.get`: one event.
+type CalendarGetParams struct {
+	EventID string `json:"event_id"`
 }
 
 // An event, one occurrence of one, or a task due, as the calendar shows it.
@@ -281,6 +487,53 @@ type CalendarItems struct {
 	Events []CalendarItem `json:"events"`
 }
 
+// `calendar.update`: change an event made here, or one of its occurrences.
+type CalendarUpdateParams struct {
+	EventID  string  `json:"event_id"`
+	Title    *string `json:"title,omitempty"`
+	Notes    *string `json:"notes,omitempty"`
+	Location *string `json:"location,omitempty"`
+	// In Unix seconds.
+	Start  *int64 `json:"start,omitempty"`
+	End    *int64 `json:"end,omitempty"`
+	AllDay *bool  `json:"all_day,omitempty"`
+	// Empty for once, a plain choice (`weekly`), or an RRULE the custom
+	// repeat editor made (see `super::rrule`).
+	Repeat *string `json:"repeat,omitempty"`
+	// When editing a repeating event, the start of the occurrence the editor
+	// was opened on: `start`/`end` are then that occurrence's new times, and
+	// the series moves by the same amount. 0 for the series itself.
+	OccurrenceStart *int64 `json:"occurrence_start,omitempty"`
+	// Changing one occurrence of a repeating event alone: when its rule
+	// puts it (the `occurrence` `calendar.events` gives it). `start`/`end`
+	// and the texts are then that occurrence's own, and the series, its
+	// repeat and its calendar stay as they are. `None` for the whole series.
+	RecurrenceID *int64 `json:"recurrence_id,omitempty"`
+	// The event's own alerts, in minutes (days, all day) before it; null
+	// follows the app-wide default. Left out keeps the event's (`None`),
+	// for a caller that doesn't know them: the schema has editors send it.
+	Alerts []int64 `json:"alerts"`
+	// The synced calendar (`dav_calendars.id`) the event goes in; empty for
+	// this device. `None` leaves an edited event where it is (and creates on
+	// this device); a different calendar on update moves it there.
+	Calendar *string `json:"calendar,omitempty"`
+	// On update, the fields as the editor showed them when it opened. A
+	// field still equal to them was not edited, so a synced event keeps
+	// whatever its server changed it to meanwhile instead of the stale value.
+	Original *EventInput `json:"original,omitempty"`
+	// Whether `repeat` is the rule as the editor showed it for the start
+	// being saved, the editor having moved it with that start itself. Left
+	// unsaid, an editor that sends `original` is taken to; one that cannot
+	// place a series' days in its own zone (mobile's) says it does not, and
+	// a rule left as it was is then moved here, in the series' zone.
+	RepeatAsShown *bool `json:"repeat_as_shown,omitempty"`
+	// The series' first day (`YYYY-MM-DD`) the editor placed a rule it
+	// chose for. The core moves that rule to the first day as saved, in the
+	// series' own zone, where a time change can cross midnight that the
+	// editor's own calendar does not show.
+	RepeatFrom *string `json:"repeat_from,omitempty"`
+}
+
 // One attachment a thread card names, as the `files` column stores it.
 type CardFile struct {
 	Filename string `json:"filename"`
@@ -333,6 +586,20 @@ type Contact struct {
 // Correspondents matching a search, in the order asked for.
 type ContactList struct {
 	Contacts []Contact `json:"contacts"`
+}
+
+// `contacts.noteGet`: contact notes, by their settings key.
+type ContactsNoteGetParams struct {
+	// Keys under `contact_note:`; any other is left out.
+	Keys []string `json:"keys,omitempty"`
+}
+
+// `contacts.noteSet`: one contact note.
+type ContactsNoteSetParams struct {
+	// A key under `contact_note:`.
+	Key string `json:"key"`
+	// The note; none clears it.
+	Value json.RawMessage `json:"value,omitempty"`
 }
 
 // What went wrong, for the problem strip. `None` on a good message.
@@ -399,6 +666,68 @@ const (
 	DiscoverySignInGmail   DiscoverySignIn = "gmail"
 	DiscoverySignInOutlook DiscoverySignIn = "outlook"
 )
+
+// What the editor sends to create or change an event made here. Each field
+// reads leniently: a value of the wrong type is its empty one (or, for
+// `recurrence_id`, one no series has), never an error.
+type EventInput struct {
+	Title    *string `json:"title,omitempty"`
+	Notes    *string `json:"notes,omitempty"`
+	Location *string `json:"location,omitempty"`
+	// In Unix seconds.
+	Start  *int64 `json:"start,omitempty"`
+	End    *int64 `json:"end,omitempty"`
+	AllDay *bool  `json:"all_day,omitempty"`
+	// Empty for once, a plain choice (`weekly`), or an RRULE the custom
+	// repeat editor made (see `super::rrule`).
+	Repeat *string `json:"repeat,omitempty"`
+	// When editing a repeating event, the start of the occurrence the editor
+	// was opened on: `start`/`end` are then that occurrence's new times, and
+	// the series moves by the same amount. 0 for the series itself.
+	OccurrenceStart *int64 `json:"occurrence_start,omitempty"`
+	// Changing one occurrence of a repeating event alone: when its rule
+	// puts it (the `occurrence` `calendar.events` gives it). `start`/`end`
+	// and the texts are then that occurrence's own, and the series, its
+	// repeat and its calendar stay as they are. `None` for the whole series.
+	RecurrenceID *int64 `json:"recurrence_id,omitempty"`
+	// The event's own alerts, in minutes (days, all day) before it; null
+	// follows the app-wide default. Left out keeps the event's (`None`),
+	// for a caller that doesn't know them: the schema has editors send it.
+	Alerts []int64 `json:"alerts"`
+	// The synced calendar (`dav_calendars.id`) the event goes in; empty for
+	// this device. `None` leaves an edited event where it is (and creates on
+	// this device); a different calendar on update moves it there.
+	Calendar *string `json:"calendar,omitempty"`
+	// On update, the fields as the editor showed them when it opened. A
+	// field still equal to them was not edited, so a synced event keeps
+	// whatever its server changed it to meanwhile instead of the stale value.
+	Original *EventInput `json:"original,omitempty"`
+	// Whether `repeat` is the rule as the editor showed it for the start
+	// being saved, the editor having moved it with that start itself. Left
+	// unsaid, an editor that sends `original` is taken to; one that cannot
+	// place a series' days in its own zone (mobile's) says it does not, and
+	// a rule left as it was is then moved here, in the series' zone.
+	RepeatAsShown *bool `json:"repeat_as_shown,omitempty"`
+	// The series' first day (`YYYY-MM-DD`) the editor placed a rule it
+	// chose for. The core moves that rule to the first day as saved, in the
+	// series' own zone, where a time change can cross midnight that the
+	// editor's own calendar does not show.
+	RepeatFrom *string `json:"repeat_from,omitempty"`
+}
+
+// A feed's own settings.
+type FeedSettings struct {
+	// Keep only articles whose title has one of these words (comma or
+	// line separated); none keeps all.
+	TitleAllowlist *string `json:"title_allowlist,omitempty"`
+	// Drop articles whose title has one of these words.
+	TitleBlocklist *string `json:"title_blocklist,omitempty"`
+	// Fetch each article's page for its full text.
+	FetchFullArticle *bool `json:"fetch_full_article,omitempty"`
+	// How many of the newest articles the feed keeps; 0 keeps all, and none
+	// follows the account's default (see `account_retention_limit`).
+	RetentionLimit *uint32 `json:"retention_limit,omitempty"`
+}
 
 // A folder as the desktop and web frontends read it (`mail.folderList`
 // and the folder commands): `id` is the wire name and `name` the name to
@@ -490,6 +819,23 @@ type ImportSummary struct {
 	OpenpgpMissingSecret []string `json:"openpgp_missing_secret"`
 }
 
+// `invite.addToCalendar` and `invite.removeFromCalendar`: an invitation in
+// mail.
+type InviteParams struct {
+	// The message the invitation is in.
+	Message string `json:"message"`
+	// Its thread.
+	ThreadID *string `json:"thread_id,omitempty"`
+}
+
+// `invite.respond`: answer an invitation in mail.
+type InviteRespondParams struct {
+	Message  string  `json:"message"`
+	ThreadID *string `json:"thread_id,omitempty"`
+	// `accepted`, `tentative` or `declined`.
+	Response string `json:"response"`
+}
+
 // Where a calendar item comes from.
 type ItemSource string
 
@@ -509,6 +855,318 @@ const (
 	ListProviderCaldav ListProvider = "caldav"
 	ListProviderGoogle ListProvider = "google"
 )
+
+// `mail.allocateIdentity`: a Message-ID for a message about to be written.
+type MailAllocateIdentityParams struct {
+	AccountID *string `json:"account_id,omitempty"`
+	// For a draft.
+	Draft *bool `json:"draft,omitempty"`
+}
+
+// `mail.archive`: a thread, archived as where it is viewed means.
+type MailArchiveParams struct {
+	ThreadID *string `json:"thread_id,omitempty"`
+}
+
+// A file the composer attached: its bytes as `data` (base64), or a `path`
+// the host put in place when it reads local files. A field that is not
+// text is empty.
+type MailAttachmentParams struct {
+	Filename *string `json:"filename,omitempty"`
+	Mime     *string `json:"mime,omitempty"`
+	// Its `Content-ID`, when the HTML shows it inline.
+	InlineID *string `json:"inline_id,omitempty"`
+	Data     *string `json:"data,omitempty"`
+	Path     *string `json:"path,omitempty"`
+	// The host's name for a file it keeps; one it could no longer find
+	// comes with neither `data` nor `path`, and is refused.
+	Key *string `json:"key,omitempty"`
+}
+
+// `mail.contactThreads`: a page of the threads with a correspondent.
+type MailContactThreadsParams struct {
+	Addr string `json:"addr"`
+	// How many; none is 50, and at most 200.
+	Limit        *uint32 `json:"limit,omitempty"`
+	BeforeCursor *string `json:"before_cursor,omitempty"`
+}
+
+// `mail.delete`: a thread, or some of its messages, to Trash.
+type MailDeleteParams struct {
+	ThreadID *string `json:"thread_id,omitempty"`
+	// The folder it is viewed in, when it is not the thread's own.
+	Folder *string `json:"folder,omitempty"`
+	// Ids of its messages, to delete only those.
+	MessageIds []string `json:"message_ids,omitempty"`
+}
+
+// `mail.discardDraft`: remove a draft.
+type MailDiscardDraftParams struct {
+	AccountID *string `json:"account_id,omitempty"`
+	DraftID   *string `json:"draft_id,omitempty"`
+	// The thread the draft is in, where it is looked for first.
+	ThreadID *string `json:"thread_id,omitempty"`
+}
+
+// `mail.folderCreate`: a folder of an account, or a feed account's folder
+// for its feeds.
+type MailFolderCreateParams struct {
+	AccountID *string `json:"account_id,omitempty"`
+	Name      *string `json:"name,omitempty"`
+}
+
+// `mail.folderList`: an account's folders.
+type MailFolderListParams struct {
+	AccountID *string `json:"account_id,omitempty"`
+	// Also refresh the list from the server, in the background.
+	Refresh *bool `json:"refresh,omitempty"`
+}
+
+// `mail.folderDelete`, `mail.emptyFolder` and `mail.markAllRead`: one
+// folder of an account.
+type MailFolderParams struct {
+	// The account, or for `mail.markAllRead` the unified view or a view.
+	AccountID *string `json:"account_id,omitempty"`
+	// `mail.markAllRead` takes the inbox for empty.
+	FolderID *string `json:"folder_id,omitempty"`
+}
+
+// `mail.folderRename`: a folder's new name.
+type MailFolderRenameParams struct {
+	AccountID *string `json:"account_id,omitempty"`
+	FolderID  *string `json:"folder_id,omitempty"`
+	Name      *string `json:"name,omitempty"`
+}
+
+// `mail.folderSetNotify`: whether a folder's new mail raises a
+// notification.
+type MailFolderSetNotifyParams struct {
+	AccountID *string `json:"account_id,omitempty"`
+	FolderID  *string `json:"folder_id,omitempty"`
+	// Anything but true turns it off.
+	Enabled *bool `json:"enabled,omitempty"`
+}
+
+// `mail.markRead`: mark a thread, some of its messages, or feed items read
+// or unread.
+type MailMarkReadParams struct {
+	ThreadID *string `json:"thread_id,omitempty"`
+	// Read unless false.
+	Seen *bool `json:"seen,omitempty"`
+	// The folder the messages are in, when it is not the thread's.
+	Folder *string `json:"folder,omitempty"`
+	// Ids of its messages or feed items, to mark only those.
+	MessageIds []string `json:"message_ids,omitempty"`
+	// A feed's items by key, as mobile names them.
+	ItemKeys []string `json:"item_keys,omitempty"`
+}
+
+// `mail.markStarred`: star or unstar a thread, some of its messages, or
+// feed items.
+type MailMarkStarredParams struct {
+	ThreadID *string `json:"thread_id,omitempty"`
+	// Starred unless false.
+	Starred *bool `json:"starred,omitempty"`
+	// The folder the messages are in, when it is not the thread's.
+	Folder *string `json:"folder,omitempty"`
+	// Ids of its messages or feed items, to mark only those.
+	MessageIds []string `json:"message_ids,omitempty"`
+	// A feed's items by key, as mobile names them.
+	ItemKeys []string `json:"item_keys,omitempty"`
+}
+
+// `mail.move` and `mail.copy`: a thread, or some of its messages, to
+// another folder.
+type MailMoveParams struct {
+	ThreadID       *string `json:"thread_id,omitempty"`
+	TargetFolderID *string `json:"target_folder_id,omitempty"`
+	// The account the folder is in; `mail.move` takes empty for the
+	// thread's own, `mail.copy` needs one.
+	TargetAccountID *string `json:"target_account_id,omitempty"`
+	// Ids of its messages, to move or copy only those.
+	MessageIds []string `json:"message_ids,omitempty"`
+}
+
+// `mail.parseRule`: a shared rule, read back.
+type MailParseRuleParams struct {
+	Source string `json:"source"`
+}
+
+// `mail.replaceTag`: rename a tag everywhere, or delete it.
+type MailReplaceTagParams struct {
+	Tag *string `json:"tag,omitempty"`
+	// What it becomes; none deletes it.
+	To *string `json:"to,omitempty"`
+	// Saved searches, answered as they read after.
+	Queries []string `json:"queries,omitempty"`
+}
+
+// `mail.stopRule`: a command on one rule.
+type MailRuleIDParams struct {
+	ID string `json:"id"`
+}
+
+// `mail.ruleMatches` and `mail.runRule`: a rule over the mail already here.
+type MailRuleRunParams struct {
+	ID string `json:"id"`
+	// The rule as the editor shows it: refused unless it still is.
+	ExpectedRule *Rule `json:"expected_rule,omitempty"`
+	// `mail.runRule`: only this mail, as testing the rule answered it with
+	// its uids (what was shown for approval), rather than all it matches.
+	Only *[]RuleRunScope `json:"only,omitempty"`
+}
+
+// `mail.ruleSource`: a rule, as text to share.
+type MailRuleSourceParams struct {
+	Rule Rule `json:"rule"`
+}
+
+// `mail.saveDraft`: a draft to keep, which need not have a recipient
+// yet.
+type MailSaveDraftParams struct {
+	AccountID  *string `json:"account_id,omitempty"`
+	To         *string `json:"to,omitempty"`
+	Cc         *string `json:"cc,omitempty"`
+	Bcc        *string `json:"bcc,omitempty"`
+	Subject    *string `json:"subject,omitempty"`
+	Body       *string `json:"body,omitempty"`
+	HTML       *string `json:"html,omitempty"`
+	InReplyTo  *string `json:"in_reply_to,omitempty"`
+	References *string `json:"references,omitempty"`
+	ReplyTo    *string `json:"reply_to,omitempty"`
+	// The address it goes from, an alias's or the account's.
+	From *string `json:"from,omitempty"`
+	// The draft, so a later save replaces it.
+	DraftID *string `json:"draft_id,omitempty"`
+	// End-to-end encrypt it (PGP/MIME): refused rather than sent in
+	// the clear when a recipient has no key.
+	Encrypt *bool `json:"encrypt,omitempty"`
+	// The user turned encryption off. Without it, a reply to
+	// encrypted mail, or a draft saved encrypted, stays encrypted
+	// whatever `encrypt` says. Not about the body's format.
+	Plain *bool `json:"plain,omitempty"`
+	// Sign it; left out follows the account's "Sign unencrypted
+	// mail".
+	Sign        *bool                   `json:"sign,omitempty"`
+	Attachments *[]MailAttachmentParams `json:"attachments,omitempty"`
+}
+
+// `mail.send`: a message to send.
+type MailSendParams struct {
+	AccountID  *string `json:"account_id,omitempty"`
+	To         *string `json:"to,omitempty"`
+	Cc         *string `json:"cc,omitempty"`
+	Bcc        *string `json:"bcc,omitempty"`
+	Subject    *string `json:"subject,omitempty"`
+	Body       *string `json:"body,omitempty"`
+	HTML       *string `json:"html,omitempty"`
+	InReplyTo  *string `json:"in_reply_to,omitempty"`
+	References *string `json:"references,omitempty"`
+	ReplyTo    *string `json:"reply_to,omitempty"`
+	// The address it goes from, an alias's or the account's.
+	From *string `json:"from,omitempty"`
+	// The `Message-ID` it goes out with, the composer's own.
+	MessageID *string `json:"message_id,omitempty"`
+	// End-to-end encrypt it (PGP/MIME): refused rather than sent in
+	// the clear when a recipient has no key.
+	Encrypt *bool `json:"encrypt,omitempty"`
+	// The user turned encryption off. Without it, a reply to
+	// encrypted mail, or a draft saved encrypted, stays encrypted
+	// whatever `encrypt` says. Not about the body's format.
+	Plain *bool `json:"plain,omitempty"`
+	// Sign it; left out follows the account's "Sign unencrypted
+	// mail".
+	Sign        *bool                   `json:"sign,omitempty"`
+	Attachments *[]MailAttachmentParams `json:"attachments,omitempty"`
+}
+
+// `mail.setRules`: every rule, replacing them.
+type MailSetRulesParams struct {
+	Rules []Rule `json:"rules"`
+	// The rules as the editor last read them: saved only while they still
+	// are, else the answer says `conflict`.
+	ExpectedRules *[]Rule `json:"expected_rules,omitempty"`
+}
+
+// `mail.setTags`: tags on a thread.
+type MailSetTagsParams struct {
+	ThreadID *string `json:"thread_id,omitempty"`
+	// The folder it is seen in, when not its own.
+	Folder *string  `json:"folder,omitempty"`
+	Add    []string `json:"add,omitempty"`
+	Remove []string `json:"remove,omitempty"`
+}
+
+// `mail.starredItems`: a page of the Starred view.
+type MailStarredItemsParams struct {
+	Query *string `json:"query,omitempty"`
+	// `all` when left out.
+	Filter *string `json:"filter,omitempty"`
+	// Only threads with attachments.
+	Attachments *bool `json:"attachments,omitempty"`
+	// 200 when left out.
+	Limit *uint32 `json:"limit,omitempty"`
+	// Where the last page ended.
+	BeforeCursor *string `json:"before_cursor,omitempty"`
+}
+
+// `mail.suggestContacts`: correspondents, for autocomplete and the
+// Contacts panel.
+type MailSuggestContactsParams struct {
+	// One account's correspondents; empty for every account's.
+	Account *string `json:"account,omitempty"`
+	Query   *string `json:"query,omitempty"`
+	// How many; none is 8.
+	Limit *uint32 `json:"limit,omitempty"`
+	// The order: frequency when empty.
+	Sort *string `json:"sort,omitempty"`
+	// For the Contacts panel rather than autocomplete.
+	Directory *bool `json:"directory,omitempty"`
+	// Only addresses no address book holds.
+	Unsaved *bool `json:"unsaved,omitempty"`
+	// Which collected addresses autocomplete offers.
+	From *string `json:"from,omitempty"`
+}
+
+// `mail.sync`: bring a folder, or a feed account's feeds, up to date.
+type MailSyncParams struct {
+	AccountID *string `json:"account_id,omitempty"`
+	// The folder; empty is the inbox.
+	Folder *string `json:"folder,omitempty"`
+}
+
+// `mail.threadList` and `mail.search`: a page of threads.
+type MailThreadListParams struct {
+	// An account, `unified` for the unified view, or `view:<id>` for a
+	// smart folder.
+	AccountID *string `json:"account_id,omitempty"`
+	// The folder; empty is the inbox.
+	FolderID *string `json:"folder_id,omitempty"`
+	// The unified view's folder role; empty is the folder.
+	FolderRole *string `json:"folder_role,omitempty"`
+	Query      *string `json:"query,omitempty"`
+	Scope      *string `json:"scope,omitempty"`
+	// `unread`, `starred` or empty.
+	Filter *string `json:"filter,omitempty"`
+	// Only threads with attachments.
+	Attachments *bool `json:"attachments,omitempty"`
+	// The page's cursor: empty for the first.
+	BeforeCursor *string `json:"before_cursor,omitempty"`
+	// Threads per page; none, or not above zero, is the default.
+	Limit *int64 `json:"limit,omitempty"`
+	// Also sync the folder, in the background.
+	Refresh *bool `json:"refresh,omitempty"`
+}
+
+// `mail.threadRead`: a page of a thread.
+type MailThreadReadParams struct {
+	ThreadID *string `json:"thread_id,omitempty"`
+	// Messages per page; none reads the whole thread.
+	Limit *uint32 `json:"limit,omitempty"`
+	// The page's cursor: empty for the first.
+	BeforeCursor *string `json:"before_cursor,omitempty"`
+	ForPrint     *bool   `json:"for_print,omitempty"`
+}
 
 // A message's OpenPGP status as the frontend gets it: stored facts plus what
 // depends on the current keys (trust colour, a verified key being bypassed,
@@ -593,9 +1251,68 @@ type NamedSignature struct {
 	HTML string `json:"html"`
 }
 
+// The params of a command that reads none.
+type NoParams struct {
+}
+
 type Person struct {
 	Name string `json:"name"`
 	Addr string `json:"addr"`
+}
+
+// `tasks.restore` and `calendar.restore`: undo a delete.
+type RestoreParams struct {
+	// The `restore` the delete answered, as it was.
+	Restore json.RawMessage `json:"restore,omitempty"`
+}
+
+// `rss.addFeed`: subscribe a feed account to a feed.
+type RSSAddFeedParams struct {
+	AccountID *string `json:"account_id,omitempty"`
+	FeedURL   *string `json:"feed_url,omitempty"`
+	// The folder to file it in; left out keeps a re-added feed's own.
+	Folder *string `json:"folder,omitempty"`
+	// Its own settings; left out, a re-added feed keeps its own and a new
+	// one has the defaults.
+	Settings *FeedSettings `json:"settings,omitempty"`
+}
+
+// `rss.removeFeed`: unsubscribe from a feed.
+type RSSFeedParams struct {
+	// The feed's thread id.
+	ThreadID *string `json:"thread_id,omitempty"`
+}
+
+// `rss.feedSettings`: a feed's settings, read or written.
+type RSSFeedSettingsParams struct {
+	ThreadID *string `json:"thread_id,omitempty"`
+	// Left out, they are only read.
+	Settings *FeedSettings `json:"settings,omitempty"`
+}
+
+// `rss.moveFeed`: a feed to another feed account.
+type RSSMoveFeedParams struct {
+	ThreadID *string `json:"thread_id,omitempty"`
+	// The account; `target_account` names it too.
+	TargetAccountID *string `json:"target_account_id,omitempty"`
+	TargetAccount   *string `json:"target_account,omitempty"`
+	// Left out, the feed keeps its folder within the account, and has none
+	// in another.
+	Folder *string `json:"folder,omitempty"`
+}
+
+// `rss.renameFeed`: a feed's title.
+type RSSRenameFeedParams struct {
+	ThreadID *string `json:"thread_id,omitempty"`
+	// Empty restores the feed's own.
+	Title *string `json:"title,omitempty"`
+}
+
+// `rss.setFeedFolder`: the folder a feed is filed in.
+type RSSSetFeedFolderParams struct {
+	ThreadID *string `json:"thread_id,omitempty"`
+	// Empty files it in none.
+	Folder *string `json:"folder,omitempty"`
 }
 
 // Some conditions and everything to do with the new mail they match. Rules
@@ -688,6 +1405,15 @@ type RuleLogEntry struct {
 	Detail  string `json:"detail"`
 }
 
+// Mail a run over existing mail may take in one folder, as `test_rule`
+// answered `with_uids`: what was shown for approval.
+type RuleRunScope struct {
+	Account     string   `json:"account"`
+	Folder      string   `json:"folder"`
+	Uidvalidity *uint32  `json:"uidvalidity,omitempty"`
+	Uids        []uint32 `json:"uids,omitempty"`
+}
+
 type RuleSource struct {
 	Source string `json:"source"`
 }
@@ -719,12 +1445,53 @@ type ScheduledContent struct {
 	Attachments []ScheduledFile `json:"attachments"`
 }
 
+// `scheduled.create`: a message to keep in the outbox and send later.
+type ScheduledCreateParams struct {
+	AccountID  *string `json:"account_id,omitempty"`
+	To         *string `json:"to,omitempty"`
+	Cc         *string `json:"cc,omitempty"`
+	Bcc        *string `json:"bcc,omitempty"`
+	Subject    *string `json:"subject,omitempty"`
+	Body       *string `json:"body,omitempty"`
+	HTML       *string `json:"html,omitempty"`
+	InReplyTo  *string `json:"in_reply_to,omitempty"`
+	References *string `json:"references,omitempty"`
+	ReplyTo    *string `json:"reply_to,omitempty"`
+	// The address it goes from, an alias's or the account's.
+	From *string `json:"from,omitempty"`
+	// The `Message-ID` it goes out with, the composer's own.
+	MessageID *string `json:"message_id,omitempty"`
+	// End-to-end encrypt it (PGP/MIME): refused rather than sent in
+	// the clear when a recipient has no key.
+	Encrypt *bool `json:"encrypt,omitempty"`
+	// The user turned encryption off. Without it, a reply to
+	// encrypted mail, or a draft saved encrypted, stays encrypted
+	// whatever `encrypt` says. Not about the body's format.
+	Plain *bool `json:"plain,omitempty"`
+	// Sign it; left out follows the account's "Sign unencrypted
+	// mail".
+	Sign        *bool                   `json:"sign,omitempty"`
+	Attachments *[]MailAttachmentParams `json:"attachments,omitempty"`
+	// Its outbox id, the composer's own.
+	ID *string `json:"id,omitempty"`
+	// When to send it, in Unix seconds: in the future.
+	SendAt *int64 `json:"send_at,omitempty"`
+	// The draft it replaces, which goes once it is kept.
+	DraftID *string `json:"draft_id,omitempty"`
+}
+
 // A file attached to a scheduled message, inline images left out.
 type ScheduledFile struct {
 	Filename string `json:"filename"`
 	Mime     string `json:"mime"`
 	// Bytes.
 	Size int64 `json:"size"`
+}
+
+// `scheduled.read`, `scheduled.cancel` and `scheduled.dismiss`: a message
+// in the outbox.
+type ScheduledIDParams struct {
+	ID string `json:"id"`
 }
 
 // A message waiting to be sent, or one that needs the user.
@@ -750,6 +1517,22 @@ type ScheduledList struct {
 	Items []ScheduledItem `json:"items"`
 }
 
+// `scheduled.reschedule` and `scheduled.sendNow`: when to send a message
+// in the outbox.
+type ScheduledRescheduleParams struct {
+	ID string `json:"id"`
+	// In Unix seconds, in the future; `scheduled.sendNow` sends at once.
+	SendAt *int64 `json:"send_at,omitempty"`
+	// Send one whose earlier send may have gone out after all.
+	ConfirmUncertain *bool `json:"confirm_uncertain,omitempty"`
+}
+
+// `search.build`: the search form's fields, as a search's text.
+type SearchBuildParams struct {
+	// None is a form left empty.
+	Fields *SearchFields `json:"fields,omitempty"`
+}
+
 // The search options form: one field per operator, read from and written
 // back to query text so the text stays the single source of truth. A term the
 // form has no field for (a second `from:`, `is:read`) is kept verbatim in
@@ -771,6 +1554,11 @@ type SearchFields struct {
 	Unread        bool   `json:"unread"`
 	Starred       bool   `json:"starred"`
 	HasAttachment bool   `json:"has_attachment"`
+}
+
+// `search.parse`: a search's text, as the search form's fields.
+type SearchParseParams struct {
+	Query *string `json:"query,omitempty"`
 }
 
 // The `mail.send` answer: the message went out, though maybe not to everyone.
@@ -909,6 +1697,83 @@ type TaskPage struct {
 	// The thread asked for.
 	ThreadID *string    `json:"thread_id,omitempty"`
 	Tasks    []TaskItem `json:"tasks"`
+}
+
+// `tasks.create`: a new task, perhaps pointing at a message.
+type TasksCreateParams struct {
+	ListID *string `json:"list_id,omitempty"`
+	Title  *string `json:"title,omitempty"`
+	Notes  *string `json:"notes,omitempty"`
+	// When it is due, in Unix seconds; 0 for no date.
+	DueAt *int64 `json:"due_at,omitempty"`
+	// Whether the due date has a time of day; none leaves it as the list
+	// keeps it.
+	DueHasTime *bool `json:"due_has_time,omitempty"`
+	// The account, thread and message it points at, if any.
+	Account   *string `json:"account,omitempty"`
+	ThreadID  *string `json:"thread_id,omitempty"`
+	MessageID *string `json:"message_id,omitempty"`
+}
+
+// `tasks.delete`.
+type TasksDeleteParams struct {
+	TaskID string `json:"task_id"`
+}
+
+// `tasks.forThread`: the tasks that point at a thread.
+type TasksForThreadParams struct {
+	ThreadID string `json:"thread_id"`
+}
+
+// `tasks.items`: a list's tasks.
+type TasksItemsParams struct {
+	ListID           string `json:"list_id"`
+	IncludeCompleted *bool  `json:"include_completed,omitempty"`
+}
+
+// `tasks.listCreate`: a new local list.
+type TasksListCreateParams struct {
+	Title *string `json:"title,omitempty"`
+}
+
+// `tasks.listDelete` and `tasks.clearCompleted`: a command on one list.
+type TasksListParams struct {
+	ListID string `json:"list_id"`
+}
+
+// `tasks.listRename`.
+type TasksListRenameParams struct {
+	ListID string `json:"list_id"`
+	Title  string `json:"title"`
+}
+
+// `tasks.listReorder`: every list, in its new order.
+type TasksListReorderParams struct {
+	ListIds []string `json:"list_ids"`
+}
+
+// `tasks.reorder`: a list's tasks, in their new order.
+type TasksReorderParams struct {
+	ListID  string   `json:"list_id"`
+	TaskIds []string `json:"task_ids"`
+}
+
+// `tasks.setDone`.
+type TasksSetDoneParams struct {
+	TaskID string `json:"task_id"`
+	Done   bool   `json:"done"`
+}
+
+// `tasks.update`: a patch, so a field left out is left alone.
+type TasksUpdateParams struct {
+	TaskID string  `json:"task_id"`
+	Title  *string `json:"title,omitempty"`
+	Notes  *string `json:"notes,omitempty"`
+	// When it is due, in Unix seconds; 0 for no date.
+	DueAt      *int64 `json:"due_at,omitempty"`
+	DueHasTime *bool  `json:"due_has_time,omitempty"`
+	// Another list to move it to.
+	ListID *string `json:"list_id,omitempty"`
 }
 
 // One row of a thread list: a mail thread, or on a feed account a feed (or its

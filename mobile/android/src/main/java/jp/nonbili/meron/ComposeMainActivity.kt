@@ -294,7 +294,6 @@ class ComposeMainActivity : ComponentActivity() {
         enableEdgeToEdge()
         incomingMailtoDraft = intent.toSharedComposeDraft(this)
         incomingOAuthCallbackUrl = intent.toOAuthCallbackUrl()
-        incomingNotificationThreadTarget = intent.toNotificationThreadTarget()
         AndroidNotificationService.ensureChannels(this)
         AndroidReminders.refresh(this)
         // The log sink and crash handler are installed process-wide in
@@ -311,44 +310,76 @@ class ComposeMainActivity : ComponentActivity() {
             } else {
                 ""
             }
+        // The open profile: the local one, or a server the device signed in
+        // to, whose commands go there. Each keeps its own app state.
+        // A notification opens the profile its mail is in. Only a fresh
+        // start: opening again on another profile keeps the same intent.
+        if (savedInstanceState == null) intent.notificationProfileId(this)?.let { switchToNotificationProfile(it) }
+        val serverTransport = HttpServerTransport()
+        val profileHost = AndroidProfileHost(this, serverTransport)
+        val server = ServerProfiles.active(this)
+        val profileId = server?.first?.id ?: jp.nonbili.meron.ui.LOCAL_PROFILE_ID
+        openProfileId = profileId
+        // Only a notification of the profile opened: another's account,
+        // folder and thread mean nothing here.
+        incomingNotificationThreadTarget = intent.notificationTargetIn(this, profileId)
         val appPrefs =
             jp.nonbili.meron.ui
-                .AndroidAppPreferences(this, "meron_app")
+                .AndroidAppPreferences(this, ServerProfiles.prefsName("meron_app", profileId))
         val kanbanPrefs =
             jp.nonbili.meron.ui
-                .AndroidAppPreferences(this, "meron_kanban")
+                .AndroidAppPreferences(this, ServerProfiles.prefsName("meron_kanban", profileId))
         val localeController =
             jp.nonbili.meron.ui
                 .AndroidLocaleController(this)
         val platformServices = AndroidPlatformServices(this)
-        val mobileHost = AndroidMobileHost(this)
+        val mobileHost = AndroidMobileHost(this, profileId)
         setContent {
-            val appCore = remember { JniMeronCore { AndroidNotificationService.requestReconcile(applicationContext) } }
-            jp.nonbili.meron.ui.NewerStoreGate(
-                core = appCore,
-                coreLoaded = MeronCoreNative.isLoaded(),
-                prefs = appPrefs,
-                locale = localeController,
-                onQuit = { finishAndRemoveTask() },
-            ) {
-                jp.nonbili.meron.ui.MeronApp(
+            val appCore =
+                remember {
+                    if (server != null) {
+                        val (profile, token) = server
+                        LoggedMeronCore(
+                            ServerProfileCore(
+                                jp.nonbili.meron.shared.RemoteMeronCore(profile.url, token, serverTransport) {
+                                    profileHost.signedOutOfServer(profile.id, token)
+                                },
+                                profile.id,
+                            ),
+                        )
+                    } else {
+                        JniMeronCore { AndroidNotificationService.requestReconcile(applicationContext) }
+                    }
+                }
+            val coreLoaded = server != null || MeronCoreNative.isLoaded()
+            androidx.compose.runtime.CompositionLocalProvider(jp.nonbili.meron.ui.LocalProfileHost provides profileHost) {
+                jp.nonbili.meron.ui.NewerStoreGate(
                     core = appCore,
-                    coreLoaded = MeronCoreNative.isLoaded(),
+                    // A server keeps its own store.
+                    coreLoaded = server == null && MeronCoreNative.isLoaded(),
                     prefs = appPrefs,
-                    kanbanPrefs = kanbanPrefs,
-                    services = platformServices,
                     locale = localeController,
-                    mobileHost = mobileHost,
-                    coreInitJson = coreInitJson,
-                    incomingMailtoDraft = incomingMailtoDraft,
-                    onMailtoDraftConsumed = ::consumeMailtoIntent,
-                    incomingOAuthCallbackUrl = incomingOAuthCallbackUrl,
-                    onOAuthCallbackConsumed = ::consumeOAuthIntent,
-                    incomingNotificationThreadTarget = incomingNotificationThreadTarget,
-                    // Storing and pushing to the OS both happen in MeronApp; the
-                    // Activity only has to reload its resources for the new language.
-                    onLanguageApplied = { recreate() },
-                )
+                    onQuit = { finishAndRemoveTask() },
+                ) {
+                    jp.nonbili.meron.ui.MeronApp(
+                        core = appCore,
+                        coreLoaded = coreLoaded,
+                        prefs = appPrefs,
+                        kanbanPrefs = kanbanPrefs,
+                        services = platformServices,
+                        locale = localeController,
+                        mobileHost = mobileHost,
+                        coreInitJson = if (server == null) coreInitJson else "",
+                        incomingMailtoDraft = incomingMailtoDraft,
+                        onMailtoDraftConsumed = ::consumeMailtoIntent,
+                        incomingOAuthCallbackUrl = incomingOAuthCallbackUrl,
+                        onOAuthCallbackConsumed = ::consumeOAuthIntent,
+                        incomingNotificationThreadTarget = incomingNotificationThreadTarget,
+                        // Storing and pushing to the OS both happen in MeronApp; the
+                        // Activity only has to reload its resources for the new language.
+                        onLanguageApplied = { recreate() },
+                    )
+                }
             }
         }
     }
@@ -358,8 +389,22 @@ class ComposeMainActivity : ComponentActivity() {
         setIntent(intent)
         incomingMailtoDraft = intent.toSharedComposeDraft(this)
         incomingOAuthCallbackUrl = intent.toOAuthCallbackUrl()
-        incomingNotificationThreadTarget = intent.toNotificationThreadTarget()
+        incomingNotificationThreadTarget = intent.notificationTargetIn(this, openProfileId)
+        intent.notificationProfileId(this)?.let { id ->
+            // Opening again on it delivers the target, in onCreate.
+            if (id != openProfileId && switchToNotificationProfile(id)) recreate()
+        }
     }
+
+    /** The profile the app opens on: [id], a notification's. False when
+     *  that's gone, which leaves the open one. */
+    private fun switchToNotificationProfile(id: String): Boolean {
+        if (id != jp.nonbili.meron.ui.LOCAL_PROFILE_ID && ServerProfiles.signedIn(this, id) == null) return false
+        if (ServerProfiles.activeId(this) != id) ServerProfiles.setActive(this, id)
+        return true
+    }
+
+    private var openProfileId = jp.nonbili.meron.ui.LOCAL_PROFILE_ID
 
     private fun consumeMailtoIntent() {
         incomingMailtoDraft = null
@@ -398,6 +443,7 @@ class ComposeMainActivity : ComponentActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == NOTIFICATION_PERMISSION_REQUEST_CODE) {
             AndroidReminders.refresh(this)
+            ServerPush.syncIfPermissionChanged(this)
             jp.nonbili.meron.ui.NotificationPermissionSignal
                 .signal()
         }
@@ -411,6 +457,10 @@ class ComposeMainActivity : ComponentActivity() {
         AndroidScheduledMail.refresh(this)
         // System settings may have changed permission or muted the channel.
         AndroidReminders.refresh(this)
+        // Each return: a server down at the last, or whose pushes changed,
+        // is asked again. Retries in the background can't always reach it,
+        // as Android cuts a cached app off the network.
+        ServerPush.sync(this)
         activityStarted = true
         // The background worker syncs while the activity is stopped, and its
         // core events never reach this composition. Announce the return so the
@@ -435,6 +485,16 @@ class ComposeMainActivity : ComponentActivity() {
                     refreshForegroundManagedTokens()
                 }
             }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        AndroidNotificationService.resumedProfileId = openProfileId
+    }
+
+    override fun onPause() {
+        if (AndroidNotificationService.resumedProfileId == openProfileId) AndroidNotificationService.resumedProfileId = null
+        super.onPause()
     }
 
     override fun onStop() {
@@ -537,6 +597,22 @@ class ComposeMainActivity : ComponentActivity() {
         const val FOREGROUND_TOKEN_REFRESH_CHECK_INTERVAL_MS = 5 * 60 * 1_000L
     }
 }
+
+/** The profile of the mail a notification opens: a server's, or (named or
+ *  not) the local one. Null for an intent opening no mail, and for one
+ *  whose profile was since signed in again as someone else. */
+private fun Intent.notificationProfileId(context: Context): String? {
+    if (toNotificationThreadTarget() == null) return null
+    val id = getStringExtra(AndroidNotificationService.EXTRA_PROFILE_ID) ?: return jp.nonbili.meron.ui.LOCAL_PROFILE_ID
+    val identity = getStringExtra(AndroidNotificationService.EXTRA_PROFILE_IDENTITY).orEmpty()
+    return id.takeIf { ServerProfiles.identity(context, id) == identity }
+}
+
+/** The mail a notification opens, if it is in [profileId]. */
+private fun Intent.notificationTargetIn(
+    context: Context,
+    profileId: String,
+): jp.nonbili.meron.ui.NotificationThreadTarget? = toNotificationThreadTarget()?.takeIf { notificationProfileId(context) == profileId }
 
 private fun Intent.toNotificationThreadTarget(): jp.nonbili.meron.ui.NotificationThreadTarget? {
     val account = getStringExtra(AndroidNotificationService.EXTRA_ACCOUNT_ID).orEmpty()

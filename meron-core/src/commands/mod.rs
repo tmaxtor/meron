@@ -19,9 +19,11 @@ mod feeds;
 mod folder_ops;
 mod folders;
 mod labels;
+mod manifest;
 mod marks;
 mod organize;
 mod outbox;
+mod params;
 mod placement;
 mod prefs;
 mod read;
@@ -46,8 +48,10 @@ pub use folder_ops::{
     mark_server_folder_read, rename_folder, rename_server_folder, set_folder_notify, starred_items,
 };
 pub use folders::{Folder, Folders, read as read_folders};
-pub use labels::{replace_tag, set_tags, tag_list};
+pub use labels::{check_replace_tag, replace_tag, set_tags, tag_list};
+pub use manifest::{COMMANDS, Command, Remote, command};
 pub use marks::{BeforeWrite, mark_read, mark_read_checked, mark_starred, mark_starred_checked};
+pub use params::*;
 pub use placement::{
     archive_messages, copy_messages, copy_messages_checked, delete_messages,
     delete_messages_checked, move_messages, move_messages_checked,
@@ -112,113 +116,9 @@ pub trait CommandHost: Send + Sync {
     fn account_resumed(&self, account: &str);
 }
 
-/// The commands answered here.
-pub const COMMANDS: &[&str] = &[
-    "account.list",
-    "account.setImages",
-    "account.setConversationHtml",
-    "account.setUnified",
-    "account.setMuted",
-    "account.setColor",
-    "account.setName",
-    "account.setSenderName",
-    "account.setSignature",
-    "account.setSaveSentCopy",
-    "account.setInviteCalendar",
-    "account.setChatWallpaper",
-    "account.setRSSSyncInterval",
-    "account.setRSSRetention",
-    "account.setAliases",
-    "account.reorder",
-    "account.setPaused",
-    "account.setProxy",
-    "account.setCertPin",
-    "account.probeCert",
-    "account.setAliasSmtp",
-    "account.autodiscover",
-    "mail.folderList",
-    "mail.folderCreate",
-    "mail.folderDelete",
-    "mail.folderRename",
-    "mail.folderSetNotify",
-    "mail.emptyFolder",
-    "mail.markAllRead",
-    "mail.starredItems",
-    "mail.threadList",
-    "mail.search",
-    "mail.threadRead",
-    "mail.markRead",
-    "mail.markStarred",
-    "mail.sync",
-    "mail.send",
-    "mail.saveDraft",
-    "mail.discardDraft",
-    "avatar.resolve",
-    "mail.rules",
-    "mail.parseRule",
-    "mail.ruleSource",
-    "mail.setRules",
-    "mail.ruleMatches",
-    "mail.runRule",
-    "mail.ruleStatus",
-    "mail.stopRule",
-    "mail.setTags",
-    "mail.tagList",
-    "mail.replaceTag",
-    "mail.delete",
-    "mail.move",
-    "mail.copy",
-    "mail.archive",
-    "scheduled.create",
-    "scheduled.list",
-    "scheduled.read",
-    "scheduled.reschedule",
-    "scheduled.sendNow",
-    "scheduled.cancel",
-    "scheduled.dismiss",
-    "tasks.lists",
-    "tasks.items",
-    "tasks.forThread",
-    "tasks.listCreate",
-    "tasks.listRename",
-    "tasks.listDelete",
-    "tasks.listReorder",
-    "tasks.create",
-    "tasks.update",
-    "tasks.setDone",
-    "tasks.delete",
-    "tasks.reorder",
-    "tasks.clearCompleted",
-    "tasks.restore",
-    "app.prefsGet",
-    "app.prefsSet",
-    "mail.suggestContacts",
-    "mail.contactThreads",
-    "contacts.noteGet",
-    "contacts.noteSet",
-    "calendar.events",
-    "calendar.get",
-    "calendar.create",
-    "calendar.update",
-    "calendar.delete",
-    "calendar.restore",
-    "invite.addToCalendar",
-    "invite.removeFromCalendar",
-    "invite.respond",
-    "rss.addFeed",
-    "rss.removeFeed",
-    "rss.moveFeed",
-    "rss.renameFeed",
-    "rss.setFeedFolder",
-    "rss.feedSettings",
-    "search.parse",
-    "search.build",
-    "mail.allocateIdentity",
-];
-
 /// Whether `command` is answered here.
 pub fn handles(command: &str) -> bool {
-    COMMANDS.contains(&command)
+    manifest::command(command).is_some()
 }
 
 /// Answer a frontend command; an error for one not answered here.
@@ -229,7 +129,10 @@ pub async fn dispatch(
     params: &Value,
 ) -> anyhow::Result<Value> {
     match command {
-        "account.list" => accounts::list(engine).await,
+        "account.list" => {
+            parse::<NoParams>(command, params)?;
+            accounts::list(engine).await
+        }
         "account.setProxy"
         | "account.setCertPin"
         | "account.probeCert"
@@ -238,7 +141,7 @@ pub async fn dispatch(
         command if command.starts_with("account.") => {
             account_settings::dispatch(engine, host, command, params).await
         }
-        "mail.folderList" => folders::list(engine, host, params).await,
+        "mail.folderList" => folders::list(engine, host, parse(command, params)?).await,
         "mail.folderCreate"
         | "mail.folderDelete"
         | "mail.folderRename"
@@ -247,34 +150,45 @@ pub async fn dispatch(
         | "mail.markAllRead"
         | "mail.starredItems" => folder_ops::dispatch(engine, host, command, params).await,
         // A search is a thread list with a query.
-        "mail.threadList" | "mail.search" => threads::list(engine, host, params).await,
-        "mail.threadRead" => read::read(engine, host, params).await,
-        "mail.markRead" => marks::mark(engine, marks::Flag::Seen, params).await,
-        "mail.markStarred" => marks::mark(engine, marks::Flag::Starred, params).await,
-        "mail.sync" => sync::sync(engine, host, params).await,
-        "mail.send" => send::send(engine, host, params).await,
-        "mail.saveDraft" => drafts::save(engine, host, params).await,
-        "mail.discardDraft" => drafts::discard(engine, params).await,
-        "avatar.resolve" => avatar::resolve(engine, params).await,
+        "mail.threadList" | "mail.search" => {
+            threads::list(engine, host, parse(command, params)?).await
+        }
+        "mail.threadRead" => read::read(engine, host, parse(command, params)?).await,
+        "mail.markRead" => {
+            let p: MailMarkReadParams = parse(command, params)?;
+            marks::mark(engine, p.into()).await
+        }
+        "mail.markStarred" => {
+            let p: MailMarkStarredParams = parse(command, params)?;
+            marks::mark(engine, p.into()).await
+        }
+        "mail.sync" => sync::sync(engine, host, parse(command, params)?).await,
+        "mail.send" => send::send(engine, host, parse(command, params)?).await,
+        "mail.saveDraft" => drafts::save(engine, host, parse(command, params)?).await,
+        "mail.discardDraft" => drafts::discard(engine, parse(command, params)?).await,
+        "avatar.resolve" => avatar::resolve(engine, parse(command, params)?).await,
         "mail.rules" | "mail.parseRule" | "mail.ruleSource" | "mail.setRules"
         | "mail.ruleMatches" | "mail.runRule" | "mail.ruleStatus" | "mail.stopRule" => {
             rules::dispatch(engine, host, command, params).await
         }
-        "mail.setTags" => labels::set(engine, params).await,
-        "mail.tagList" => tag_list(engine, &serde_json::json!({})),
+        "mail.setTags" => labels::set(engine, parse(command, params)?).await,
+        "mail.tagList" => {
+            parse::<NoParams>(command, params)?;
+            tag_list(engine, &serde_json::json!({}))
+        }
         "mail.replaceTag" => replace_tag(engine, params),
-        "mail.delete" => organize::delete(engine, params).await,
-        "mail.move" => organize::move_to(engine, params).await,
-        "mail.copy" => organize::copy(engine, params).await,
-        "mail.archive" => organize::archive(engine, params).await,
+        "mail.delete" => organize::delete(engine, parse(command, params)?).await,
+        "mail.move" => organize::move_to(engine, parse(command, params)?).await,
+        "mail.copy" => organize::copy(engine, parse(command, params)?).await,
+        "mail.archive" => organize::archive(engine, parse(command, params)?).await,
         command if command.starts_with("scheduled.") => {
             outbox::dispatch(engine, host, command, params).await
         }
         command if command.starts_with("tasks.") => {
             tasks::dispatch(engine, host, command, params).await
         }
-        "app.prefsGet" | "app.prefsSet" => prefs::dispatch(engine, host, command, params).await,
-        "mail.suggestContacts" => contacts::suggest(engine, params),
+        "app.prefsGet" | "app.prefsSet" => prefs::dispatch(engine, host, command, params),
+        "mail.suggestContacts" => contacts::suggest(engine, parse(command, params)?),
         "mail.contactThreads" => contacts::contact_threads(engine, params),
         "contacts.noteGet" | "contacts.noteSet" => {
             contacts::note(engine, host, command, params).await
@@ -293,16 +207,26 @@ pub async fn dispatch(
             feeds::dispatch(engine, command, params).await
         }
         // Between a search's text and the search form's fields.
-        "search.parse" | "search.build" => crate::search_query::handle_request(command, params)
-            .ok_or_else(|| anyhow::anyhow!("bad {command} request")),
+        "search.parse" => {
+            let p: SearchParseParams = parse(command, params)?;
+            Ok(serde_json::to_value(
+                crate::search_query::SearchFields::parse(&p.query),
+            )?)
+        }
+        "search.build" => {
+            let p: SearchBuildParams = parse(command, params)?;
+            Ok(serde_json::to_value(crate::search_query::BuiltSearch {
+                query: p.fields.unwrap_or_default().to_query(),
+            })?)
+        }
         // A Message-ID for a message about to be written, on the account's
         // domain, so a reply can name it before it is sent.
-        "mail.allocateIdentity" => Ok(serde_json::json!({
-            "message_id": crate::mail_model::allocate_message_id(
-                str_param(params, "account_id"),
-                bool_param(params, "draft"),
-            )
-        })),
+        "mail.allocateIdentity" => {
+            let p: MailAllocateIdentityParams = parse(command, params)?;
+            Ok(serde_json::json!({
+                "message_id": crate::mail_model::allocate_message_id(&p.account_id, p.draft)
+            }))
+        }
         other => Err(anyhow::anyhow!("unknown command: {other}")),
     }
 }
@@ -315,36 +239,4 @@ fn str_param<'a>(params: &'a Value, key: &str) -> &'a str {
 /// A boolean parameter, false when absent or not a boolean.
 fn bool_param(params: &Value, key: &str) -> bool {
     params.get(key).and_then(Value::as_bool).unwrap_or(false)
-}
-
-/// A string parameter the command can't do without.
-fn req_str(params: &Value, key: &str) -> anyhow::Result<String> {
-    params
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| anyhow::anyhow!("missing string param: {key}"))
-}
-
-/// A boolean parameter the command can't do without.
-fn req_bool(params: &Value, key: &str) -> anyhow::Result<bool> {
-    params
-        .get(key)
-        .and_then(Value::as_bool)
-        .ok_or_else(|| anyhow::anyhow!("missing bool param: {key}"))
-}
-
-/// A list of strings the command can't do without.
-fn req_str_array(params: &Value, key: &str) -> anyhow::Result<Vec<String>> {
-    params
-        .get(key)
-        .and_then(Value::as_array)
-        .ok_or_else(|| anyhow::anyhow!("missing array param: {key}"))?
-        .iter()
-        .map(|item| {
-            item.as_str()
-                .map(str::to_string)
-                .ok_or_else(|| anyhow::anyhow!("array element is not a string"))
-        })
-        .collect()
 }

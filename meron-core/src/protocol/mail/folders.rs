@@ -17,7 +17,8 @@ pub(crate) fn list_mobile_folders(data_dir: &str, params: &Value) -> Result<Valu
                 folders: folders.iter().map(FolderItem::feed).collect(),
             }));
         }
-        let folders = store::get_folders(&conn, &account_id).map_err(|err| err.to_string())?;
+        let folders =
+            store::get_folders_for_display(&conn, &account_id).map_err(|err| err.to_string())?;
         let live = store::notify_folder_plan(&conn, &account_id)
             .map_err(|err| err.to_string())?
             .live;
@@ -203,7 +204,8 @@ pub(crate) fn mark_mobile_folder_all_read(data_dir: &str, params: &Value) -> Res
         .map(canon_folder)
         .unwrap_or_else(|| "INBOX".to_string());
 
-    if account_id == "unified" {
+    let view = store::view_id(&account_id);
+    if account_id == "unified" || view.is_some() {
         let accounts = with_mobile_db(data_dir, |conn| {
             let accounts = store::list_accounts(&conn).map_err(|err| err.to_string())?;
             Ok(json!(
@@ -231,6 +233,17 @@ pub(crate) fn mark_mobile_folder_all_read(data_dir: &str, params: &Value) -> Res
             .filter_map(|value| value.as_str().map(str::to_string))
             .collect::<Vec<_>>();
         let account_folders = with_mobile_db(data_dir, |conn| {
+            if let Some(view) = view {
+                // Its folders hold mail the search does not list.
+                if !store::view_query(&conn, view)
+                    .map_err(|err| err.to_string())?
+                    .is_empty()
+                {
+                    return Err("A saved search can't be marked read as a whole".to_string());
+                }
+                let folders = store::view_folders(&conn, view).map_err(|err| err.to_string())?;
+                return Ok(json!(folders));
+            }
             let mut resolved = Vec::new();
             for account in accounts {
                 if let Some(account_folder) = store::folder_for_role(&conn, &account, &folder)

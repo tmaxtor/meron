@@ -7,31 +7,39 @@ import { useEffect, useRef } from 'react'
 import { useValue } from '@legendapp/state/react'
 import { boot } from './boot'
 import { invoke } from './lib/bridge'
+import { onMeronServer } from './lib/gateway'
+import { tellProfileNotice } from './lib/profileNotice'
+import { startGatewayPolling, watchGatewayAccounts, watchGatewayMail, watchGatewayPrefs } from './lib/gatewayPoll'
 import { watchCoreMigration } from './states/connectivity'
 import { watchNewerSchema } from './states/newerSchema'
 import { watchStoreInUse } from './states/storeInUse'
-import { watchSyncEvents } from './states/sync'
+import { reloadAccounts, watchSyncEvents } from './states/sync'
 import { installWindowChrome, syncWindowFrame } from './lib/windowChrome'
-import { ui$, showToast } from './states/ui'
+import { clearBulkSelection, ui$, showToast } from './states/ui'
 import { mail$, loadThreads, loadThread, findLocalThread, reloadThreadCards } from './states/mail'
 import { loadFolders, refreshAccountFoldersCache, inboxUnread } from './states/mailFolders'
 import { openMailtoCompose, openThreadTabById, openDraftFromThreadWindow } from './states/compose'
-import { accounts$, unifiedAccounts } from './states/accounts'
+import { accounts$, isLocalAccountId, unifiedAccounts } from './states/accounts'
+import { isMergedAccount, viewIdOf, type CustomView, type CustomViewFolder } from './lib/customViews'
+import { reloadCustomViews, viewFoldersOf } from './states/customViews'
 import type { Account } from './types'
 import { kanban$, openCorrespondentMail } from './states/kanban'
 import { setSyncError, clearSyncErrorFor } from './states/connectivity'
 import {
+  settingSaved,
   settings$,
   applyDocumentLanguage,
   watchSystemAppearance,
   applyThreadWindowSetting,
   setRemoteImageSender,
+  SETTINGS_DB_KEYS,
+  WRITE_SESSION,
 } from './states/settings'
 import { configurationRefresh } from './lib/configurationRefresh'
 import { applyUpdateStatus, loadUpdateStatus, runUpdateCheck } from './states/update'
 import { loadTranslationStatus } from './states/translation'
 import type { UpdateStatus } from './lib/update'
-import { syncFolderAndWait, useFoldersByAccount } from './lib/kanbanData'
+import { folderMatches, syncFolderAndWait, useFoldersByAccount } from './lib/kanbanData'
 import { boardBadgeAccountIds, boardBadgeSyncTargets } from './lib/boardUnread'
 import { setTrayUnread } from './lib/trayUnread'
 import i18n, { resolveI18nLanguageFromWebLocale, t, translationTemplate } from './lib/i18n'
@@ -59,6 +67,10 @@ function badgeAccounts(accounts: Account[], showAccountBadges: boolean, boardBad
 // mailbox/thread loading, and the tray unread badge. Kept out of the component so
 // App stays a layout shell.
 export function useAppEffects() {
+  useEffect(() => {
+    tellProfileNotice()
+  }, [])
+
   useEffect(() => {
     let active = true
     let changed = false
@@ -182,6 +194,7 @@ export function useAppEffects() {
   const language = useValue(settings$.language)
   const showAccountBadges = useValue(settings$.showUnreadAccountBadge)
   const showTaskbarUnreadBadge = useValue(settings$.showTaskbarUnreadBadge)
+  const hasViews = useValue(() => settings$.customViews.get().length > 0)
   const showBoardBadges = useValue(() => settings$.kanbanBoards.get().some((board) => board.showUnreadBadge))
   // Account badges read every account's cached folder counts, board badges only
   // those of the accounts their columns show. Joined so the effects below re-run
@@ -251,8 +264,10 @@ export function useAppEffects() {
   useEffect(() => watchStoreInUse(), [])
   useEffect(() => watchSyncEvents(), [])
 
+  // Settled once startup has applied the accounts it read (or failed).
+  const startup = useRef<Promise<void>>(Promise.resolve())
   useEffect(() => {
-    void boot().catch((error) => {
+    startup.current = boot().catch((error) => {
       const message = error instanceof Error ? error.message : String(error)
       console.error('App startup failed:', error)
       showToast(message, 'error')
@@ -306,18 +321,94 @@ export function useAppEffects() {
     // watch while it is closed, so sync them here to keep its badge current; each
     // mail.synced then refreshes the count. One at a time, like the core's poll,
     // and never over a run still going.
-    if (!showBoardBadges) return
+    if (!showBoardBadges && !hasViews) return
     const timer = window.setInterval(async () => {
       if (boardBadgeSyncRunning.current) return
       boardBadgeSyncRunning.current = true
-      const targets = boardBadgeSyncTargets(settings$.kanbanBoards.peek(), mail$.foldersByAccount.peek(), accounts)
+      // A view's folders are its inbox: mail in them must turn up without the
+      // view, or each folder, being opened. Local ones have no server.
+      const views = settings$.customViews.peek().map((view) => ({
+        showUnreadBadge: true,
+        columns: view.folders.filter(({ accountId }) => !isLocalAccountId(accountId)),
+      }))
+      const targets = boardBadgeSyncTargets(
+        [...settings$.kanbanBoards.peek(), ...views],
+        mail$.foldersByAccount.peek(),
+        accounts,
+      )
       for (const target of targets) {
         await syncFolderAndWait(target.account_id, target.folder).catch(() => {})
       }
       boardBadgeSyncRunning.current = false
     }, BOARD_BADGE_SYNC_INTERVAL_MS)
     return () => window.clearInterval(timer)
-  }, [showBoardBadges, accounts])
+  }, [showBoardBadges, hasViews, accounts])
+
+  // The view on screen was edited, here or on another device: read it afresh.
+  const viewDefinition = useValue(() => {
+    const id = viewIdOf(ui$.selectedAccount.get())
+    const view = id && settings$.customViews.get().find((item) => item.id === id)
+    return view ? JSON.stringify(view) : ''
+  })
+  const viewFolders = useValue(() => JSON.stringify(viewFoldersOf(ui$.selectedAccount.get())))
+  const shownView = useRef({ account: '', definition: '', folders: '' })
+  useEffect(() => {
+    const before = shownView.current
+    shownView.current = { account: selectedAccount, definition: viewDefinition, folders: viewFolders }
+    // Selecting a view loads it already; only a change to it is news.
+    if (!viewDefinition || before.account !== selectedAccount) return
+    // Its folders also change as accounts and their folder lists come and go.
+    const refiled = before.folders !== viewFolders
+    if (before.definition === viewDefinition && !refiled) return
+    const queryOf = (definition: string) => (definition ? ((JSON.parse(definition) as CustomView).query ?? '') : '')
+    // Rows picked from a folder no longer listed, or that a saved search no
+    // longer matches, must not be acted on unseen.
+    if (queryOf(before.definition) !== queryOf(viewDefinition)) {
+      clearBulkSelection()
+      // Nor are the rows on screen its own until the new search answers, nor
+      // the open conversation one it lists.
+      mail$.threadsLoadedKey.set('')
+      if (!kanban$.activeBoardId.peek()) ui$.selectedThread.set('')
+    }
+    if (refiled) {
+      clearBulkSelection()
+      // Nor does the open conversation stay: a filtered list keeps its row.
+      const open = mail$.threads.peek().find((thread) => thread.thread_id === ui$.selectedThread.peek())
+      const holds = (folders: string) =>
+        (JSON.parse(folders) as CustomViewFolder[]).some(
+          ({ accountId, folderId }) => accountId === open?.account_id && folderMatches(folderId, open.folder_id),
+        )
+      if (open && !kanban$.activeBoardId.peek() && holds(before.folders) && !holds(viewFolders)) {
+        ui$.selectedThread.set('')
+      }
+    }
+    // The core reads the view's folders from its store: wait for an edit made here.
+    void settingSaved('customViews')
+      .then(() => {
+        if (ui$.selectedAccount.peek() !== selectedAccount) return
+        return Promise.all([loadFolders(selectedAccount, false), loadThreads()])
+      })
+      .catch(console.error)
+  }, [selectedAccount, viewDefinition, viewFolders])
+
+  // The view selected can be deleted, here or on another device. Only the mail
+  // view moves: an open board or calendar stays.
+  const viewGone = useValue(() => {
+    const id = viewIdOf(ui$.selectedAccount.get())
+    return id !== '' && !settings$.customViews.get().some((view) => view.id === id)
+  })
+  useEffect(() => {
+    if (viewGone) ui$.selectedAccount.set('unified')
+  }, [viewGone])
+
+  // The core refiles a removed account's folders in the views (park_view_account).
+  const knownAccounts = useRef<string[]>([])
+  useEffect(() => {
+    const ids = accounts.map((account) => account.id)
+    const removed = knownAccounts.current.some((id) => !ids.includes(id))
+    knownAccounts.current = ids
+    if (removed) void reloadCustomViews().catch(console.error)
+  }, [accounts])
 
   useEffect(() => {
     // Folders created outside Meron (webmail, another client) only reach the store
@@ -343,6 +434,60 @@ export function useAppEffects() {
       void invoke('mail.sync', { account_id: account.id }).catch(() => {})
     }
   }, [accounts])
+
+  const hasAccounts = accounts.length > 0
+  useEffect(() => {
+    if (!onMeronServer() || !hasAccounts) return
+    // The accounts as they are at each sync: editing one restarts nothing.
+    const stopPolling = startGatewayPolling(() => {
+      for (const account of accounts$.peek()) {
+        if (account.paused) continue
+        void invoke('mail.sync', { account_id: account.id }).catch(() => {})
+      }
+    })
+    const eventsOn = (window as any).runtime?.EventsOn
+    const stopWatching = eventsOn
+      ? watchGatewayMail(eventsOn, (accountId) => {
+          const account = accounts$.peek().find((a) => a.id === accountId)
+          if (!account || account.paused) return
+          void invoke('mail.sync', { account_id: accountId }).catch(() => {})
+        })
+      : () => {}
+    return () => {
+      stopPolling()
+      stopWatching()
+    }
+  }, [hasAccounts])
+
+  // Mailboxes added, reconnected or removed on the server, from any device:
+  // watched with none yet too, as the first may come from another. Read
+  // once startup has applied its own read, which would otherwise land over a
+  // newer one (the stream opening as the page starts asks for one).
+  useEffect(() => {
+    if (!onMeronServer()) return
+    const eventsOn = (window as any).runtime?.EventsOn
+    if (!eventsOn) return
+    const stopAccounts = watchGatewayAccounts(eventsOn, (accountIds) => {
+      void startup.current.then(() => reloadAccounts(accountIds))
+    })
+    // Settings written on another device, read as this app's other windows
+    // read theirs: only the app's settings, not where each page is.
+    const refresh = configurationRefresh()
+    const stopPrefs = watchGatewayPrefs(
+      eventsOn,
+      (keys) => {
+        const settings = keys ? keys.filter((key) => SETTINGS_DB_KEYS.includes(key)) : SETTINGS_DB_KEYS
+        if (!settings.length) return
+        void startup.current.then(() => refresh.refresh({ keys: settings })).catch(() => {})
+      },
+      WRITE_SESSION,
+    )
+    return () => {
+      stopAccounts()
+      stopPrefs()
+      refresh.dispose()
+    }
+  }, [])
 
   useEffect(() => {
     const timers: number[] = []
@@ -544,7 +689,7 @@ export function useAppEffects() {
         // the real count. Done before the selection early-return below.
         if (detail?.account) void refreshAccountFoldersCache(detail.account, false)
         refreshOpenThread(detail?.account)
-        if (detail?.account && selectedAccount !== 'unified' && detail.account !== selectedAccount) return
+        if (detail?.account && !isMergedAccount(selectedAccount) && detail.account !== selectedAccount) return
         const folder = detail?.folderName || (detail?.folder ?? 'inbox')
         const count = detail?.count ?? 1
         showToast(`New mail in ${folder} (+${count})`)
@@ -560,12 +705,12 @@ export function useAppEffects() {
       // sync for background accounts (e.g. ones only shown as a Kanban column).
       if (detail?.account) void refreshAccountFoldersCache(detail.account, false)
       if (detail?.folders) {
-        if (!detail.account || selectedAccount === 'unified' || detail.account === selectedAccount) {
+        if (!detail.account || isMergedAccount(selectedAccount) || detail.account === selectedAccount) {
           void loadFolders(selectedAccount, false)
         }
       }
       refreshOpenThread(detail?.account)
-      if (detail?.account && selectedAccount !== 'unified' && detail.account !== selectedAccount) return
+      if (detail?.account && !isMergedAccount(selectedAccount) && detail.account !== selectedAccount) return
       void refreshCurrentMailbox().catch(console.error)
     })
 
@@ -576,7 +721,7 @@ export function useAppEffects() {
     // changes no unread count.
     const offSentCopy = eventsOn('mail.sentCopyCached', (detail: { account?: string }) => {
       refreshOpenThread(detail?.account)
-      if (detail?.account && selectedAccount !== 'unified' && detail.account !== selectedAccount) return
+      if (detail?.account && !isMergedAccount(selectedAccount) && detail.account !== selectedAccount) return
       void refreshCurrentMailbox().catch(console.error)
     })
 

@@ -23,6 +23,7 @@ import jp.nonbili.meron.ui.GoogleDeviceAccount
 import jp.nonbili.meron.ui.GoogleDeviceAccountResult
 import jp.nonbili.meron.ui.ManagedTokenRefresh
 import jp.nonbili.meron.ui.MobileHost
+import jp.nonbili.meron.ui.OAuthRedirectListening
 import jp.nonbili.meron.ui.PickedFile
 import jp.nonbili.meron.ui.PlatformServices
 import kotlinx.coroutines.CoroutineScope
@@ -153,6 +154,8 @@ class AndroidPlatformServices(
             onFailure(it.message.orEmpty())
         }
     }
+
+    override fun listenForOAuthRedirect(onRedirect: (String) -> Unit): OAuthRedirectListening? = OAuthRedirectListener.listen(onRedirect)
 
     override fun copyText(
         label: String,
@@ -343,6 +346,8 @@ internal fun describeCoreLoadFailure(context: Context): String {
 
 class AndroidMobileHost(
     private val activity: ComponentActivity,
+    /** The open profile, whose mail the app's own events are. */
+    private val profileId: String = jp.nonbili.meron.ui.LOCAL_PROFILE_ID,
 ) : MobileHost {
     private companion object {
         const val GOOGLE_AUTH_LOG_TAG = "Meron.GoogleAuth"
@@ -486,7 +491,7 @@ class AndroidMobileHost(
     }
 
     override fun notifyNewMail(detailJson: String) {
-        AndroidNotificationService.notifyNewMail(activity, JSONObject(detailJson))
+        AndroidNotificationService.notifyNewMail(activity, JSONObject(detailJson), profileId)
     }
 
     override fun connectGoogleDeviceAccount(onResult: (GoogleDeviceAccountResult) -> Unit) {

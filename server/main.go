@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 	"time"
 )
@@ -19,21 +18,69 @@ import (
 const sessionIdle = 12 * time.Hour
 
 func main() {
+	if len(os.Args) > 1 {
+		if err := command(os.Args[1:], os.Getenv, os.Stdin, os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	cfg, err := configFromEnv(os.Getenv)
 	if err != nil {
 		log.Fatal(err)
 	}
-	keys, err := loadKeys(filepath.Join(cfg.Data, "master.key"))
+	// Held while the gateway runs: the administrator's commands that change
+	// what it holds in memory (passwd, deluser) refuse to run beside it.
+	unlock, err := lockData(cfg.Data, false)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer unlock()
+	if warning := plainHTTPWarning(cfg); warning != "" {
+		log.Print(warning)
+	}
+	keys, err := loadKeys(cfg.MasterKey)
 	if err != nil {
 		log.Fatalf("master key: %v", err)
 	}
-	sessions := newSessions(sessionIdle)
+	cache, err := prepareCache(cfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer removeCache(cfg, cache)
+	cfg.Cache = cache
+	if _, err := privatePaths(cfg); err != nil {
+		removeCache(cfg, cache)
+		log.Fatal(err)
+	}
+	maxOutgoing = cfg.MediaCap
+	users := newUsers(cfg.Data, keys)
+	sessions := newSessions(sessionIdle, newSessionStore(cfg.Data, keys), func(email, user string) (*User, error) {
+		return users.find(cfg, email, user)
+	})
+	sessions.credentials = func(user, password string) Credentials { return users.credentials(user, password) }
+	devices := newSessions(deviceIdle, newDeviceStore(cfg.Data, keys), sessions.lookup)
+	devices.maxLife = maxDeviceLife
+	devices.credentials = sessions.credentials
+	devices.sweep()
 	events := newHub()
 	pool := newPool(cfg, keys, events)
+	pool.accounts = users.accountsOf
+	gateway := newServer(cfg, sessions, users, pool, events)
+	gateway.devices = devices
+	gateway.watchers.accounts = users.accountsOf
+	if err := gateway.enableBackground(keys); err != nil {
+		log.Fatal(err)
+	}
+	// Once the pushes are loaded: the browsers registered for them stay
+	// signed in however long unused.
+	sessions.sweep()
 	server := &http.Server{
 		Addr:              cfg.Listen,
-		Handler:           newServer(cfg, sessions, pool, events).routes(),
+		Handler:           gateway.routes(),
 		ReadHeaderTimeout: 10 * time.Second,
+		// Served to clients directly, without a proxy closing idle
+		// connections, a connection left idle is closed.
+		IdleTimeout: 2 * time.Minute,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -47,6 +94,11 @@ func main() {
 				return
 			case <-ticker.C:
 				sessions.sweep()
+				devices.sweep()
+				gateway.prunePushes()
+				sweepCache(cfg.Cache, func(user string) bool {
+					return sessions.active(user) || devices.active(user) || pool.running(user)
+				})
 			}
 		}
 	}()
@@ -59,10 +111,17 @@ func main() {
 		shutdown, cancel := context.WithTimeout(context.Background(), 70*time.Second)
 		defer cancel()
 		_ = server.Shutdown(shutdown)
+		gateway.watchers.stop()
 		pool.Close(shutdown)
 	}()
-	log.Printf("meron-server listening on %s", cfg.Listen)
-	if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+	serve := server.ListenAndServe
+	if cfg.TLSCert != "" {
+		serve = func() error { return server.ListenAndServeTLS(cfg.TLSCert, cfg.TLSKey) }
+		log.Printf("meron-server listening on %s (HTTPS)", cfg.Listen)
+	} else {
+		log.Printf("meron-server listening on %s", cfg.Listen)
+	}
+	if err := serve(); !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
 	<-done

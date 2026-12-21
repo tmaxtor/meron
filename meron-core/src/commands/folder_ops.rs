@@ -11,7 +11,10 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 use super::folders::Folder;
-use super::{BeforeWrite, CommandHost, str_param};
+use super::{
+    BeforeWrite, CommandHost, MailFolderCreateParams, MailFolderParams, MailFolderRenameParams,
+    MailFolderSetNotifyParams, MailStarredItemsParams,
+};
 use crate::engine::{Engine, canon_folder};
 use crate::mail_model::{self, FolderItem};
 use crate::store::{self, LOCAL_ACCOUNT_ID};
@@ -23,12 +26,11 @@ pub(super) async fn dispatch(
     command: &str,
     params: &Value,
 ) -> anyhow::Result<Value> {
-    let account = str_param(params, "account_id");
-    let folder = str_param(params, "folder_id");
-    let feeds = account.starts_with("rss-");
+    let feeds = |account: &str| account.starts_with("rss-");
     match command {
         "mail.folderCreate" => {
-            let name = str_param(params, "name");
+            let p: MailFolderCreateParams = super::parse(command, params)?;
+            let (account, name) = (p.account_id.as_str(), p.name.as_str());
             require_account(account)?;
             if name.trim().is_empty() {
                 anyhow::bail!("Folder name is required");
@@ -36,33 +38,33 @@ pub(super) async fn dispatch(
             let created =
                 create_folder(engine, &json!({ "account": account, "name": name })).await?;
             // A feed folder comes back in the frontend's shape already.
-            Ok(if feeds {
+            Ok(if feeds(account) {
                 created
             } else {
                 shaped(account, &created)
             })
         }
         "mail.folderSetNotify" => {
+            let p: MailFolderSetNotifyParams = super::parse(command, params)?;
+            let (account, folder) = (p.account_id.as_str(), p.folder_id.as_str());
             require_account(account)?;
             require_folder(folder)?;
-            if feeds {
+            if feeds(account) {
                 anyhow::bail!("RSS accounts do not support folders");
             }
             if account == "unified" {
                 anyhow::bail!("Pick a single account to change folder notifications");
             }
-            let enabled = params
-                .get("enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
             let set = set_folder_notify(
                 engine,
                 host,
-                &json!({ "account": account, "folder": folder, "enabled": enabled }),
+                &json!({ "account": account, "folder": folder, "enabled": p.enabled }),
             )?;
             Ok(shaped(account, &set))
         }
         "mail.folderDelete" => {
+            let p: MailFolderParams = super::parse(command, params)?;
+            let (account, folder) = (p.account_id.as_str(), p.folder_id.as_str());
             require_account(account)?;
             require_folder(folder)?;
             if account == "unified" {
@@ -74,7 +76,7 @@ pub(super) async fn dispatch(
                 &json!({ "account": account, "folder": folder }),
             )
             .await?;
-            if feeds {
+            if feeds(account) {
                 return Ok(deleted);
             }
             let mut out = json!({ "ok": true, "folder": folder });
@@ -87,7 +89,9 @@ pub(super) async fn dispatch(
             Ok(out)
         }
         "mail.folderRename" => {
-            let name = str_param(params, "name");
+            let p: MailFolderRenameParams = super::parse(command, params)?;
+            let (account, folder, name) =
+                (p.account_id.as_str(), p.folder_id.as_str(), p.name.as_str());
             require_account(account)?;
             require_folder(folder)?;
             if name.trim().is_empty() {
@@ -102,7 +106,7 @@ pub(super) async fn dispatch(
                 &json!({ "account": account, "folder": folder, "name": name }),
             )
             .await?;
-            if feeds {
+            if feeds(account) {
                 return Ok(renamed);
             }
             let mut out = json!({ "ok": true, "folder": folder });
@@ -113,21 +117,30 @@ pub(super) async fn dispatch(
             Ok(out)
         }
         "mail.emptyFolder" => {
+            let p: MailFolderParams = super::parse(command, params)?;
+            let (account, folder) = (p.account_id.as_str(), p.folder_id.as_str());
             // Feed accounts and the unified view have no folder to empty.
-            if account.is_empty() || folder.is_empty() || feeds || account == "unified" {
+            if account.is_empty() || folder.is_empty() || feeds(account) || account == "unified" {
                 return Ok(json!({ "ok": true }));
             }
             empty_folder(engine, &json!({ "account": account, "folder": folder })).await
         }
         "mail.markAllRead" => {
-            let folder = if folder.is_empty() { "inbox" } else { folder };
+            let p: MailFolderParams = super::parse(command, params)?;
+            let account = p.account_id.as_str();
+            let folder = if p.folder_id.is_empty() {
+                "inbox"
+            } else {
+                &p.folder_id
+            };
             if account.is_empty() {
                 Ok(json!({ "ok": true }))
-            } else if feeds {
+            } else if feeds(account) {
                 // A feed account has one Inbox: every item is in it.
                 mark_feeds_read(engine, &json!({ "account": account }))
-            } else if account == "unified" {
-                mark_all_read_unified(engine, &json!({ "folder": folder })).await
+            } else if account == "unified" || store::view_id(account).is_some() {
+                let request = json!({ "account": account, "folder": folder });
+                mark_all_read_unified(engine, &request).await
             } else {
                 mark_all_read(engine, &json!({ "account": account, "folder": folder })).await
             }
@@ -299,7 +312,7 @@ pub fn set_folder_notify(
         if !store::set_folder_notify(&db, &account, &folder, enabled)? {
             anyhow::bail!("Folder not found: {folder}");
         }
-        store::get_folders(&db, &account)?
+        store::get_folders_for_display(&db, &account)?
     };
     host.folder_notify_changed(&account, &folder, enabled);
     Ok(json!({ "ok": true, "folders": folders }))
@@ -324,12 +337,16 @@ pub async fn delete_folder(
         for target in &removed {
             parse::remove_folder_media(&media_root, LOCAL_ACCOUNT_ID, target);
         }
+        let folders = store::get_folders_for_display(&db, LOCAL_ACCOUNT_ID)?;
+        // Views live in the main store, not the archive.
+        drop(db);
+        store::forget_view_folders(&engine.db.lock().unwrap(), LOCAL_ACCOUNT_ID, &removed)?;
         return Ok(json!({
             "ok": true,
             "folder": folder,
             "removed": removed,
             "deleted": deleted,
-            "folders": store::get_folders(&db, LOCAL_ACCOUNT_ID)?,
+            "folders": folders,
         }));
     }
     // A feed folder goes by leaving its feeds in no folder.
@@ -394,7 +411,8 @@ pub async fn delete_server_folder(
         for target in &removed {
             deleted += store::delete_folder(&db, &account, target)?;
         }
-        (deleted, store::get_folders(&db, &account)?)
+        store::forget_view_folders(&db, &account, &removed)?;
+        (deleted, store::get_folders_for_display(&db, &account)?)
     };
     // Nothing is left to watch in them.
     host.folders_gone(&account, &removed);
@@ -431,11 +449,14 @@ pub async fn rename_folder(
             &req_str(p, "name")?,
             &engine.host.media_root(),
         )?;
+        let folders = store::get_folders_for_display(&db, LOCAL_ACCOUNT_ID)?;
+        drop(db);
+        store::rename_view_folders(&engine.db.lock().unwrap(), LOCAL_ACCOUNT_ID, &renamed)?;
         return Ok(json!({
             "ok": true,
             "folder": folder,
             "renamed": renamed,
-            "folders": store::get_folders(&db, LOCAL_ACCOUNT_ID)?,
+            "folders": folders,
         }));
     }
     // A feed folder is renamed by moving its feeds to the new name.
@@ -474,7 +495,7 @@ pub async fn rename_server_folder(
                 "ok": true,
                 "folder": folder,
                 "renamed": [],
-                "folders": store::get_folders(&db, &account)?,
+                "folders": store::get_folders_for_display(&db, &account)?,
             }));
         }
         let delimiter = store::get_folders(&db, &account)?
@@ -506,7 +527,7 @@ pub async fn rename_server_folder(
     let folders = {
         let db = engine.db.lock().unwrap();
         store::rename_folder(&db, &account, &pairs)?;
-        store::get_folders(&db, &account)?
+        store::get_folders_for_display(&db, &account)?
     };
     // The old names are gone: nothing is left to watch under them.
     let gone: Vec<String> = pairs.iter().map(|(from, _)| from.clone()).collect();
@@ -646,10 +667,19 @@ pub async fn mark_server_folder_read(
 
 /// [`mark_all_read`] in the folder of role `folder` (`inbox` when none) of
 /// every mail account in the unified view: `{ ok, updated, failures }`, an
-/// account that failed listed in `failures` while the rest go on.
+/// account that failed listed in `failures` while the rest go on. When
+/// `account` addresses a custom view, its folders are marked instead.
 pub async fn mark_all_read_unified(engine: &Arc<Engine>, p: &Value) -> anyhow::Result<Value> {
     let role = req_str(p, "folder").unwrap_or_else(|_| "inbox".to_string());
-    let account_folders = {
+    let view = p.get("account").and_then(Value::as_str);
+    let account_folders = if let Some(view) = view.and_then(store::view_id) {
+        let db = engine.db.lock().unwrap();
+        // Its folders hold mail the search does not list.
+        if !store::view_query(&db, view)?.is_empty() {
+            anyhow::bail!("A saved search can't be marked read as a whole");
+        }
+        store::view_folders(&db, view)?
+    } else {
         let db = engine.db.lock().unwrap();
         store::list_accounts(&db)?
             .into_iter()
@@ -718,10 +748,8 @@ pub fn mark_feeds_read(engine: &Arc<Engine>, p: &Value) -> anyhow::Result<Value>
 /// `attachments`, a page of `limit` (200) from `before_cursor`.
 pub fn starred_items(engine: &Arc<Engine>, p: &Value) -> anyhow::Result<Value> {
     const MAX: u32 = 2_000;
-    let limit = p
-        .get("limit")
-        .and_then(Value::as_u64)
-        .map_or(200, |limit| limit as u32);
+    let p: MailStarredItemsParams = super::parse("mail.starredItems", p)?;
+    let limit = p.limit.unwrap_or(200);
     // Before taking the store lock: opening the local folders reads it.
     let local = local_starred_cards(engine, MAX);
     let db = engine.db.lock().unwrap();
@@ -730,13 +758,11 @@ pub fn starred_items(engine: &Arc<Engine>, p: &Value) -> anyhow::Result<Value> {
     let feeds = rss::starred_items(&db, i64::from(MAX))?;
     Ok(json!(mail_model::starred_page(
         mail_model::starred_items(cards, feeds),
-        p.get("query").and_then(Value::as_str).unwrap_or_default(),
-        p.get("filter").and_then(Value::as_str).unwrap_or("all"),
-        p.get("attachments")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        &p.query,
+        p.filter.as_deref().unwrap_or("all"),
+        p.attachments,
         limit as usize,
-        p.get("before_cursor").and_then(Value::as_str),
+        p.before_cursor.as_deref(),
     )))
 }
 
@@ -751,7 +777,7 @@ fn local_starred_cards(engine: &Arc<Engine>, max: u32) -> Vec<mail_model::Thread
         .local_archive(engine)
         .and_then(|archive| mail_model::starred_thread_cards(&archive.db.lock().unwrap(), max));
     cards.unwrap_or_else(|err| {
-        eprintln!("meron-core: local starred threads: {err:#}");
+        crate::elog!("meron-core: local starred threads: {err:#}");
         Vec::new()
     })
 }

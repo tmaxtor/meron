@@ -35,18 +35,17 @@ pub(crate) async fn new_messages_detail(
         .take(mail_model::NEW_MESSAGES_DETAIL_MAX)
         .map(|header| header.uid)
         .collect();
-    // Previews read the bodies, so fetch them first, unless this engine keeps
-    // headers only (a worker): then the event carries what is cached.
-    if engine
-        .prefetch_bodies
-        .load(std::sync::atomic::Ordering::Relaxed)
-    {
-        let fetch = fetch_bodies_for_uids(engine, account, folder, &uids, parse::media_root());
-        match tokio::time::timeout(NOTIFY_PREVIEW_TIMEOUT, fetch).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => eprintln!("meron-core: notification bodies for {account}: {err:#}"),
-            Err(_) => eprintln!("meron-core: notification bodies for {account}: timed out"),
+    // Previews read the bodies, so fetch them first. An engine that keeps
+    // headers only (a server's worker) fetches these few too: the detail is
+    // what a server pushes to the user's phone, and the bodies stay as an
+    // opened message's do.
+    let fetch = fetch_bodies_for_uids(engine, account, folder, &uids, parse::media_root());
+    match tokio::time::timeout(NOTIFY_PREVIEW_TIMEOUT, fetch).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            meron_core::elog!("meron-core: notification bodies for {account}: {err:#}")
         }
+        Err(_) => meron_core::elog!("meron-core: notification bodies for {account}: timed out"),
     }
     let account_name = account_label(engine, account);
     let muted = engine.is_muted(account);
@@ -166,7 +165,7 @@ pub(crate) async fn poll_notify_folders(engine: Arc<Engine>, out: Writer) {
                     continue;
                 }
                 if let Err(err) = sync_and_notify(&engine, &out, &account, &folder).await {
-                    eprintln!("meron-core: poll {account}/{folder}: {err:#}");
+                    meron_core::elog!("meron-core: poll {account}/{folder}: {err:#}");
                 }
             }
         }

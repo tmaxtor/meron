@@ -33,11 +33,14 @@ import { useNarrowWindow } from '../../lib/useNarrowWindow'
 import { toggleTasksPanel } from '../../states/tasks'
 import { openSettingsAt, ui$ } from '../../states/ui'
 import { QuickSettingsMenu } from './QuickSettingsMenu'
+import { ProfileSwitcher } from './ProfileSwitcher'
 import { SortableBoard, SortableAccount, railIndicator, railTileShape } from './SortableRailItems'
 import { UnreadCountBadge } from './UnreadCountBadge'
 import { RailContextMenu, RailMenuItem } from './RailContextMenu'
 import { AccountContextMenu } from './AccountContextMenu'
 import { BoardContextMenu } from './BoardContextMenu'
+import { CustomViewDialog } from './CustomViewDialog'
+import { CustomViewRail } from './CustomViewRail'
 import { BoardDialog, type BoardDialogState } from './BoardDialog'
 import { useTitleBar } from '../titlebar/TitleBar'
 import { ScheduledMailButton } from '../scheduled/ScheduledMail'
@@ -104,6 +107,8 @@ export function SideNav() {
   )
   const hiddenSideNavAccountIds = new Set(hiddenSideNavAccounts)
   const sideNavAccounts = accounts.filter((account) => !hiddenSideNavAccountIds.has(account.id))
+  const viewCount = useValue(() => settings$.customViews.get().length)
+  const [addingView, setAddingView] = useState(false)
   const hasBoards = boards.length > 0
   const hasAccounts = sideNavAccounts.length > 0
   const railShortcut = (index: number) => {
@@ -181,6 +186,7 @@ export function SideNav() {
 
   return (
     <aside
+      data-tooltip-side="right"
       className={`flex w-[3.75rem] shrink-0 flex-col items-center bg-sidenav px-0 pb-4 max-[768px]:hidden select-none ${titleBar ? 'pt-[calc(5px+var(--me-frame-border-width))]' : 'pt-[10px]'}`}
       onContextMenu={(event) => {
         if (event.defaultPrevented) return
@@ -236,7 +242,18 @@ export function SideNav() {
           </div>
         )}
 
-        {showUnifiedInbox && (hasBoards || hasAccounts) && <div className={`my-[9px] ${railDivider}`} />}
+        {showUnifiedInbox && (viewCount > 0 || hasBoards || hasAccounts) && (
+          <div className={`my-[9px] ${railDivider}`} />
+        )}
+
+        {viewCount > 0 && (
+          <CustomViewRail
+            activeAccount={mainViewOpen || activeBoardId ? '' : selectedAccount}
+            shortcut={(index) => railShortcut(Number(showUnifiedInbox) + index)}
+          />
+        )}
+
+        {viewCount > 0 && (hasBoards || hasAccounts) && <div className={`my-[9px] ${railDivider}`} />}
 
         {/* Kanban Boards */}
         {hasBoards && (
@@ -252,7 +269,7 @@ export function SideNav() {
                   <SortableBoard
                     key={board.id}
                     board={board}
-                    shortcut={railShortcut(Number(showUnifiedInbox) + index)}
+                    shortcut={railShortcut(Number(showUnifiedInbox) + viewCount + index)}
                     active={!mainViewOpen && board.id === activeBoardId}
                     onSelect={() => selectKanbanBoard(board.id)}
                     onContextMenu={(e) => {
@@ -283,7 +300,7 @@ export function SideNav() {
                   <SortableAccount
                     key={account.id}
                     account={account}
-                    shortcut={railShortcut(Number(showUnifiedInbox) + boards.length + index)}
+                    shortcut={railShortcut(Number(showUnifiedInbox) + viewCount + boards.length + index)}
                     active={!mainViewOpen && !activeBoardId && account.id === selectedAccount}
                     onSelect={() => selectAccount(account.id)}
                     onContextMenu={(e) => {
@@ -401,10 +418,19 @@ export function SideNav() {
         </div>
       )}
 
+      {/* The open profile, at the foot of the rail whichever title bar holds
+        the utilities: a click from switching (Android's drawer title). */}
+      <ProfileSwitcher
+        // Set apart from the rail's tiles above it, as its groups are.
+        dividerClassName={`${utilities ? 'mt-3' : 'mt-[9px]'} mb-[9px] ${railDivider}`}
+        className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-sidenav-ink/10 text-sidenav-ink/60 transition-colors hover:bg-sidenav-ink/20 hover:text-sidenav-ink cursor-pointer`}
+      />
+
       {/* Bottom "more" menu: view switcher + theme settings */}
       {moreMenu && (
         <QuickSettingsMenu
           anchor={{ x: moreMenu.x, y: moreMenu.y, placement: 'up' }}
+          onAddView={hasSendableAccount ? () => setAddingView(true) : undefined}
           onAddKanbanBoard={() => setBoardDialog({ mode: 'create', name: t('kanban.board.defaultName') })}
           onClose={() => setMoreMenu(null)}
         />
@@ -466,6 +492,8 @@ export function SideNav() {
       {boardMenu && menuBoard && (
         <BoardContextMenu board={menuBoard} x={boardMenu.x} y={boardMenu.y} onClose={() => setBoardMenu(null)} />
       )}
+
+      {addingView && <CustomViewDialog onClose={() => setAddingView(false)} />}
 
       {boardDialog && (
         <BoardDialog state={boardDialog} onChange={setBoardDialog} onClose={() => setBoardDialog(null)} />

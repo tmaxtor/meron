@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -63,6 +64,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
+import androidx.compose.material.icons.filled.TableRows
 import androidx.compose.material.icons.filled.ViewKanban
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -139,6 +141,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import jp.nonbili.meron.shared.AccountAliasParams
@@ -234,6 +237,36 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
+/** The "Smart folders" heading and the smart folders under it; nothing while there are none. */
+private fun LazyListScope.customViewRows(
+    views: List<CustomView>,
+    folders: List<FolderSummary>,
+    selectedAccountId: String,
+    showUnreadBadges: Boolean,
+    chat: ChatColors,
+    onSelect: (CustomView) -> Unit,
+) {
+    if (views.isEmpty()) return
+    item { DrawerLabel(tr("drawer.views"), chat) }
+    items(views, key = { viewAccountId(it.id) }) { view ->
+        val unread = viewUnread(view, folders)
+        SidebarRow(
+            selected = selectedAccountId == viewAccountId(view.id),
+            chat = chat,
+            onClick = { onSelect(view) },
+            leading = {
+                Icon(
+                    if (view.isSavedSearch) Icons.Filled.Search else Icons.Filled.TableRows,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp),
+                )
+            },
+            title = view.name,
+            trailing = if (showUnreadBadges) unread.takeIf { it > 0 }?.toString() else null,
+        )
+    }
+}
+
 @Composable
 internal fun MailDrawer(
     accounts: List<AccountSummary>,
@@ -242,12 +275,16 @@ internal fun MailDrawer(
     currentScreen: Screen,
     showUnreadBadges: Boolean,
     showUnifiedInboxNav: Boolean,
+    customViews: List<CustomView>,
     kanbanBoards: List<KanbanBoardSpec>,
     activeKanbanBoardId: String,
     tasksEnabled: Boolean,
     calendarEnabled: Boolean,
     onSelectUnified: () -> Unit,
     onSelectAccount: (AccountSummary) -> Unit,
+    onSelectCustomView: (CustomView) -> Unit,
+    onAddCustomView: () -> Unit,
+    onAddKanbanBoard: () -> Unit,
     onSelectKanbanBoard: (KanbanBoardSpec) -> Unit,
     onSelectTasks: () -> Unit,
     onSelectCalendar: () -> Unit,
@@ -274,15 +311,7 @@ internal fun MailDrawer(
                 state = listState,
                 contentPadding = PaddingValues(vertical = 16.dp),
             ) {
-                item {
-                    Text(
-                        "Meron",
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = chat.onSidebar,
-                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
-                    )
-                }
+                item { DrawerProfileTitle(chat) }
                 if (accounts.isNotEmpty()) {
                     item { DrawerLabel(tr("drawer.inboxes"), chat) }
                     if (showUnifiedInboxNav) {
@@ -333,9 +362,17 @@ internal fun MailDrawer(
                                 },
                         )
                     }
+                    item { DrawerAddRow(chat, onAddAccount, onAddCustomView, onAddKanbanBoard) }
                 }
                 if (accounts.isNotEmpty()) {
-                    item { DrawerLabel(tr("drawer.views"), chat) }
+                    customViewRows(
+                        views = customViews,
+                        folders = folders,
+                        selectedAccountId = selectedAccountId.takeIf { currentScreen == Screen.Mail }.orEmpty(),
+                        showUnreadBadges = showUnreadBadges,
+                        chat = chat,
+                        onSelect = onSelectCustomView,
+                    )
                 }
                 if (accounts.isNotEmpty() && kanbanBoards.isNotEmpty()) {
                     items(kanbanBoards, key = { it.id }) { board ->
@@ -413,15 +450,18 @@ internal fun MailDrawer(
                         color = chat.onSidebarMuted.copy(alpha = 0.25f),
                     )
                 }
-                item {
-                    SidebarRow(
-                        selected = false,
-                        chat = chat,
-                        onClick = onAddAccount,
-                        leading = { Icon(Icons.Filled.PersonAdd, contentDescription = null, modifier = Modifier.size(20.dp)) },
-                        title = tr("accounts.actions.addAccount"),
-                        trailing = null,
-                    )
+                // With accounts, adding one is in the Add row under them.
+                if (accounts.isEmpty()) {
+                    item {
+                        SidebarRow(
+                            selected = false,
+                            chat = chat,
+                            onClick = onAddAccount,
+                            leading = { Icon(Icons.Filled.PersonAdd, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                            title = tr("accounts.actions.addAccount"),
+                            trailing = null,
+                        )
+                    }
                 }
                 item {
                     SidebarRow(
@@ -444,6 +484,60 @@ internal fun MailDrawer(
                     )
                 }
             }
+        }
+    }
+}
+
+/**
+ * The Add row under the accounts: one place for adding an account, a smart folder or a Kanban board. Smart folders
+ * and boards are optional, so the drawer shows no section for them until one exists.
+ */
+@Composable
+private fun DrawerAddRow(
+    chat: ChatColors,
+    onAddAccount: () -> Unit,
+    onAddCustomView: () -> Unit,
+    onAddKanbanBoard: () -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        SidebarRow(
+            selected = false,
+            chat = chat,
+            onClick = { open = true },
+            leading = { Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(20.dp)) },
+            title = tr("common.add"),
+            trailing = null,
+        )
+        MeronDropdownMenu(
+            expanded = open,
+            onDismissRequest = { open = false },
+            offset = DpOffset(24.dp, 0.dp),
+        ) {
+            DropdownMenuItem(
+                text = { Text(tr("accounts.actions.addAccount")) },
+                leadingIcon = { Icon(Icons.Filled.PersonAdd, contentDescription = null) },
+                onClick = {
+                    open = false
+                    onAddAccount()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(tr("views.add")) },
+                leadingIcon = { Icon(Icons.Filled.TableRows, contentDescription = null) },
+                onClick = {
+                    open = false
+                    onAddCustomView()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(tr("kanban.actions.addBoard")) },
+                leadingIcon = { Icon(Icons.Filled.ViewKanban, contentDescription = null) },
+                onClick = {
+                    open = false
+                    onAddKanbanBoard()
+                },
+            )
         }
     }
 }
@@ -591,14 +685,28 @@ internal fun SidebarRow(
 internal fun DrawerLabel(
     text: String,
     chat: ChatColors,
+    action: (@Composable () -> Unit)? = null,
 ) {
-    Text(
-        text.uppercase(),
-        style = MaterialTheme.typography.labelSmall,
-        fontWeight = FontWeight.Bold,
-        color = chat.onSidebarMuted,
-        modifier = Modifier.padding(start = 24.dp, top = 14.dp, bottom = 6.dp),
-    )
+    val label: @Composable (Modifier) -> Unit = { modifier ->
+        Text(
+            text.uppercase(),
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Bold,
+            color = chat.onSidebarMuted,
+            modifier = modifier,
+        )
+    }
+    if (action == null) {
+        label(Modifier.padding(start = 24.dp, top = 14.dp, bottom = 6.dp))
+        return
+    }
+    Row(
+        Modifier.fillMaxWidth().padding(start = 24.dp, end = 22.dp, top = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        label(Modifier.weight(1f))
+        action()
+    }
 }
 
 @Composable

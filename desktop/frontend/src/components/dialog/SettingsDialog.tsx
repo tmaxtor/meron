@@ -1,9 +1,11 @@
-import { useEffect, useRef, type ReactNode, type RefObject } from 'react'
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { useTranslation } from '../../lib/i18n'
 import { Dialog } from './Dialog'
 import type { LucideIcon } from 'lucide-react'
 import {
   CalendarDays,
+  ChevronRight,
+  Wrench,
   X,
   SlidersHorizontal,
   Plus,
@@ -13,13 +15,14 @@ import {
   BellOff,
   MessagesSquare,
   ListFilter,
+  Network,
   RefreshCw,
   Server,
   SquarePen,
 } from 'lucide-react'
 import { useValue } from '@legendapp/state/react'
 import { ui$, type SetupMode } from '../../states/ui'
-import { accounts$, accountsLocked, addLocalAccount, isLocalAccountId } from '../../states/accounts'
+import { accounts$, accountsLocked, addLocalAccount, isLocalAccountId, mailboxesAddable } from '../../states/accounts'
 import { settings$, type KanbanBoard } from '../../states/settings'
 import { createKanbanBoard } from '../../states/kanban'
 import type { Account } from '../../types'
@@ -35,6 +38,8 @@ import { SettingsCalendarsTasksSection } from './SettingsCalendarsTasksSection'
 import { SettingsMessagesSection } from './SettingsMessagesSection'
 import { SettingsComposerSection } from './SettingsComposerSection'
 import { SyncSettingsPanel } from './SyncSettingsPanel'
+import { ProfilesSettingsPanel } from './ProfilesSettingsPanel'
+import { openProfile } from '../../lib/profileStorage'
 
 export { AccountPanel } from './AccountPanel'
 
@@ -48,12 +53,22 @@ const SECTIONS: { id: SectionId; labelKey: string; icon: LucideIcon }[] = [
   { id: 'composer', labelKey: 'settings.sections.composer', icon: SquarePen },
   { id: 'rules', labelKey: 'rules.title', icon: ListFilter },
 ]
-const PAGE_IDS = new Set<string>(['messages', 'composer', 'rules', 'sync', 'mcp', 'encryption', 'calendars'])
+const PAGE_IDS = new Set<string>([
+  'messages',
+  'composer',
+  'rules',
+  'sync',
+  'mcp',
+  'encryption',
+  'calendars',
+  'profiles',
+])
 
 export function SettingsDialog() {
   const { t } = useTranslation()
   const accounts = useValue(accounts$)
   const locked = useValue(accountsLocked)
+  const addable = useValue(mailboxesAddable)
   const boards = useValue(settings$.kanbanBoards)
   // The selected account or board id ("" = General; account, board, and section
   // ids never collide). Kept in shared state so flows outside the dialog (e.g.
@@ -131,24 +146,33 @@ export function SettingsDialog() {
             <Lock size={15} className="shrink-0" />
             <span>{t('crypto.peers.nav')}</span>
           </NavItem>
-          {/* Syncing devices would bring a shared demo other accounts. */}
-          {!locked && (
-            <NavItem active={activeKey === 'sync'} onClick={() => selectAccount('sync')}>
-              <RefreshCw size={15} className="shrink-0" />
-              <span>{t('sync.title')}</span>
+          <AdvancedGroup activeKey={activeKey}>
+            {/* Syncing devices would bring a shared demo other accounts. */}
+            {!locked && (
+              <NavItem active={activeKey === 'sync'} onClick={() => selectAccount('sync')}>
+                <RefreshCw size={15} className="shrink-0" />
+                <span>{t('sync.title')}</span>
+              </NavItem>
+            )}
+            {/* The desktop app's: its page names the profile it is on. */}
+            {openProfile() !== null && (
+              <NavItem active={activeKey === 'profiles'} onClick={() => selectAccount('profiles')}>
+                <Network size={15} className="shrink-0" />
+                <span>{t('profiles.title')}</span>
+              </NavItem>
+            )}
+            <NavItem active={activeKey === 'mcp'} onClick={() => selectAccount('mcp')}>
+              <Server size={15} className="shrink-0" />
+              <span>{t('mcp.title')}</span>
             </NavItem>
-          )}
-          <NavItem active={activeKey === 'mcp'} onClick={() => selectAccount('mcp')}>
-            <Server size={15} className="shrink-0" />
-            <span>{t('mcp.title')}</span>
-          </NavItem>
+          </AdvancedGroup>
           <BoardGroup boards={boards} activeKey={activeKey} onSelect={selectAccount} />
           <AccountGroup
             label={t('settings.sections.mailAccounts')}
             accounts={mailAccounts}
             activeKey={activeKey}
             onSelect={selectAccount}
-            onAdd={locked ? undefined : () => onAddAccount('gmail')}
+            onAdd={addable ? () => onAddAccount('gmail') : undefined}
             emptyLabel={t('settings.sections.noMailAccounts')}
           />
           <AccountGroup
@@ -176,6 +200,8 @@ export function SettingsDialog() {
             <AccountPanel account={selectedAccount} />
           ) : selectedBoard ? (
             <BoardPanel board={selectedBoard} />
+          ) : activeKey === 'profiles' ? (
+            <ProfilesSettingsPanel />
           ) : selected === 'mcp' ? (
             <McpSettingsPanel />
           ) : activeKey === 'sync' ? (
@@ -257,6 +283,34 @@ function NavItem({
     >
       {children}
     </button>
+  )
+}
+
+// The pages most never open: syncing devices, profiles, MCP access. Folded
+// away until asked for, and open while one of them shows (the command
+// palette can open one directly).
+const ADVANCED_PAGES = new Set(['sync', 'profiles', 'mcp'])
+
+function AdvancedGroup({ activeKey, children }: { activeKey: string; children: ReactNode }) {
+  const { t } = useTranslation()
+  const [open, setOpen] = useState(false)
+  const showing = ADVANCED_PAGES.has(activeKey)
+  const expanded = open || showing
+  return (
+    <>
+      <button
+        type="button"
+        aria-expanded={expanded}
+        // Not folded away while one of its pages shows.
+        onClick={() => !showing && setOpen(!open)}
+        className="flex min-h-9 items-center gap-2.5 rounded-xl border border-transparent px-3 py-2 text-xs font-semibold text-secondary transition-colors cursor-pointer text-left hover:text-primary hover:bg-hover/80"
+      >
+        <Wrench size={15} className="shrink-0" />
+        <span className="flex-1 truncate">{t('settings.sections.advanced')}</span>
+        <ChevronRight size={14} className={`shrink-0 transition-transform ${expanded ? 'rotate-90' : ''}`} />
+      </button>
+      {expanded && <div className="flex flex-col gap-1 pl-3">{children}</div>}
+    </>
   )
 }
 

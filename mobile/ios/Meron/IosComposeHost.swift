@@ -23,7 +23,8 @@ private final class IosCoreEventStream: CoreEventStream {
             if ["ready", "calendar.changed", "tasks.changed", "mail.synced"].contains(event.name) {
                 IosReminders.refresh()
             }
-            if ["ready", "mail.synced", "mail.newMessages"].contains(event.name) {
+            // Changes synced from elsewhere reach the agenda widget this way.
+            if ["ready", "mail.synced", "mail.newMessages", "calendar.changed", "tasks.changed"].contains(event.name) {
                 IosUnreadWidgets.refresh()
             }
             // A foreground IDLE watch syncs without going through a command.
@@ -71,6 +72,17 @@ final class IosMeronCore: MeronCore {
 
     func protocolVersion(completionHandler: @escaping (KotlinInt?, Error?) -> Void) {
         completionHandler(KotlinInt(int: Int32(RustCoreBridge.protocolVersion())), nil)
+    }
+
+    /// Kotlin's defaults don't reach Swift: the app's own core runs every
+    /// command.
+    func offers(command _: String, completionHandler: @escaping (KotlinBoolean?, Error?) -> Void) {
+        completionHandler(KotlinBoolean(bool: true), nil)
+    }
+
+    /// The app's own core, no server's.
+    var remote: RemoteMeronCore? {
+        nil
     }
 }
 

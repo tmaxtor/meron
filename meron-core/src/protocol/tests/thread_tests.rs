@@ -234,6 +234,215 @@ fn mobile_protocol_lists_unified_threads_and_excludes_opted_out_accounts() {
 }
 
 #[test]
+fn custom_view_merges_its_folders_and_pages_through_them() {
+    let data_dir = unique_data_dir("custom-view");
+    let (first, second) = ("first@example.com", "second@example.com");
+    let conn = {
+        seed_mobile_account(&data_dir, first);
+        seed_mobile_account(&data_dir, second);
+        store::open_at(data_dir.join("meron.db")).unwrap()
+    };
+    // Two folders of one account and one of another; INBOX is not in the view.
+    for (account, folder, base) in [
+        (first, "INBOX/one", 100),
+        (first, "INBOX/two", 101),
+        (second, "Lists", 102),
+        (first, "INBOX", 900),
+    ] {
+        store::ensure_folder(&conn, account, folder).unwrap();
+        let rows: Vec<_> = (0..3)
+            .map(|n| MessageHeader {
+                uid: n + 1,
+                subject: format!("{folder} {n}"),
+                from_addr: "sender@example.com".to_string(),
+                date: base + i64::from(n) * 10,
+                thread_key: format!("{folder}-{n}"),
+                ..Default::default()
+            })
+            .collect();
+        store::upsert_messages(&conn, account, folder, &rows).unwrap();
+    }
+    store::setting_set(
+        &conn,
+        store::CUSTOM_VIEWS_KEY,
+        &json!([{ "id": "v1", "name": "Addresses", "folders": [
+            { "accountId": first, "folderId": "INBOX/one" },
+            { "accountId": first, "folderId": "INBOX/two" },
+            { "accountId": second, "folderId": "Lists" },
+            { "accountId": "not-here@example.com", "folderId": "INBOX" },
+        ]}]),
+    )
+    .unwrap();
+
+    let mut dates = Vec::new();
+    let mut cursor = Value::Null;
+    for _ in 0..12 {
+        let mut params = json!({ "account_id": "view:v1", "filter": "all", "limit": 2 });
+        if !cursor.is_null() {
+            params["before_cursor"] = cursor.clone();
+        }
+        let request = json!({ "id": 1, "method": "mail.threadList", "params": params });
+        let value =
+            invoke_mobile_protocol_json(&request.to_string(), Some(data_dir.to_str().unwrap()));
+        let page = &value["result"];
+        assert_eq!(page["failures"], json!([]), "{value}");
+        dates.extend(
+            page["threads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|thread| thread["date"].as_i64().unwrap()),
+        );
+        cursor = page["next_cursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
+    assert_eq!(dates, [122, 121, 120, 112, 111, 110, 102, 101, 100]);
+
+    // A removed account's folders are no longer read.
+    store::delete_account(&conn, first).unwrap();
+    assert_eq!(
+        store::view_folders(&conn, "v1").unwrap(),
+        [(second.to_string(), "Lists".to_string())]
+    );
+    assert!(store::view_folders(&conn, "gone").is_err());
+    drop(conn);
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+#[test]
+fn saved_search_view_lists_only_matches_in_its_folders() {
+    let data_dir = unique_data_dir("saved-search-view");
+    let account = "first@example.com";
+    seed_mobile_account(&data_dir, account);
+    let conn = store::open_at(data_dir.join("meron.db")).unwrap();
+    // The boss writes to Projects (in the view) and INBOX (not in it).
+    for (folder, base) in [("Projects", 100), ("INBOX", 200)] {
+        store::ensure_folder(&conn, account, folder).unwrap();
+        let rows: Vec<_> = ["boss@example.com", "friend@example.com"]
+            .iter()
+            .enumerate()
+            .map(|(n, from)| MessageHeader {
+                uid: n as u32 + 1,
+                subject: format!("{folder} budget {n}"),
+                from_addr: from.to_string(),
+                date: base + n as i64,
+                thread_key: format!("{folder}-{n}"),
+                message_id: format!("{folder}-{n}@example.com"),
+                ..Default::default()
+            })
+            .collect();
+        store::upsert_messages(&conn, account, folder, &rows).unwrap();
+    }
+    // A copy of the boss's Projects mail is kept in a folder of its own too.
+    store::ensure_folder(&conn, account, "Kept").unwrap();
+    let kept = MessageHeader {
+        uid: 9,
+        subject: "Projects budget 0".to_string(),
+        from_addr: "boss@example.com".to_string(),
+        date: 100,
+        thread_key: "Kept-0".to_string(),
+        message_id: "Projects-0@example.com".to_string(),
+        ..Default::default()
+    };
+    store::upsert_messages(&conn, account, "Kept", &[kept]).unwrap();
+    // The friend's mail is tagged in both folders.
+    let tagged: Vec<String> = ["Projects", "INBOX"]
+        .iter()
+        .flat_map(|folder| store::message_tag_keys_in_folder(&conn, account, folder, &[2]).unwrap())
+        .flatten()
+        .collect();
+    store::change_tags(&conn, account, &tagged, &["paid".to_string()], &[], false).unwrap();
+    store::setting_set(
+        &conn,
+        store::CUSTOM_VIEWS_KEY,
+        &json!([
+            { "id": "v1", "name": "Boss", "query": "from:boss@example.com", "folders": [
+                { "accountId": account, "folderId": "Projects" },
+            ]},
+            { "id": "v2", "name": "Paid", "query": "tag:paid", "folders": [
+                { "accountId": account, "folderId": "Projects" },
+            ]},
+            { "id": "v3", "name": "Kept", "query": "from:boss@example.com", "folders": [
+                { "accountId": account, "folderId": "Projects" },
+                { "accountId": account, "folderId": "Kept" },
+            ]},
+        ]),
+    )
+    .unwrap();
+    let invoke = |method: &str, params: Value| {
+        let request = json!({ "id": 1, "method": method, "params": params });
+        invoke_mobile_protocol_json(&request.to_string(), Some(data_dir.to_str().unwrap()))
+    };
+    let subjects = |value: &Value| -> Vec<String> {
+        value["result"]["threads"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{value}"))
+            .iter()
+            .map(|thread| thread["subject"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // A search on the whole account still keeps to the view's folders.
+    let listed = invoke(
+        "mail.threadList",
+        json!({ "account_id": "view:v1", "filter": "all", "scope": "all" }),
+    );
+    assert_eq!(subjects(&listed), ["Projects budget 0"]);
+    let narrowed = invoke(
+        "mail.threadList",
+        json!({ "account_id": "view:v1", "filter": "all", "query": "OR nothing-here" }),
+    );
+    assert_eq!(subjects(&narrowed), Vec::<String>::new());
+    // A tag search spans the account elsewhere, but not in a saved search.
+    let paid = invoke(
+        "mail.threadList",
+        json!({ "account_id": "view:v2", "filter": "all" }),
+    );
+    let mut plain = subjects(&invoke(
+        "mail.threadList",
+        json!({ "account_id": account, "folder_id": "Projects", "filter": "all", "query": "tag:paid", "scope": "folder" }),
+    ));
+    plain.sort();
+    assert_eq!(plain, ["INBOX budget 1", "Projects budget 1"]);
+    assert_eq!(subjects(&paid), ["Projects budget 1"]);
+    // A message in two of its folders is listed once.
+    let kept = invoke(
+        "mail.threadList",
+        json!({ "account_id": "view:v3", "filter": "all" }),
+    );
+    assert_eq!(subjects(&kept), ["Projects budget 0"]);
+    // Each folder it searched that was never fetched is named, not only the first.
+    let mut unsynced: Vec<String> = kept["result"]["unsynced_folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|folder| folder["folder_id"].as_str().unwrap().to_string())
+        .collect();
+    unsynced.sort();
+    assert_eq!(unsynced, ["Kept", "Projects"]);
+    // Its filter applies to its hits: the boss's mail is unread, not starred.
+    let starred = invoke(
+        "mail.threadList",
+        json!({ "account_id": "view:v1", "filter": "starred" }),
+    );
+    assert_eq!(subjects(&starred), Vec::<String>::new());
+    let unread = invoke(
+        "mail.threadList",
+        json!({ "account_id": "view:v1", "filter": "unread" }),
+    );
+    assert_eq!(subjects(&unread), ["Projects budget 0"]);
+
+    // Its folders hold mail the search does not list.
+    let marked = invoke("mail.markAllRead", json!({ "account_id": "view:v1" }));
+    assert!(marked.to_string().contains("saved search"), "{marked}");
+
+    drop(conn);
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+#[test]
 fn starred_rows_group_into_threads_across_folders() {
     let data_dir = unique_data_dir("starred-threads");
     seed_mobile_account(&data_dir, "me@example.com");

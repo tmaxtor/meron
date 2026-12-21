@@ -50,7 +50,29 @@ func EventsEmit(_ context.Context, name string, data ...any) {
 	App.Event.Emit(name, detail)
 }
 
-func WindowShow(context.Context)             { Window.Show() }
+func WindowShow(context.Context) { Window.Show() }
+
+// CloseOtherWindows closes every window but the main one.
+func CloseOtherWindows() {
+	if App == nil {
+		return
+	}
+	for _, window := range App.Window.GetAll() {
+		if main, ok := window.(*application.WebviewWindow); ok && main == Window {
+			continue
+		}
+		window.Close()
+	}
+}
+
+// WindowReload loads the page again, as it opens, at its own address. Not
+// Window.Reload: on Linux, Wails loads wails:// for it, another origin than
+// the page's (wails://localhost), so another localStorage.
+func WindowReload(context.Context) {
+	if Window != nil {
+		Window.ExecJS("window.location.reload()")
+	}
+}
 func WindowHide(context.Context)             { Window.Hide() }
 func WindowMinimise(context.Context)         { Window.Minimise() }
 func WindowUnminimise(context.Context)       { Window.UnMinimise() }
@@ -63,8 +85,8 @@ func WindowIsNormal(context.Context) bool {
 }
 func WindowGetSize(context.Context) (int, int) { return Window.Size() }
 
-func Quit(context.Context)                         { App.Quit() }
-func BrowserOpenURL(_ context.Context, url string) { _ = App.Browser.OpenURL(url) }
+func Quit(context.Context)                               { App.Quit() }
+func BrowserOpenURL(_ context.Context, url string) error { return App.Browser.OpenURL(url) }
 
 func OnFileDrop(_ context.Context, callback func(int, int, []string)) {
 	Window.OnWindowEvent(events.Common.WindowFilesDropped, func(event *application.WindowEvent) {
