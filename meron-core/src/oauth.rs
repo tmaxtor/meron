@@ -208,6 +208,9 @@ pub fn authorize_url(
             query
                 .append_pair("access_type", "offline")
                 .append_pair("prompt", "consent");
+        } else if base == OUTLOOK_AUTHORIZE_URL && login_hint.is_empty() {
+            // Let users pick another Microsoft account instead of reusing the browser session.
+            query.append_pair("prompt", "select_account");
         }
         if !login_hint.is_empty() {
             query.append_pair("login_hint", login_hint);
@@ -533,7 +536,22 @@ mod tests {
         assert!(outlook["scope"].contains(OUTLOOK_PHOTO_SCOPE));
         assert_eq!(outlook["code_challenge"], "ch");
         assert_eq!(outlook["code_challenge_method"], "S256");
-        assert!(!outlook.contains_key("prompt") && !outlook.contains_key("login_hint"));
+        assert_eq!(outlook["prompt"], "select_account");
+        assert!(!outlook.contains_key("login_hint"));
+
+        let outlook_reconnect = query(
+            authorize_url(
+                &client("outlook"),
+                "http://127.0.0.1:1",
+                "st",
+                "ch",
+                "me@outlook.com",
+                &[],
+            )
+            .unwrap(),
+        );
+        assert_eq!(outlook_reconnect["login_hint"], "me@outlook.com");
+        assert!(!outlook_reconnect.contains_key("prompt"));
 
         let gmail = query(
             authorize_url(
