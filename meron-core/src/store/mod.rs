@@ -22,6 +22,7 @@ pub use db::{
     newer_schemas, now_unix, open, open_archive, open_archive_at, open_at_notifying,
     open_notifying, quit_socket_path, store_path,
 };
+pub(crate) use db::{Migration, Step, open_encrypted_at, store_key};
 
 #[allow(dead_code)]
 pub fn open_at(path: impl AsRef<std::path::Path>) -> Result<Connection> {
@@ -52,6 +53,7 @@ mod calendar;
 mod contacts;
 mod folders;
 mod messages;
+mod mutes;
 mod rss;
 mod rules;
 mod search;
@@ -68,6 +70,7 @@ pub use calendar::*;
 pub use contacts::*;
 pub use folders::*;
 pub use messages::*;
+pub use mutes::*;
 pub use rss::*;
 pub use rules::*;
 pub use search::*;

@@ -234,7 +234,7 @@ internal fun MessageReaderScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            MessageCryptoStatus(message)
+                            MessageCryptoStatus(message, cardColor)
                             // The From chip already names the sender, so there is no
                             // separate sender line. Tapping any chip copies the full
                             // `Name <addr>`.
@@ -245,7 +245,11 @@ internal fun MessageReaderScreen(
                                 textColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                 labelWidth = 40.dp,
                             )
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                if (message.forwarded) ForwardedMark(tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 Text(
                                     formatMessageFullTimestamp(message.dateEpochSeconds),
                                     style = MaterialTheme.typography.bodySmall,
@@ -355,6 +359,7 @@ internal fun MessageReaderScreen(
                     fadeAtBottomPx = fadePx,
                     // A little heavier: the status bar's icons sit on it.
                     tintAlpha = 0.4f,
+                    statusBarPx = statusBarHeightPx(),
                     modifier = Modifier.align(Alignment.TopCenter),
                 )
                 FrostedBand(

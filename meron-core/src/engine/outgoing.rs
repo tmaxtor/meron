@@ -155,6 +155,9 @@ pub(crate) fn alias_smtp_creds(
     creds.smtp_tls = smtp.security == "tls";
     creds.smtp_starttls = smtp.security == "starttls";
     creds.smtp_cert_pin = None;
+    // Nor the one accepted for the account's IMAP server, which would count for
+    // a submission server of the same name (`Creds::smtp_pin`).
+    creds.cert_pin = None;
     creds.user = smtp.user.clone();
     creds.password = password;
     creds.auth_type = "password".to_string();
@@ -417,11 +420,92 @@ pub async fn send_message_checked(
         .await
         .map_err(|err| transport.own_error(err))?
     };
+    mark_forwarded(engine, p, &account);
     Ok(SentMessage {
         account,
         raw,
         undelivered,
         unconfirmed,
+    })
+}
+
+/// Mark the message `p` forwarded, if any, now that it went out from
+/// `sent_from`. The mail is sent: a failure here must not say otherwise.
+fn mark_forwarded(engine: &Arc<Engine>, p: &Value, sent_from: &str) {
+    let forwards = req_str(p, "forwards").unwrap_or_default();
+    if forwards.trim().is_empty() {
+        return;
+    }
+    let account = req_str(p, "forwards_account").unwrap_or_default();
+    let mark = |engine: &Engine, mirrored| {
+        store::mark_forwarded(
+            &engine.db.lock().unwrap(),
+            &forwards,
+            &account,
+            sent_from,
+            mirrored,
+        )
+    };
+    let marked = || -> Result<()> {
+        if account != store::LOCAL_ACCOUNT_ID {
+            let holders = mark(engine, true)?;
+            for holder in &holders {
+                super::spawn_tag_push(engine, holder);
+            }
+            if !holders.is_empty() {
+                return Ok(());
+            }
+        }
+        // In local folders, or moved there while the forward was written.
+        if engine.host.has_local_folders(engine)? {
+            mark(&*engine.host.local_archive(engine)?, false)?;
+        }
+        Ok(())
+    };
+    if let Err(err) = marked() {
+        crate::elog!("couldn't mark the message as forwarded: {err:#}");
+    }
+}
+
+/// Header a saved draft carries to name the message it forwards, and the
+/// account that is in (`<id> account`). Only ever written to and read from
+/// drafts: sent mail doesn't carry it.
+pub const DRAFT_FORWARDS_HEADER: &str = "X-Meron-Forwards";
+
+/// The message a saved draft forwards.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DraftForwards {
+    /// Its Message-ID, bare.
+    pub message_id: String,
+    /// The account it is in, empty when the draft doesn't say.
+    pub account: String,
+}
+
+/// `built` (a draft) with the message it forwards recorded in its headers.
+fn with_draft_forwards(built: Vec<u8>, forwards: &str, account: &str) -> Vec<u8> {
+    // Anything else can't be a Message-ID, nor safely a header.
+    let safe = |text: &str| {
+        !text.is_empty() && text.len() <= 400 && text.bytes().all(|byte| byte.is_ascii_graphic())
+    };
+    let id = forwards.trim_matches([' ', '<', '>']);
+    if !safe(id) {
+        return built;
+    }
+    let account = if safe(account) { account } else { "" };
+    let value = format!("<{id}> {account}");
+    openpgp::outgoing::add_header(&built, DRAFT_FORWARDS_HEADER, value.trim_end())
+}
+
+/// The message a draft recorded it forwards ([`DRAFT_FORWARDS_HEADER`]).
+pub fn draft_forwards(headers: &[mailparse::MailHeader<'_>]) -> Option<DraftForwards> {
+    use mailparse::MailHeaderMap as _;
+    let value = headers.get_first_value(DRAFT_FORWARDS_HEADER)?;
+    let mut words = value.split_whitespace();
+    let message_id = words.next()?.trim_matches(['<', '>']).to_string();
+    (!message_id.is_empty()).then(|| DraftForwards {
+        message_id,
+        account: words.next().unwrap_or_default().to_string(),
     })
 }
 
@@ -435,6 +519,77 @@ pub async fn save_draft(engine: &Arc<Engine>, p: &Value) -> Result<()> {
     // layer can find and prune the prior copy instead of piling up dups.
     let draft_id = req_str(p, "draft_id").unwrap_or_default();
     append_to_drafts(engine, &account, &raw, &draft_id).await?;
+    Ok(())
+}
+
+/// The most the files of a draft may take together once files are added to
+/// those it has, so that adding can't grow it without end.
+const MAX_KEPT_ATTACHMENTS: u64 = 64 << 20;
+
+/// How long reading the replaced draft may take.
+const KEPT_DRAFT_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Saves that read what they replace, one at a time: of two for one draft at
+/// once, the later would otherwise miss the files the earlier added.
+static KEEPING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// [`save_draft`] with the files of the saved draft it replaces put before
+/// those in `p`. A draft whose files can't be read is left as it is.
+pub async fn save_draft_keeping_attachments(engine: &Arc<Engine>, p: &mut Value) -> Result<()> {
+    let _turn = KEEPING.lock().await;
+    let account = req_str(p, "account")?;
+    let draft_id = req_str(p, "draft_id").unwrap_or_default();
+    if let Some(raw) = saved_draft(engine, &account, &draft_id).await? {
+        let kept = crate::parse::draft_files(&raw, &openpgp::keyring::current())
+            .context("can't keep the files of this draft")?;
+        drop(raw);
+        keep_files(p, kept)?;
+    }
+    save_draft(engine, p).await
+}
+
+/// The draft `draft_id` as it is in Drafts now; none when it isn't there.
+async fn saved_draft(
+    engine: &Arc<Engine>,
+    account: &str,
+    draft_id: &str,
+) -> Result<Option<Vec<u8>>> {
+    if draft_id.trim().is_empty() {
+        return Ok(None);
+    }
+    engine
+        .with_transfer_session(account, KEPT_DRAFT_BUDGET, |session| {
+            let draft_id = draft_id.to_owned();
+            Box::pin(async move {
+                let drafts = imap::find_drafts_folder(session)
+                    .await?
+                    .context("no Drafts folder found")?;
+                imap::fetch_draft(session, &drafts, &draft_id).await
+            })
+        })
+        .await
+}
+
+/// Put the replaced draft's files before those in `p`, and keep the draft
+/// encrypted if it was, unless the caller switched that off.
+fn keep_files(p: &mut Value, kept: crate::parse::DraftFiles) -> Result<()> {
+    let added = opt_attachments(p)?;
+    if !added.is_empty() && !kept.files.is_empty() {
+        let mut total = 0;
+        for file in kept.files.iter().chain(&added) {
+            total += file.size()?;
+        }
+        anyhow::ensure!(
+            total <= MAX_KEPT_ATTACHMENTS,
+            "the draft's files would be larger than {} MB together",
+            MAX_KEPT_ATTACHMENTS >> 20
+        );
+    }
+    let files: Vec<_> = kept.files.into_iter().chain(added).collect();
+    p["attachments"] = serde_json::to_value(files)?;
+    if kept.encrypted && !p.get("plain").and_then(Value::as_bool).unwrap_or(false) {
+        p["encrypt"] = Value::Bool(true);
+    }
     Ok(())
 }
 
@@ -480,6 +635,11 @@ pub fn draft_message(
     // The composer's sign switch travels with the draft, so a draft
     // reopened later is sent the way it was set.
     let raw = openpgp::outgoing::with_draft_sign(&raw, p.get("sign").and_then(Value::as_bool));
+    let raw = with_draft_forwards(
+        raw,
+        &req_str(p, "forwards").unwrap_or_default(),
+        &req_str(p, "forwards_account").unwrap_or_default(),
+    );
     // A draft of an encrypted message is itself encrypted (to us
     // only), or its text would sit on the server in the clear. So is a
     // draft replying to encrypted mail that didn't say "plain"; that
@@ -558,6 +718,62 @@ pub async fn discard_draft(
         )?;
     }
     Ok(deleted)
+}
+
+#[cfg(test)]
+mod kept_file_tests {
+    use super::*;
+    use crate::parse::DraftFiles;
+    use serde_json::json;
+
+    fn file(filename: &str, size: usize) -> smtp::AttachmentInput {
+        smtp::AttachmentInput {
+            filename: filename.into(),
+            data: "A".repeat(size / 3 * 4),
+            ..Default::default()
+        }
+    }
+
+    fn names(p: &Value) -> Vec<&str> {
+        let files = p["attachments"].as_array().unwrap();
+        files
+            .iter()
+            .map(|f| f["filename"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn kept_files_come_first_and_an_encrypted_draft_stays_so() {
+        let kept = |encrypted| DraftFiles {
+            files: vec![file("old.pdf", 3)],
+            encrypted,
+        };
+        let mut p = json!({ "attachments": [{ "filename": "new.pdf", "mime": "", "data": "" }] });
+        keep_files(&mut p, kept(false)).unwrap();
+        assert_eq!(names(&p), ["old.pdf", "new.pdf"]);
+        assert!(p.get("encrypt").is_none());
+
+        let mut p = json!({ "attachments": null });
+        keep_files(&mut p, kept(true)).unwrap();
+        assert_eq!(names(&p), ["old.pdf"]);
+        assert_eq!(p["encrypt"], true);
+
+        let mut p = json!({ "plain": true });
+        keep_files(&mut p, kept(true)).unwrap();
+        assert!(p.get("encrypt").is_none());
+    }
+
+    #[test]
+    fn files_are_added_up_to_a_limit_but_a_larger_draft_keeps_its_own() {
+        let large = || DraftFiles {
+            files: vec![file("large.zip", MAX_KEPT_ATTACHMENTS as usize + 3)],
+            encrypted: false,
+        };
+        keep_files(&mut json!({}), large()).unwrap();
+        let mut p = json!({ "attachments": [{ "filename": "new.pdf", "mime": "", "data": "" }] });
+        let err = keep_files(&mut p, large()).unwrap_err().to_string();
+        assert!(err.contains("64 MB"), "{err}");
+    }
 }
 
 #[cfg(test)]
@@ -693,6 +909,81 @@ mod alias_smtp_tests {
         assert!(out.smtp_tls && !out.smtp_starttls);
         assert_eq!((out.user.as_str(), out.password.as_str()), ("news", "pw"));
         assert_eq!(out.auth_type, "password");
-        assert!(out.access_token.is_none() && out.smtp_cert_pin.is_none());
+        assert!(out.access_token.is_none() && out.smtp_pin().is_none());
+    }
+
+    #[test]
+    fn a_certificate_accepted_for_imap_counts_for_smtp_on_the_same_host() {
+        let mut creds = imap::Creds {
+            host: "mail.example".into(),
+            port: 993,
+            user: "a".into(),
+            password: String::new(),
+            tls: true,
+            starttls: false,
+            smtp_host: "Mail.example".into(),
+            smtp_port: 465,
+            smtp_tls: true,
+            smtp_starttls: false,
+            auth_type: "password".into(),
+            access_token: None,
+            refresh_token: None,
+            token_expires_at: 0,
+            oauth_client_id: String::new(),
+            oauth_client_secret: String::new(),
+            oauth_token_url: String::new(),
+            oauth_scope: String::new(),
+            proxy: crate::proxy::ProxyChoice::Direct,
+            cert_pin: None,
+            smtp_cert_pin: None,
+            rejected_grant: None,
+        };
+        assert_eq!(creds.smtp_pin(), None);
+        creds.cert_pin = Some("imap".into());
+        assert_eq!(creds.smtp_pin(), Some("imap"));
+        // Its own comes first, and another host's certificate says nothing.
+        creds.smtp_cert_pin = Some("smtp".into());
+        assert_eq!(creds.smtp_pin(), Some("smtp"));
+        creds.smtp_cert_pin = None;
+        creds.smtp_host = "smtp.example".into();
+        assert_eq!(creds.smtp_pin(), None);
+    }
+}
+
+#[cfg(test)]
+mod draft_forwards_tests {
+    use super::*;
+
+    const DRAFT: &[u8] = b"Subject: Fwd: Greenhouse\r\n\r\nSee below.\r\n";
+
+    fn reopened(raw: &[u8]) -> Option<(String, String)> {
+        crate::parse::parse_message(raw, None)
+            .draft_forwards
+            .map(|forwards| (forwards.message_id, forwards.account))
+    }
+
+    #[test]
+    fn a_draft_remembers_what_it_forwards() {
+        for (account, kept) in [
+            ("grace@example.org", "grace@example.org"),
+            ("", ""),
+            ("a b\r\nBcc: kai@example.net", ""),
+        ] {
+            let raw = with_draft_forwards(DRAFT.to_vec(), "<m10@example.com>", account);
+            let expected = ("m10@example.com".to_string(), kept.to_string());
+            assert_eq!(reopened(&raw), Some(expected));
+        }
+        assert_eq!(reopened(DRAFT), None);
+    }
+
+    #[test]
+    fn only_a_message_id_becomes_a_header() {
+        for id in ["", " <> ", "m@x\r\nBcc: kai@example.net", "a b@x"] {
+            assert_eq!(
+                with_draft_forwards(DRAFT.to_vec(), id, "a"),
+                DRAFT,
+                "{id:?}"
+            );
+        }
     }
 }

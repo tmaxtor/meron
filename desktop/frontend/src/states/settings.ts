@@ -82,6 +82,7 @@ export const CONVERSATION_TOOLBAR_ACTIONS = [
   'saveEml',
   'openInNewWindow',
   'messageBodyAppearance',
+  'mute',
 ] as const
 export type ConversationToolbarAction = (typeof CONVERSATION_TOOLBAR_ACTIONS)[number]
 export const DEFAULT_CONVERSATION_TOOLBAR: ConversationToolbarAction[] = ['archive', 'delete', 'tasks', 'star']
@@ -222,8 +223,12 @@ export type Settings = {
   kanbanMinimizedColumns: Record<string, boolean>
   /** Account ids hidden from the desktop side navigation. */
   hiddenSideNavAccounts: string[]
+  /** Mail and chat account ids in the desktop side navigation's order, once
+   *  arranged there with a chat account among them: see `states/rail`. */
+  sideNavAccountOrder: string[]
   /** Whether the synthetic unified inbox appears in the desktop side navigation. */
   showUnifiedInboxInSideNav: boolean
+  showAllChatsInSideNav: boolean
   /** Whether the full calendar has an item in the desktop side navigation. */
   showCalendarInSideNav: boolean
   /**
@@ -334,7 +339,9 @@ const DB_KEY = {
   conversationTabs: 'conversation_tabs',
   kanbanMinimizedColumns: 'kanban_minimized_columns',
   hiddenSideNavAccounts: 'hidden_sidenav_accounts',
+  sideNavAccountOrder: 'sidenav_account_order',
   showUnifiedInboxInSideNav: 'show_unified_inbox_in_sidenav',
+  showAllChatsInSideNav: 'show_all_chats_in_sidenav',
   showCalendarInSideNav: 'show_calendar_in_sidenav',
   tasksEnabled: 'tasks_enabled',
   calendarEnabled: 'calendar_enabled',
@@ -535,14 +542,26 @@ export function applyDocumentLanguage(lang: SupportedI18nLanguage) {
   }
 }
 
-;(function bootstrapDocumentLanguage() {
+const systemLanguage = () => resolveI18nLanguageFromWebLocale(navigator.language) ?? 'en'
+
+/** The language shown until the DB row arrives: the last one, or the system's. */
+export const startupLanguage: SupportedI18nLanguage = (() => {
+  let cached: SupportedI18nLanguage | null = null
   try {
-    const cached = normalizeI18nLanguage(localStorage.getItem(LANG_CACHE_KEY))
-    applyDocumentLanguage(cached ?? resolveI18nLanguageFromWebLocale(navigator.language) ?? 'en')
+    cached = normalizeI18nLanguage(localStorage.getItem(LANG_CACHE_KEY))
   } catch {
-    // Best effort; useAppEffects re-applies once the DB-backed language resolves.
+    // Storage unavailable: the system's language it is.
   }
+  const language = cached ?? systemLanguage()
+  applyDocumentLanguage(language)
+  return language
 })()
+
+const settingsRead$ = observable(false)
+
+/** The language to show: the one chosen, or the system's. */
+export const appLanguage = (): SupportedI18nLanguage =>
+  settings$.language.get() ?? (settingsRead$.get() ? systemLanguage() : startupLanguage)
 
 export const settings$ = observable<Settings>({
   themeId: themeBootstrap.themeId,
@@ -583,7 +602,9 @@ export const settings$ = observable<Settings>({
   conversationTabs: true,
   kanbanMinimizedColumns: {},
   hiddenSideNavAccounts: [],
+  sideNavAccountOrder: [],
   showUnifiedInboxInSideNav: true,
+  showAllChatsInSideNav: true,
   showCalendarInSideNav: true,
   tasksEnabled: true,
   calendarEnabled: true,
@@ -799,12 +820,15 @@ function applyActiveTheme() {
   // The webview doesn't paint the native title bar, so hand the appearance to
   // the backend as well and let it tint the window chrome to match. Where the
   // title bar takes arbitrary colors (GTK client-side decorations) it wears
-  // the side nav's, reading as one piece with the rail below it.
+  // the side nav's, reading as one piece with the rail below it. The popups
+  // WebKitGTK draws natively (<select> lists) wear the in-app menus' colors.
   if (new URLSearchParams(window.location.search).has('eml')) return
   void invoke('window.setAppearance', {
     dark: def.appearance === 'dark',
     titlebar: toHex(def.tokens.bgSideNav),
     titlebarText: toHex(sideNavInkColor(def.tokens)),
+    popup: toHex(def.tokens.bgChats),
+    popupText: toHex(def.tokens.textPrimary),
   }).catch(() => {})
 }
 applyActiveTheme()
@@ -1053,11 +1077,6 @@ export function setAccountSideNavHidden(accountId: string, hidden: boolean) {
   settings$.hiddenSideNavAccounts.set(hidden ? [...current, accountId] : current.filter((id) => id !== accountId))
 }
 
-export function visibleSideNavAccounts(accounts: Account[]): Account[] {
-  const hidden = new Set(settings$.hiddenSideNavAccounts.peek())
-  return accounts.filter((account) => !hidden.has(account.id))
-}
-
 /** Rebind a shortcut. Binding it back to its default clears the override. */
 export function setShortcutBinding(id: ShortcutId, chord: Chord) {
   const next = { ...settings$.shortcutOverrides.peek(), [id]: chord }
@@ -1081,6 +1100,10 @@ export function resetAllShortcutBindings() {
 
 export function setUnifiedInboxSideNavVisible(visible: boolean) {
   settings$.showUnifiedInboxInSideNav.set(visible)
+}
+
+export function setAllChatsSideNavVisible(visible: boolean) {
+  settings$.showAllChatsInSideNav.set(visible)
 }
 
 export function setCalendarSideNavVisible(visible: boolean) {
@@ -1253,9 +1276,15 @@ export function hydrateSettings(prefs: Record<string, unknown>) {
 
     const hiddenSideNavAccounts = sanitizeStringArray(prefs[DB_KEY.hiddenSideNavAccounts])
     if (hiddenSideNavAccounts) settings$.hiddenSideNavAccounts.set(hiddenSideNavAccounts)
+    const sideNavAccountOrder = sanitizeStringArray(prefs[DB_KEY.sideNavAccountOrder])
+    if (sideNavAccountOrder) settings$.sideNavAccountOrder.set(sideNavAccountOrder)
 
     if (typeof prefs[DB_KEY.showUnifiedInboxInSideNav] === 'boolean') {
       settings$.showUnifiedInboxInSideNav.set(prefs[DB_KEY.showUnifiedInboxInSideNav] as boolean)
+    }
+
+    if (typeof prefs[DB_KEY.showAllChatsInSideNav] === 'boolean') {
+      settings$.showAllChatsInSideNav.set(prefs[DB_KEY.showAllChatsInSideNav] as boolean)
     }
 
     if (typeof prefs[DB_KEY.showCalendarInSideNav] === 'boolean') {
@@ -1323,6 +1352,7 @@ export function hydrateSettings(prefs: Record<string, unknown>) {
       const language = normalizeI18nLanguage(prefs[DB_KEY.language] as string | null | undefined)
       settings$.language.set(language)
     }
+    settingsRead$.set(true)
 
     const shortcutOverrides = sanitizeShortcutOverrides(prefs[DB_KEY.shortcutOverrides])
     if (shortcutOverrides) settings$.shortcutOverrides.set(shortcutOverrides)

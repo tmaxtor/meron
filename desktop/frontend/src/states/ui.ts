@@ -1,3 +1,4 @@
+import { errorDetails, plainError } from '../lib/errors'
 import { sanitizeCustomViews, viewAccountId } from '../lib/customViews'
 import { threadWindowSession } from '../lib/windowSession'
 import { observable } from '@legendapp/state'
@@ -118,6 +119,11 @@ export const ui$ = observable({
   // Scheduled mail, from the rail: like the full calendar it takes the main
   // pane, a list and a reader in place of the thread list and conversation.
   scheduledOpen: false,
+  // Chats on other services, likewise: the list of them and the open one.
+  chatsOpen: false,
+  /** Whether the open chat is shown beside a board or a mail list, in the
+   *  conversation's place. */
+  chatBeside: false,
   contactsOpen: false,
   // Command palette (⌘/Ctrl+K). Ephemeral: open flag, search query, and the
   // highlighted row index.
@@ -137,6 +143,8 @@ export const ui$ = observable({
   mobilePane: 'threads' as MobilePane,
   busy: false,
   toast: '',
+  // Counts the toasts: two in a row can say the same.
+  toastSeq: 0,
   // Visual tone of the current toast: "success" shows a green check, "error" a
   // red alert. Defaults to success for the common confirmation case.
   toastTone: 'success' as ToastTone,
@@ -201,10 +209,13 @@ export function dismissToast() {
 }
 
 /** Make way for mail, a board or a composer in the main pane, which the full
- * calendar and Scheduled each stand in for while open. */
-export function leaveMainViews() {
+ * calendar, Scheduled and chats each stand in for while open. With `keepCurrent` it goes in a tab, and a
+ * chat in Current stays there. */
+export function leaveMainViews({ keepCurrent = false } = {}) {
   ui$.calendarOpen.set(false)
   ui$.scheduledOpen.set(false)
+  ui$.chatsOpen.set(false)
+  if (!keepCurrent) ui$.chatBeside.set(false)
 }
 
 // Success confirmations last ~2.2s; errors stay until dismissed or replaced.
@@ -215,10 +226,13 @@ export function showToast(
   duration = tone === 'error' ? 0 : 2200,
   placement: ToastPlacement = 'app',
 ) {
+  // Raw engine text; a message that already says what failed is left alone.
+  if (tone === 'error' && !errorDetails(msg) && /^(?:sidecar|dns lookup|tcp connect)\b/.test(msg)) msg = plainError(msg)
   clearTimeout(toastTimer)
   ui$.toastUndo.set(null)
   ui$.toastPlacement.set(placement)
   ui$.toastTone.set(tone)
+  ui$.toastSeq.set((seq) => seq + 1)
   ui$.toast.set(msg)
   if (duration === 0) return
   toastTimer = setTimeout(() => {
@@ -228,8 +242,11 @@ export function showToast(
   }, duration)
 }
 
+/** How long an undo toast stays up. */
+export const UNDO_TOAST_MS = 5000
+
 // Like showToast but pairs the message with an Undo affordance. Given a longer
-// (5s) window since the whole point is to catch an accidental action.
+// window since the whole point is to catch an accidental action.
 export function showUndoToast(msg: string, undo: () => void, placement: ToastPlacement = 'app', actionLabel = '') {
   clearTimeout(toastTimer)
   ui$.toastActionLabel.set(actionLabel)
@@ -244,7 +261,7 @@ export function showUndoToast(msg: string, undo: () => void, placement: ToastPla
     if (ui$.toast.get() === msg) {
       dismissToast()
     }
-  }, 5000)
+  }, UNDO_TOAST_MS)
 }
 
 // Run the pending undo (if any) and dismiss the toast.

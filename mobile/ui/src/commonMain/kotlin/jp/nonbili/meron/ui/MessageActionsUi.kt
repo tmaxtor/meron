@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Forward
+import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.ReplyAll
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
@@ -61,6 +62,8 @@ internal fun MessageActionsMenu(
 ) {
     val printMessage = rememberPrintMessage(preferHtml, allowRemote)
     val showMessageSource = LocalShowMessageSource.current
+    val react = LocalReactToMessage.current
+    val replyFromBar = LocalReplyFromBar.current
     val translation = translations?.state(message)
     val messageTextLabel = tr("chat.messageText")
     val linkLabel = tr("composer.toolbar.link")
@@ -109,6 +112,19 @@ internal fun MessageActionsMenu(
             content()
         }
 
+        Group(message.canReact && react != null) {
+            val showAll = LocalShowEmojiPicker.current
+            ReactionPicker(
+                message,
+                onMore = {
+                    onDismiss()
+                    showAll?.invoke(message)
+                },
+            ) { emoji ->
+                onDismiss()
+                react?.invoke(message, emoji)
+            }
+        }
         Group(onToggleRead != null || onToggleStarred != null) {
             if (onToggleRead != null) {
                 Item(
@@ -124,6 +140,9 @@ internal fun MessageActionsMenu(
             }
         }
         Group(actionsEnabled) {
+            if (!mailActionsInBar && replyFromBar != null && canReplyFromBar(message)) {
+                Item(tr("chat.actions.reply"), Icons.AutoMirrored.Filled.Reply) { replyFromBar(message) }
+            }
             // A draft has no sender to reply to: replying to one would
             // thread a new "Re:" under an unsent message instead of
             // opening it to edit. A message with no other recipients has
@@ -138,10 +157,10 @@ internal fun MessageActionsMenu(
             Item(tr("chat.actions.editAsNewMessage"), Icons.Filled.EditNote) { onEditAsNew(message) }
         }
         Group(true) {
-            // The core supplies plain text for both plain-text and HTML email.
+            // The core supplies plain text for plain-text and HTML email and for feed items.
             // While a translation shows, the toggle under it switches back; here it
             // would sit beside "Show original" (the source) with the same label.
-            if (!isRss && translations != null && translation?.translatedBody == null && !message.bodyMissing && message.translatableText().isNotBlank()) {
+            if (translations != null && translation?.translatedBody == null && !message.bodyMissing && message.translatableText().isNotBlank()) {
                 val label =
                     when {
                         translation?.failed == true -> "chat.actions.translate"

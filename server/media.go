@@ -36,9 +36,9 @@ func mediaPath(profile, key string) (root, rel string, ok bool) {
 	if key == "" || strings.HasSuffix(key, "/") || strings.ContainsRune(key, 0) {
 		return "", "", false
 	}
-	folder := "media"
+	folder := workerFolder + "/media"
 	if rest, found := strings.CutPrefix(key, secureMediaPrefix); found {
-		folder, key = "secure-media", rest
+		folder, key = workerFolder+"/secure-media", rest
 	} else if rest, found := strings.CutPrefix(key, outgoingMediaPrefix); found {
 		folder, key = "outgoing", rest
 	}
@@ -84,6 +84,11 @@ func inCacheFolder(profile, folder string, f func(*os.Root) error) error {
 // refused as not a file.
 func openInCache(profile, rel string) (f *os.File, err error) {
 	folder, path, ok := strings.Cut(rel, "/")
+	if folder == workerFolder {
+		var kind string
+		kind, path, ok = strings.Cut(path, "/")
+		folder += "/" + kind
+	}
 	if !ok {
 		return nil, fs.ErrNotExist
 	}
@@ -111,12 +116,7 @@ func (s *Server) media(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := strings.TrimPrefix(r.URL.Path, "/media/")
-	root, rel, ok := mediaPath(cacheDir(s.cfg.Cache, session.User), key)
-	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-	f, err := openInCache(root, rel)
+	f, err := s.openMedia(session.User, key)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -137,6 +137,18 @@ func (s *Server) media(w http.ResponseWriter, r *http.Request) {
 		header.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": downloadName(name)}))
 	}
 	http.ServeContent(w, r, "", info.ModTime(), f)
+}
+
+// openMedia opens the user's file key names.
+func (s *Server) openMedia(user, key string) (*os.File, error) {
+	if s.chats != nil && chatFileKey.MatchString(key) {
+		return openChatFile(s.cfg.Data, user, key)
+	}
+	root, rel, ok := mediaPath(cacheDir(s.cfg.Cache, user), key)
+	if !ok {
+		return nil, fs.ErrNotExist
+	}
+	return openInCache(root, rel)
 }
 
 // mediaContentType keeps the real type only for what the app shows inline

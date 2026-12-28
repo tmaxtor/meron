@@ -28,6 +28,38 @@ import type {
   CalendarItems,
   CalendarUpdateParams,
   CertificateProbe,
+  ChatAccounts,
+  ChatAnswerParams,
+  ChatDeleteParams,
+  ChatDownloadParams,
+  ChatEditParams,
+  ChatFetchParams,
+  ChatFile,
+  ChatForwardParams,
+  ChatHits,
+  ChatJoinParams,
+  ChatJoined,
+  ChatLeaveParams,
+  ChatList,
+  ChatListParams,
+  ChatMembers,
+  ChatMembersParams,
+  ChatMessageParams,
+  ChatMessagesParams,
+  ChatPage,
+  ChatReactParams,
+  ChatSaveDraftParams,
+  ChatSearchParams,
+  ChatSendParams,
+  ChatSetAccountParams,
+  ChatSetParams,
+  ChatSignInParams,
+  ChatSignInStep,
+  ChatSignOutParams,
+  ChatTypingParams,
+  ChatVerifyParams,
+  ChatVerifyStep,
+  ChatWriteToParams,
   ContactList,
   ContactsNoteGetParams,
   ContactsNoteSetParams,
@@ -50,12 +82,14 @@ import type {
   MailMarkStarredParams,
   MailMoveParams,
   MailParseRuleParams,
+  MailReactParams,
   MailReplaceTagParams,
   MailRuleIdParams,
   MailRuleRunParams,
   MailRuleSourceParams,
   MailSaveDraftParams,
   MailSendParams,
+  MailSetMutedParams,
   MailSetRulesParams,
   MailSetTagsParams,
   MailStarredItemsParams,
@@ -143,6 +177,7 @@ export const coreCommands = [
   'mail.markStarred',
   'mail.sync',
   'mail.send',
+  'mail.react',
   'mail.saveDraft',
   'mail.discardDraft',
   'avatar.resolve',
@@ -155,6 +190,7 @@ export const coreCommands = [
   'mail.ruleStatus',
   'mail.stopRule',
   'mail.setTags',
+  'mail.setMuted',
   'mail.tagList',
   'mail.replaceTag',
   'mail.delete',
@@ -168,6 +204,32 @@ export const coreCommands = [
   'scheduled.sendNow',
   'scheduled.cancel',
   'scheduled.dismiss',
+  'chat.accounts',
+  'chat.signIn',
+  'chat.signOut',
+  'chat.list',
+  'chat.messages',
+  'chat.fetch',
+  'chat.join',
+  'chat.writeTo',
+  'chat.answerInvitation',
+  'chat.members',
+  'chat.typing',
+  'chat.set',
+  'chat.setAccount',
+  'chat.leave',
+  'chat.verify',
+  'chat.search',
+  'chat.download',
+  'chat.send',
+  'chat.saveDraft',
+  'chat.forward',
+  'chat.edit',
+  'chat.delete',
+  'chat.react',
+  'chat.markRead',
+  'chat.resend',
+  'chat.discard',
   'tasks.lists',
   'tasks.items',
   'tasks.forThread',
@@ -223,6 +285,8 @@ export const remoteCommands: ReadonlySet<CoreCommand> = new Set([
   'account.setSignature',
   'account.setSaveSentCopy',
   'account.setInviteCalendar',
+  'account.setRSSSyncInterval',
+  'account.setRSSRetention',
   'account.setAliases',
   'mail.folderList',
   'mail.folderCreate',
@@ -238,6 +302,7 @@ export const remoteCommands: ReadonlySet<CoreCommand> = new Set([
   'mail.markStarred',
   'mail.sync',
   'mail.send',
+  'mail.react',
   'mail.saveDraft',
   'mail.discardDraft',
   'avatar.resolve',
@@ -250,12 +315,20 @@ export const remoteCommands: ReadonlySet<CoreCommand> = new Set([
   'mail.ruleStatus',
   'mail.stopRule',
   'mail.setTags',
+  'mail.setMuted',
   'mail.tagList',
   'mail.replaceTag',
   'mail.delete',
   'mail.move',
   'mail.copy',
   'mail.archive',
+  'scheduled.create',
+  'scheduled.list',
+  'scheduled.read',
+  'scheduled.reschedule',
+  'scheduled.sendNow',
+  'scheduled.cancel',
+  'scheduled.dismiss',
   'tasks.lists',
   'tasks.items',
   'tasks.forThread',
@@ -285,6 +358,12 @@ export const remoteCommands: ReadonlySet<CoreCommand> = new Set([
   'invite.addToCalendar',
   'invite.removeFromCalendar',
   'invite.respond',
+  'rss.addFeed',
+  'rss.removeFeed',
+  'rss.moveFeed',
+  'rss.renameFeed',
+  'rss.setFeedFolder',
+  'rss.feedSettings',
   'search.parse',
   'search.build',
   'mail.allocateIdentity',
@@ -329,6 +408,7 @@ export type CoreCommandParams = {
   'mail.markStarred': MailMarkStarredParams
   'mail.sync': MailSyncParams
   'mail.send': MailSendParams
+  'mail.react': MailReactParams
   'mail.saveDraft': MailSaveDraftParams
   'mail.discardDraft': MailDiscardDraftParams
   'avatar.resolve': AvatarResolveParams
@@ -341,6 +421,7 @@ export type CoreCommandParams = {
   'mail.ruleStatus': NoParams
   'mail.stopRule': MailRuleIdParams
   'mail.setTags': MailSetTagsParams
+  'mail.setMuted': MailSetMutedParams
   'mail.tagList': NoParams
   'mail.replaceTag': MailReplaceTagParams
   'mail.delete': MailDeleteParams
@@ -354,6 +435,32 @@ export type CoreCommandParams = {
   'scheduled.sendNow': ScheduledRescheduleParams
   'scheduled.cancel': ScheduledIdParams
   'scheduled.dismiss': ScheduledIdParams
+  'chat.accounts': NoParams
+  'chat.signIn': ChatSignInParams
+  'chat.signOut': ChatSignOutParams
+  'chat.list': ChatListParams
+  'chat.messages': ChatMessagesParams
+  'chat.fetch': ChatFetchParams
+  'chat.join': ChatJoinParams
+  'chat.writeTo': ChatWriteToParams
+  'chat.answerInvitation': ChatAnswerParams
+  'chat.members': ChatMembersParams
+  'chat.typing': ChatTypingParams
+  'chat.set': ChatSetParams
+  'chat.setAccount': ChatSetAccountParams
+  'chat.leave': ChatLeaveParams
+  'chat.verify': ChatVerifyParams
+  'chat.search': ChatSearchParams
+  'chat.download': ChatDownloadParams
+  'chat.send': ChatSendParams
+  'chat.saveDraft': ChatSaveDraftParams
+  'chat.forward': ChatForwardParams
+  'chat.edit': ChatEditParams
+  'chat.delete': ChatDeleteParams
+  'chat.react': ChatReactParams
+  'chat.markRead': ChatMessageParams
+  'chat.resend': ChatMessageParams
+  'chat.discard': ChatMessageParams
   'tasks.lists': NoParams
   'tasks.items': TasksItemsParams
   'tasks.forThread': TasksForThreadParams
@@ -415,6 +522,16 @@ export type CoreCommandResults = {
   'mail.replaceTag': TagReplacement
   'scheduled.list': ScheduledList
   'scheduled.read': ScheduledContent
+  'chat.accounts': ChatAccounts
+  'chat.signIn': ChatSignInStep
+  'chat.list': ChatList
+  'chat.messages': ChatPage
+  'chat.join': ChatJoined
+  'chat.writeTo': ChatJoined
+  'chat.members': ChatMembers
+  'chat.verify': ChatVerifyStep
+  'chat.search': ChatHits
+  'chat.download': ChatFile
   'tasks.lists': TaskLists
   'tasks.items': TaskPage
   'tasks.forThread': TaskPage

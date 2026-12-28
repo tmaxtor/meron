@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material.icons.Icons
@@ -53,6 +54,7 @@ import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -94,6 +96,26 @@ internal fun avatarInitials(value: String): String {
     if (parts.isEmpty()) return "?"
     return parts.take(2).mapNotNull { it.firstOrNull()?.uppercaseChar() }.joinToString("")
 }
+
+// The usual ways a connection to a mail server fails, as the core and the
+// servers word them. The first match counts.
+private val PLAIN_REASONS =
+    listOf(
+        Regex("network (?:is )?(?:unreachable|down)|no route to host|host is (?:down|unreachable)", RegexOption.IGNORE_CASE) to "errors.offline",
+        Regex("dns lookup|failed to lookup address|name or service not known|no such host|no address associated", RegexOption.IGNORE_CASE) to "errors.serverNotFound",
+        Regex("connection refused", RegexOption.IGNORE_CASE) to "errors.refused",
+        Regex(
+            "\\bauthenticationfailed\\b|authentication (?:failed|failure|unsuccessful)|login failed|invalid (?:login|credentials)|username and password not accepted",
+            RegexOption.IGNORE_CASE,
+        ) to "errors.signIn",
+        Regex("timed? ?out|\\btimeout\\b", RegexOption.IGNORE_CASE) to "errors.timeout",
+    )
+
+/** The catalog key that says in plain words what a technical [message] means, for the failures people meet. */
+internal fun plainReasonKey(message: String?): String? = PLAIN_REASONS.firstOrNull { (pattern, _) -> pattern.containsMatchIn(message.orEmpty()) }?.second
+
+/** Whether [message] is a server out of reach, rather than one that refused. */
+internal fun isUnreachable(message: String?): Boolean = plainReasonKey(message).let { it != null && it != "errors.signIn" }
 
 internal fun isAuthError(message: String): Boolean {
     val m = message.lowercase()
@@ -322,6 +344,7 @@ internal fun columnTitle(
     // mailbox is the whole screen, but a board mixes unified and per-account
     // columns whose folders share those names.
     if (column.accountId == UNIFIED_ACCOUNT_ID) return unifiedColumnLabel(column.folderId)
+    if (isChatSource(column.accountId)) return chatSourceTitle(column.accountId, column.folderId)
     return folderTitle(column.accountId, column.folderId, accounts, foldersByAccount)
 }
 
@@ -464,6 +487,7 @@ internal fun ConversationFooter.label(): String =
 internal fun SwipeAction.label(): String =
     when (this) {
         SwipeAction.Archive -> tr("notification.actionArchive")
+        SwipeAction.Move -> tr("buttons.move")
         SwipeAction.Delete -> tr("buttons.delete")
         SwipeAction.None -> tr("settings.swipe.none")
     }
@@ -471,6 +495,7 @@ internal fun SwipeAction.label(): String =
 internal fun SwipeAction.storageValue(): String =
     when (this) {
         SwipeAction.Archive -> "archive"
+        SwipeAction.Move -> "move"
         SwipeAction.Delete -> "delete"
         SwipeAction.None -> "none"
     }
@@ -700,6 +725,10 @@ internal fun PaddingValues.withoutBottom(): PaddingValues {
  *  scrolls under the bar must clear. */
 @Composable
 internal fun navigationBarInset(): androidx.compose.ui.unit.Dp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+
+/** The height of the status bar, for what scrolls on under it. */
+@Composable
+internal fun statusBarHeightPx(): Int = WindowInsets.statusBars.getTop(LocalDensity.current)
 
 /**
  * The bar of a screen of cards on the canvas: the canvas's own color at rest,

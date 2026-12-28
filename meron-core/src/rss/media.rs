@@ -7,6 +7,13 @@ use super::{ParsedItem, stable_hash};
 /// oldest-first after a sync once exceeded.
 const FEED_MEDIA_CAP_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// Whether feed images are kept in the media dir. A server's worker, whose
+/// cache is small and shared, is told not to (`MERON_FEED_IMAGES=off`): the app
+/// then loads them from the feed's own site, as it does any it has no copy of.
+pub(super) fn keeps_images() -> bool {
+    std::env::var_os("MERON_FEED_IMAGES").is_none_or(|value| value != "off")
+}
+
 /// Download each item's inline images into the media dir, filling in their local
 /// `key`. Best-effort: a failed fetch leaves `key = None` (the UI falls back to
 /// the remote URL for image-enabled accounts). Skips images already on disk so
@@ -48,7 +55,7 @@ pub(super) fn cache_feed_images(account: &str, sub_id: &str, items: &mut [Parsed
     }
 }
 
-/// Download and cache a feed's declared icon into the media dir, returning its
+/// Download and cache a feed's icon into the media dir, returning its
 /// media key. Best-effort and idempotent: an already-cached icon (same URL) is
 /// reused without re-fetching, and any failure (empty/bad URL, non-image bytes)
 /// yields `None` so the caller leaves the key empty. Network only — no DB lock.
@@ -67,8 +74,15 @@ pub(super) fn cache_feed_icon(account: &str, sub_id: &str, icon_url: &str) -> Op
     }
     // Same byte-sniffing guard as inline images: only cache genuine image bytes,
     // never a text error page served with HTTP 200.
-    let ext = sniff_image_ext(&resp.body)?;
-    write_feed_icon(&root, account, sub_id, icon_url, ext, &resp.body)
+    if let Some(ext) = sniff_image_ext(&resp.body) {
+        return write_feed_icon(&root, account, sub_id, icon_url, ext, &resp.body);
+    }
+    // Not every client can show an `.ico`, so it is kept as a PNG.
+    let png = resp
+        .body
+        .starts_with(b"\x00\x00\x01\x00")
+        .then(|| crate::avatar::ico_to_png(&resp.body))??;
+    write_feed_icon(&root, account, sub_id, icon_url, "png", &png)
 }
 
 /// The relative dir holding a subscription's cached feed icon. Shares the
@@ -262,6 +276,10 @@ pub(super) fn prune_feed_media(root: &Path) {
         }
         if std::fs::remove_file(&path).is_ok() {
             over = over.saturating_sub(size);
+            // The item's folder too, once empty.
+            if let Some(folder) = path.parent() {
+                let _ = std::fs::remove_dir(folder);
+            }
         }
     }
 }

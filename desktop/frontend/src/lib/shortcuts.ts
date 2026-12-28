@@ -160,7 +160,59 @@ let overrides: ShortcutOverrides = {}
 
 /** Replace the active rebindings. Called by states/settings. */
 export function setShortcutOverrides(next: ShortcutOverrides) {
+  const same = JSON.stringify(next) === JSON.stringify(overrides)
   overrides = next
+  if (same) return
+  shortcutListeners.forEach((listener) => listener())
+}
+
+// Shortcuts that would do nothing right now (⌘/Ctrl+W with no tab open), whose
+// keys the browser or the system then gets. The switch in AppHotkeys finds that
+// out as it runs; a mail's frame has to know before it.
+let idle: readonly IdleKey[] = []
+
+/** 'arrows': bare Up/Down, which step through the open message. */
+export type IdleKey = ShortcutId | 'arrows'
+
+export function setIdleShortcuts(ids: readonly IdleKey[]) {
+  if (ids.join() === idle.join()) return
+  idle = ids
+  shortcutListeners.forEach((listener) => listener())
+}
+
+// Shortcuts this window answers at their default chord, whatever they are rebound to.
+let fixed: readonly ShortcutId[] = []
+
+/** For a window that answers only `ids`, and `fixedIds` at their default chords:
+ *  every other key is the browser's. */
+export function setWindowShortcuts(ids: readonly ShortcutId[], fixedIds: readonly ShortcutId[]) {
+  fixed = fixedIds
+  setIdleShortcuts(['arrows', ...SHORTCUT_IDS.filter((id) => !ids.includes(id) && !fixedIds.includes(id))])
+}
+
+export function shortcutIsIdle(id: IdleKey): boolean {
+  return idle.includes(id)
+}
+
+/** What a mail's frame needs to tell shortcuts as the app does. */
+export function shortcutState(): { overrides: ShortcutOverrides; idle: IdleKey[] } {
+  const bound = { ...overrides }
+  for (const id of fixed) {
+    delete bound[id]
+    // Nor does whatever was bound to that chord since get it here.
+    for (const other of SHORTCUT_IDS) {
+      const chord = bound[other]
+      if (chord && chordEquals(chord, DEFAULT_SHORTCUTS[id])) delete bound[other]
+    }
+  }
+  return { overrides: bound, idle: [...idle] }
+}
+
+const shortcutListeners = new Set<() => void>()
+
+export function onShortcutsChanged(listener: () => void): () => void {
+  shortcutListeners.add(listener)
+  return () => void shortcutListeners.delete(listener)
 }
 
 /** The chord currently bound to a shortcut: the user's override, else the default. */
@@ -183,6 +235,27 @@ export function chordEquals(a: Chord, b: Chord): boolean {
 // their own, Escape cancels the recorder, and Tab has to keep moving focus.
 const UNBINDABLE_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Dead', 'Escape', 'Tab'])
 
+/** The key a shortcut is matched by: the letter typed or, on a keyboard whose
+ * letters aren't Latin (Russian, Greek, Arabic), the one that key has on a US
+ * keyboard. A Latin layout's own letters stay as typed. */
+function shortcutKey(event: KeyboardEvent): string {
+  if (event.key.length !== 1 || !/[^\u0000-\u024f\u1e00-\u1eff\u2000-\u2bff]/.test(event.key)) return event.key
+  const letter = /^Key([A-Z])$/.exec(event.code ?? '')?.[1]
+  if (letter) return event.shiftKey ? letter : letter.toLowerCase()
+  return US_KEYS[event.code ?? '']?.[event.shiftKey ? 1 : 0] ?? event.key
+}
+
+const US_KEYS: Record<string, string> = {
+  Slash: '/?',
+  Period: '.>',
+  Comma: ',<',
+  Semicolon: ';:',
+  Quote: '\'"',
+  BracketLeft: '[{',
+  BracketRight: ']}',
+  Backquote: '`~',
+}
+
 /**
  * The chord a keydown represents, for the rebinding recorder. Returns null for
  * keystrokes that can't be bound — a lone modifier, Escape/Tab, or the "other"
@@ -193,7 +266,8 @@ export function chordFromEvent(event: KeyboardEvent): Chord | null {
   const otherMod = isMac ? event.ctrlKey : event.metaKey
   if (otherMod) return null
 
-  const chord: Chord = { key: event.key.length === 1 ? event.key.toLowerCase() : event.key }
+  const key = shortcutKey(event)
+  const chord: Chord = { key: key.length === 1 ? key.toLowerCase() : key }
   if (isMac ? event.metaKey : event.ctrlKey) chord.mod = true
   if (event.shiftKey) chord.shift = true
   if (event.altKey) chord.alt = true
@@ -236,55 +310,17 @@ export function sanitizeShortcutOverrides(raw: unknown): ShortcutOverrides | nul
   return out
 }
 
-/** Human-readable name for each shortcut, shown in the help overlay. */
-export const SHORTCUT_LABELS: Record<ShortcutId, string> = {
-  'palette.open': 'Command palette',
-  'eml.open': 'Open EML file…',
-  'shortcuts.help': 'Keyboard shortcuts',
-  'settings.open': 'Open settings',
-  'compose.new': 'Compose new message',
-  'compose.replyFull': 'Reply in full editor',
-  'reply.focus': 'Reply (focus quick reply)',
-  'reply.all': 'Reply all (in full editor)',
-  'mail.sync': 'Sync mailbox',
-  'search.thread': 'Search current thread',
-  'search.global': 'Search all messages',
-  'view.toggle': 'Toggle Mail / Kanban board',
-  'view.rail1': 'Go to side navigation item 1',
-  'view.rail2': 'Go to side navigation item 2',
-  'view.rail3': 'Go to side navigation item 3',
-  'view.rail4': 'Go to side navigation item 4',
-  'view.rail5': 'Go to side navigation item 5',
-  'view.rail6': 'Go to side navigation item 6',
-  'view.rail7': 'Go to side navigation item 7',
-  'view.rail8': 'Go to side navigation item 8',
-  'view.rail9': 'Go to side navigation item 9',
-  'tab.close': 'Close tab',
-  'thread.next': 'Next thread',
-  'thread.prev': 'Previous thread',
-  'message.pageDown': 'Scroll message down',
-  'message.pageUp': 'Scroll message up',
-  'thread.archive': 'Archive thread',
-  'thread.star': 'Toggle star',
-  'thread.unread': 'Mark unread',
-  'thread.delete': 'Delete thread',
-  'thread.details': 'Toggle details sidebar',
-  'thread.viewMode': 'Toggle HTML / plain text',
-  'app.quit': 'Quit Meron',
-  'compose.link': 'Add / edit link',
-}
-
 export const isMac = isMacPlatform(navigator.userAgent, navigator.platform ?? '')
 
-/** Grouping for the help overlay, in display order. */
+/** Grouping for the help overlay, in display order; `title` is a string's key. */
 export const SHORTCUT_GROUPS: { title: string; ids: ShortcutId[] }[] = [
   {
-    title: 'General',
+    title: 'settings.sections.general',
     // No quit row on macOS: the native ⌘Q owns that chord, so a rebind would do nothing.
     ids: ['palette.open', 'eml.open', 'shortcuts.help', 'settings.open', ...(isMac ? [] : (['app.quit'] as const))],
   },
   {
-    title: 'Threads',
+    title: 'shortcuts.threads',
     ids: [
       'thread.next',
       'thread.prev',
@@ -299,7 +335,7 @@ export const SHORTCUT_GROUPS: { title: string; ids: ShortcutId[] }[] = [
     ],
   },
   {
-    title: 'Mail',
+    title: 'mobile.tabs.mail',
     ids: [
       'compose.new',
       'reply.focus',
@@ -310,10 +346,10 @@ export const SHORTCUT_GROUPS: { title: string; ids: ShortcutId[] }[] = [
       'search.global',
     ],
   },
-  { title: 'Writing', ids: [...COMPOSER_SHORTCUT_IDS] },
-  { title: 'View', ids: ['view.toggle', 'tab.close'] },
+  { title: 'settings.sections.composer', ids: [...COMPOSER_SHORTCUT_IDS] },
+  { title: 'mobile.android.agendaLayout', ids: ['view.toggle', 'tab.close'] },
   // Every rail slot gets a row, so all nine are visible and rebindable.
-  { title: 'Side navigation', ids: [...RAIL_SHORTCUT_IDS] },
+  { title: 'settings.sections.sideNav', ids: [...RAIL_SHORTCUT_IDS] },
 ]
 
 /** Identify which shortcut, if any, a keydown event matches. Returns null when
@@ -326,13 +362,17 @@ export function matchShortcut(event: KeyboardEvent): ShortcutId | null {
   return shortcutForChord(eventChord(event))
 }
 
-function eventChord(event: KeyboardEvent): Chord {
-  return {
-    key: event.key,
+export function eventChord(event: KeyboardEvent): Chord {
+  const chord = {
+    key: shortcutKey(event),
     mod: isMac ? event.metaKey : event.ctrlKey,
     shift: event.shiftKey,
     alt: event.altKey,
   }
+  // A rebinding recorded with the letter itself, before such keys were matched
+  // by their Latin one, still answers to it.
+  const typed = { ...chord, key: event.key }
+  return typed.key !== chord.key && Object.values(overrides).some((bound) => chordEquals(bound, typed)) ? typed : chord
 }
 
 /** Whether a chord can be bound to a shortcut: one used while writing needs

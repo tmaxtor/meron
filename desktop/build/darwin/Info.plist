@@ -16,7 +16,7 @@
              wails.json: the wails CLI rewrites that file from a Go struct with no
              field for it (`wails dev`), which would drop it without a word. -->
         <key>CFBundleVersion</key>
-        <string>50</string>
+        <string>52</string>
         <key>CFBundleGetInfoString</key>
         <string>{{.Info.Comments}}</string>
         <key>CFBundleShortVersionString</key>
@@ -39,6 +39,9 @@
              fastlane-config/ios/Fastfile. -->
         <key>ITSAppUsesNonExemptEncryption</key>
         <false/>
+        <!-- For voice messages. WebKit offers pages no microphone without it. -->
+        <key>NSMicrophoneUsageDescription</key>
+        <string>Meron uses the microphone to record the voice messages you send.</string>
         <key>CFBundleDocumentTypes</key>
         <array>
           <dict>

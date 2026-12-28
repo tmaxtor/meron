@@ -748,6 +748,52 @@ pub fn get_starred_all_accounts(
     Ok(out)
 }
 
+/// The emoji `account` already reacted with to the message `message_id`, found
+/// at `folder` and `uid`: those of its reactions in the same conversation that
+/// were read, whichever page they would be on.
+pub fn own_reactions(
+    conn: &Connection,
+    account: &str,
+    folder: &str,
+    uid: u32,
+    message_id: &str,
+) -> Result<std::collections::HashSet<String>> {
+    let mine = super::self_addrs(conn, account);
+    let target = crate::reaction::id_key(message_id);
+    let mut stmt = conn.prepare(
+        "SELECT json_extract(json, '$.reaction'), from_addr,
+                COALESCE(json_extract(json, '$.in_reply_to'), ''),
+                folder, COALESCE(json_extract(json, '$.delivered'), 0)
+           FROM messages
+          WHERE account = ?1 AND thread_key <> ''
+            AND thread_key = (SELECT thread_key FROM messages
+                               WHERE account = ?1 AND folder = ?2 AND uid = ?3)
+            AND json_extract(json, '$.reaction') IS NOT NULL",
+    )?;
+    let rows = stmt.query_map(params![account, folder, uid], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, bool>(4)?,
+        ))
+    })?;
+    let mut emoji = std::collections::HashSet::new();
+    for row in rows {
+        let (reaction, from, answers, folder, delivered) = row?;
+        // Ours as the conversation shows it: a colleague's from an address
+        // we share is not.
+        if crate::reaction::id_key(&answers) == target
+            && (super::in_sent_mailbox(conn, account, &folder)
+                || super::account_message_is_outgoing(account, &mine, &folder, &from, delivered))
+        {
+            emoji.insert(reaction);
+        }
+    }
+    Ok(emoji)
+}
+
 pub fn get_thread_headers(
     conn: &Connection,
     account: &str,
@@ -920,17 +966,20 @@ pub fn resolve_message_uids(
 }
 
 /// Delete locally cached messages whose UIDs are no longer on the server.
-/// `server_uids` must be the complete UID set for the folder. Returns the
-/// number of rows removed.
+/// `server_uids` must be the complete UID set for the folder below `until`:
+/// messages from there on arrived after it was read, and are kept. Returns
+/// the number of rows removed.
 pub fn prune_missing_messages(
     conn: &Connection,
     account: &str,
     folder: &str,
     server_uids: &std::collections::HashSet<u32>,
+    until: u32,
 ) -> Result<usize> {
-    let mut stmt = conn.prepare("SELECT uid FROM messages WHERE account = ?1 AND folder = ?2")?;
+    let mut stmt =
+        conn.prepare("SELECT uid FROM messages WHERE account = ?1 AND folder = ?2 AND uid < ?3")?;
     let local_uids: Vec<u32> = stmt
-        .query_map(params![account, folder], |row| row.get::<_, u32>(0))?
+        .query_map(params![account, folder, until], |row| row.get::<_, u32>(0))?
         .filter_map(|r| r.ok())
         .collect();
     drop(stmt);
@@ -1036,6 +1085,18 @@ fn prune_removed_message_markers(conn: &Connection) -> Result<()> {
         params![removed_message_epoch(conn)?],
     )?;
     Ok(())
+}
+
+/// Every UID of `folder` stored here, or removed here and maybe still on the
+/// server.
+pub fn known_uids(conn: &Connection, account: &str, folder: &str) -> Result<HashSet<u32>> {
+    let mut known = removed_uids_in(conn, account, folder)?;
+    let mut stmt =
+        conn.prepare_cached("SELECT uid FROM messages WHERE account = ?1 AND folder = ?2")?;
+    for uid in stmt.query_map(params![account, folder], |row| row.get(0))? {
+        known.insert(uid?);
+    }
+    Ok(known)
 }
 
 fn removed_uids_in(conn: &Connection, account: &str, folder: &str) -> Result<HashSet<u32>> {
@@ -1228,6 +1289,7 @@ pub fn get_cached_message(
         message_id,
         references,
         delivered: extra["delivered"].as_bool().unwrap_or(false),
+        mailing_list: extra["mailing_list"].as_bool(),
         date,
         body,
         body_html,
@@ -1236,11 +1298,16 @@ pub fn get_cached_message(
             .get("invite")
             .cloned()
             .and_then(|value| serde_json::from_value(value).ok()),
+        reaction: extra["reaction"].as_str().map(str::to_string),
         crypto: extra
             .get("crypto")
             .cloned()
             .and_then(|value| serde_json::from_value(value).ok()),
         draft_sign: extra["draft_sign"].as_bool(),
+        draft_forwards: extra
+            .get("draft_forwards")
+            .cloned()
+            .and_then(|value| serde_json::from_value(value).ok()),
         found_keys: Default::default(),
         preview: String::new(),
         attachments,
@@ -1344,12 +1411,15 @@ pub fn save_cached_message(
         "message_id": message.message_id,
         "references": message.references,
         "delivered": message.delivered,
+        "mailing_list": message.mailing_list,
         "body_html": message.body_html,
         "body_is_rendered": message.body_is_rendered,
         "attachments": attachments_json,
         "invite": message.invite,
+        "reaction": message.reaction,
         "crypto": message.crypto,
         "draft_sign": message.draft_sign,
+        "draft_forwards": message.draft_forwards,
     })
     .to_string();
 

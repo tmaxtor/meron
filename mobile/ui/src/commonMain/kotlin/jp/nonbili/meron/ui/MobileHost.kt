@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import jp.nonbili.meron.shared.ComposeDraft
+import jp.nonbili.meron.shared.MeronCore
 
 /** Native hosts use this when a URL can arrive after their Compose controller
  * has been created. Taking the value clears it so recreation cannot replay it. */
@@ -67,6 +68,13 @@ sealed interface ManagedTokenRefresh {
  *  and the Android-only Google device-account OAuth. iOS supplies no-op/false
  *  defaults where a capability does not apply. */
 interface MobileHost {
+    /** On a server's profile, the device's own core, for what may not depend on
+     *  reaching the server; null when the open profile is that core's. */
+    val deviceCore: MeronCore? get() = null
+
+    /** The open profile. */
+    val profileId: String get() = LOCAL_PROFILE_ID
+
     fun notificationsEnabled(): Boolean
 
     fun requestNotificationPermission()
@@ -169,6 +177,14 @@ interface MobileHost {
         accountId: String,
         expiresAtEpochSeconds: Long,
     )
+
+    /** Whether [accountId] signed in with a system Google account, so its
+     *  tokens come from the platform rather than a browser refresh token. */
+    fun isManagedGoogleAccount(accountId: String): Boolean = false
+
+    /** Stop minting platform tokens for [accountId]: it signed in through the
+     *  browser, which stored its own refresh token in meron-core. */
+    fun forgetManagedGoogleAccount(accountId: String) {}
 }
 
 /** Fallback host: no system Google sign-in; reports notifications as enabled so

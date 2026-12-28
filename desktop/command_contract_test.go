@@ -64,7 +64,7 @@ func asJSON(t *testing.T, value any) any {
 // (the composer's files, kept by key: put in place for a send or a draft,
 // claimed by a draft, let go once it is sent or discarded). Cases
 // that name such files are left to their own tests; the rest pass through.
-var hostedCoreCommands = []string{"mail.send", "mail.saveDraft", "mail.discardDraft", "scheduled.create"}
+var hostedCoreCommands = []string{"mail.send", "mail.saveDraft", "mail.discardDraft", "scheduled.create", "chat.send"}
 
 // TestCoreCommandsFollowManifest checks the bridge passes each command of the
 // core's manifest (manifestCommands) through, and no command the core does not
@@ -159,6 +159,7 @@ func TestCoreCommandsWithoutCore(t *testing.T) {
 		"mail.move":            map[string]any{"ok": true},
 		"mail.copy":            map[string]any{"ok": true},
 		"mail.archive":         map[string]any{"ok": true},
+		"chat.accounts":        map[string]any{"services": []any{}, "accounts": []any{}},
 		"mail.tagList":         map[string]any{"tags": []any{}},
 		"mail.rules":           map[string]any{"rules": []any{}},
 		"mail.ruleStatus":      map[string]any{"log": []any{}, "running": map[string]any{}},
@@ -189,6 +190,8 @@ func TestCoreCommandsWithoutCore(t *testing.T) {
 		"account.setImages", "account.setConversationHtml", "account.setUnified", "account.setMuted", "account.setColor", "account.setName", "account.setSenderName", "account.setSignature", "account.setSaveSentCopy", "account.setInviteCalendar", "account.setChatWallpaper", "account.setRSSSyncInterval", "account.setRSSRetention", "account.setAliases", "account.reorder", "account.setPaused",
 		// So are how accounts connect.
 		"account.setProxy", "account.setCertPin", "account.probeCert", "account.setAliasSmtp", "account.autodiscover",
+		// So are muted conversations.
+		"mail.setMuted",
 		// So are searches' conversions and new messages' ids.
 		"search.parse", "search.build", "mail.allocateIdentity",
 		// So are a feed account's feeds.
@@ -197,8 +200,12 @@ func TestCoreCommandsWithoutCore(t *testing.T) {
 		"mail.contactThreads", "contacts.noteGet", "contacts.noteSet",
 		// So are the calendar and invitations.
 		"calendar.events", "calendar.get", "calendar.create", "calendar.update", "calendar.delete", "calendar.restore", "invite.addToCalendar", "invite.removeFromCalendar", "invite.respond",
+		// Nor is a reaction mailed without it.
+		"mail.react",
 		// So are the folders.
 		"mail.folderCreate", "mail.folderDelete", "mail.folderRename", "mail.folderSetNotify",
+		// So is chat.
+		"chat.signIn", "chat.signOut", "chat.list", "chat.messages", "chat.fetch", "chat.search", "chat.download", "chat.edit", "chat.delete", "chat.react", "chat.markRead", "chat.resend", "chat.discard", "chat.join", "chat.writeTo", "chat.answerInvitation", "chat.members", "chat.saveDraft", "chat.forward", "chat.typing", "chat.set", "chat.setAccount", "chat.leave", "chat.verify",
 		// So are the boards.
 		"tasks.lists", "tasks.items", "tasks.forThread", "tasks.listCreate", "tasks.listRename", "tasks.listDelete", "tasks.listReorder", "tasks.create", "tasks.update", "tasks.setDone", "tasks.delete", "tasks.reorder", "tasks.clearCompleted", "tasks.restore"}
 	if len(want)+len(unavailable)+len(refused) != len(coreCommands) {

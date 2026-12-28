@@ -12,7 +12,9 @@ import {
   modalOpen,
   showToast,
 } from '../../states/ui'
-import { settings$, visibleSideNavAccounts } from '../../states/settings'
+import { settings$ } from '../../states/settings'
+import { chats$, openChats, openChatSearch } from '../../states/chats'
+import { railItems } from '../../states/rail'
 import { accounts$ } from '../../states/accounts'
 import {
   kanban$,
@@ -49,6 +51,8 @@ import {
   replyInConversation,
   toggleConversationMode,
 } from '../../states/compose'
+import { observe } from '@legendapp/state'
+import { chatOnScreen, tabOnScreen } from '../../states/chatTabs'
 import { compose$ } from '../../states/composeState'
 import { closeComposeSessionKeepingDraft } from '../../states/composeSessions'
 import { calendar$ } from '../../states/calendar'
@@ -56,6 +60,7 @@ import { handleEditUndoKeyDown } from '../../lib/editUndo'
 import { closeTopEscapeLayer } from '../../lib/useEscapeKey'
 import { inMessageScroller, pageOpenMessage, stepOpenMessage } from '../chat/messagePaging'
 import {
+  setIdleShortcuts,
   isArrowKey,
   isBareKeystroke,
   isMac,
@@ -76,10 +81,27 @@ function threadSearchVisible(): boolean {
   return !kanban$.activeBoardId.peek() || !!kanbanPaneThreadId()
 }
 
-// The full calendar and Scheduled replace mail; the event editor (from either calendar,
+// Whether a chat is on screen, with nothing over it.
+function chatSearchable(): boolean {
+  return (
+    !!chatOnScreen() &&
+    !ui$.calendarOpen.peek() &&
+    !ui$.scheduledOpen.peek() &&
+    !calendar$.editor.peek() &&
+    !modalOpen()
+  )
+}
+
+// The full calendar, Scheduled and chats replace mail; the event editor (from either calendar,
 // the panel included) is a modal over it.
 function mailCovered(): boolean {
-  return ui$.calendarOpen.peek() || ui$.scheduledOpen.peek() || !!calendar$.editor.peek()
+  return (
+    ui$.calendarOpen.peek() ||
+    ui$.scheduledOpen.peek() ||
+    ui$.chatsOpen.peek() ||
+    !!chatOnScreen() ||
+    !!calendar$.editor.peek()
+  )
 }
 
 // Bare shortcuts are thread-list/conversation actions. They apply in the kanban
@@ -266,33 +288,13 @@ function handleRailShortcut(action: ShortcutId): boolean {
   const slot = RAIL_SHORTCUT_IDS.indexOf(action as RailShortcutId)
   if (slot === -1 || modalOpen() || calendar$.editor.peek()) return false
 
-  let target = slot
-  if (settings$.showUnifiedInboxInSideNav.peek()) {
-    if (target === 0) {
-      openMailAccount('unified')
-      return true
-    }
-    target -= 1
-  }
-
-  const views = settings$.customViews.peek()
-  if (views[target]) {
-    openMailAccount(viewAccountId(views[target].id))
-    return true
-  }
-  target -= views.length
-
-  const boards = settings$.kanbanBoards.peek()
-  const board = boards[target]
-  if (board) {
-    selectKanbanBoard(board.id)
-    return true
-  }
-  target -= boards.length
-
-  const account = visibleSideNavAccounts(accounts$.peek())[target]
-  if (!account) return false
-  openMailAccount(account.id)
+  const item = railItems()[slot]
+  if (!item) return false
+  if (item.kind === 'unified') openMailAccount('unified')
+  else if (item.kind === 'view') openMailAccount(viewAccountId(item.id))
+  else if (item.kind === 'board') selectKanbanBoard(item.id)
+  else if (item.kind === 'account') openMailAccount(item.id)
+  else openChats(item.id)
   return true
 }
 
@@ -399,6 +401,10 @@ export function AppHotkeys() {
         if (isTyping(event.target) || !bareShortcutsActive()) return
       }
 
+      if (action === 'search.thread' && chatSearchable() && openChatSearch()) {
+        event.preventDefault()
+        return
+      }
       if (MAIL_VIEW_ACTIONS.has(action) && mailCovered()) return
 
       const selected = () => activeThreadId()
@@ -461,7 +467,7 @@ export function AppHotkeys() {
         case 'tab.close': {
           // Close the active reader/compose tab. When none is open, let ⌘/Ctrl+W
           // pass through to its default (e.g. closing the window).
-          const tab = compose$.activeTab.peek()
+          const tab = tabOnScreen()
           if (!tab) return
           event.preventDefault()
           void closeMessageTab(tab)
@@ -562,7 +568,7 @@ export function AppHotkeys() {
     // Keys forwarded out of an HTML message iframe, which the global keydown
     // listener never sees: ⌘/Ctrl (or Alt) chords such as ⌘/Ctrl+F, bare
     // single-key shortcuts, plus bare ArrowUp/ArrowDown. The detail is the
-    // chord HtmlFrame reconstructed.
+    // chord the frame reconstructed (mailFrame/events.ts).
     const onFrameKeyDown = (event: Event) => {
       const chord = (event as CustomEvent<(Chord & { repeat?: boolean }) | undefined>).detail
       if (!chord?.key) return
@@ -623,6 +629,10 @@ export function AppHotkeys() {
       }
     }
 
+    // With no tab to close, ⌘/Ctrl+W is the browser's or the system's, also
+    // when pressed in a mail's frame, which has to know beforehand.
+    const stopIdle = observe(() => setIdleShortcuts(tabOnScreen() ? [] : ['tab.close']))
+
     window.addEventListener('keydown', onKeyDown)
     window.addEventListener('focusin', trackThreadListDeleteScope)
     window.addEventListener('pointerdown', trackThreadListDeleteScope)
@@ -630,6 +640,7 @@ export function AppHotkeys() {
     window.addEventListener('pointerdown', trackKeyboardRegion)
     window.addEventListener('meron.frameKeyDown', onFrameKeyDown)
     return () => {
+      stopIdle()
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('focusin', trackThreadListDeleteScope)
       window.removeEventListener('pointerdown', trackThreadListDeleteScope)

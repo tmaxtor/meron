@@ -15,6 +15,7 @@ import android.util.Base64
 import android.util.Log
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -161,6 +162,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.lifecycle.lifecycleScope
 import jp.nonbili.meron.shared.AccountAliasParams
 import jp.nonbili.meron.shared.AccountAliasesParams
 import jp.nonbili.meron.shared.AccountAvatarParams
@@ -292,7 +294,7 @@ class ComposeMainActivity : ComponentActivity() {
         installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        incomingMailtoDraft = intent.toSharedComposeDraft(this)
+        takeSharedDraft(intent)
         incomingOAuthCallbackUrl = intent.toOAuthCallbackUrl()
         AndroidNotificationService.ensureChannels(this)
         AndroidReminders.refresh(this)
@@ -304,16 +306,43 @@ class ComposeMainActivity : ComponentActivity() {
         }
         AndroidBackgroundSyncScheduler.sync(this, loadAppBoolean(this, BACKGROUND_SYNC_ENABLED_PREF, true))
         jp.nonbili.meron.ui.androidImageContext = this
-        val coreInitJson =
+        val dbKey =
             if (MeronCoreNative.isLoaded()) {
-                MeronCoreNative.configureJson(filesDir.absolutePath, MeronDbKey.get(this))
+                runCatching { MeronDbKey.get(this) }
+                    .onFailure { AndroidSyncDiagnosticLog.append(this, "store key not stored: ${it.javaClass.simpleName}") }
+                    .getOrNull()
             } else {
-                ""
+                null
+            }
+        val coreInitJson = dbKey?.let { MeronCoreNative.configureJson(filesDir.absolutePath, it) }.orEmpty()
+        val storeTrouble =
+            when {
+                !MeronCoreNative.isLoaded() -> {
+                    jp.nonbili.meron.ui.StoreTrouble
+                        .EngineMissing(describeCoreLoadFailure(this))
+                }
+
+                dbKey == null -> {
+                    jp.nonbili.meron.ui.StoreTrouble.KeyNotStored
+                }
+
+                MeronDbKey.unreadable -> {
+                    jp.nonbili.meron.ui.StoreTrouble.KeyUnreadable
+                }
+
+                else -> {
+                    null
+                }
             }
         // The open profile: the local one, or a server the device signed in
         // to, whose commands go there. Each keeps its own app state.
         // A notification opens the profile its mail is in. Only a fresh
         // start: opening again on another profile keeps the same intent.
+        // Android restores a killed app with the intent it was first started
+        // with, a Move request already answered included.
+        if (savedInstanceState != null && !savedInstanceState.getBoolean(STATE_MOVE_PENDING)) {
+            intent.removeExtra(AndroidNotificationService.EXTRA_MOVE)
+        }
         if (savedInstanceState == null) intent.notificationProfileId(this)?.let { switchToNotificationProfile(it) }
         val serverTransport = HttpServerTransport()
         val profileHost = AndroidProfileHost(this, serverTransport)
@@ -341,7 +370,13 @@ class ComposeMainActivity : ComponentActivity() {
                         val (profile, token) = server
                         LoggedMeronCore(
                             ServerProfileCore(
-                                jp.nonbili.meron.shared.RemoteMeronCore(profile.url, token, serverTransport) {
+                                applicationContext,
+                                jp.nonbili.meron.shared.RemoteMeronCore(
+                                    profile.url,
+                                    token,
+                                    serverTransport,
+                                    showsReminders = { AndroidReminders.canShow(applicationContext) },
+                                ) {
                                     profileHost.signedOutOfServer(profile.id, token)
                                 },
                                 profile.id,
@@ -353,32 +388,42 @@ class ComposeMainActivity : ComponentActivity() {
                 }
             val coreLoaded = server != null || MeronCoreNative.isLoaded()
             androidx.compose.runtime.CompositionLocalProvider(jp.nonbili.meron.ui.LocalProfileHost provides profileHost) {
-                jp.nonbili.meron.ui.NewerStoreGate(
-                    core = appCore,
+                jp.nonbili.meron.ui.StoreTroubleGate(
                     // A server keeps its own store.
-                    coreLoaded = server == null && MeronCoreNative.isLoaded(),
+                    trouble = storeTrouble.takeIf { server == null },
                     prefs = appPrefs,
                     locale = localeController,
-                    onQuit = { finishAndRemoveTask() },
+                    onRetry = { recreate() },
+                    onErase = { MeronDbKey.eraseAndStartOver(applicationContext) },
                 ) {
-                    jp.nonbili.meron.ui.MeronApp(
+                    jp.nonbili.meron.ui.NewerStoreGate(
                         core = appCore,
-                        coreLoaded = coreLoaded,
+                        // A server keeps its own store.
+                        coreLoaded = server == null && MeronCoreNative.isLoaded(),
                         prefs = appPrefs,
-                        kanbanPrefs = kanbanPrefs,
-                        services = platformServices,
                         locale = localeController,
-                        mobileHost = mobileHost,
-                        coreInitJson = if (server == null) coreInitJson else "",
-                        incomingMailtoDraft = incomingMailtoDraft,
-                        onMailtoDraftConsumed = ::consumeMailtoIntent,
-                        incomingOAuthCallbackUrl = incomingOAuthCallbackUrl,
-                        onOAuthCallbackConsumed = ::consumeOAuthIntent,
-                        incomingNotificationThreadTarget = incomingNotificationThreadTarget,
-                        // Storing and pushing to the OS both happen in MeronApp; the
-                        // Activity only has to reload its resources for the new language.
-                        onLanguageApplied = { recreate() },
-                    )
+                        onQuit = { finishAndRemoveTask() },
+                    ) {
+                        jp.nonbili.meron.ui.MeronApp(
+                            core = appCore,
+                            coreLoaded = coreLoaded,
+                            prefs = appPrefs,
+                            kanbanPrefs = kanbanPrefs,
+                            services = platformServices,
+                            locale = localeController,
+                            mobileHost = mobileHost,
+                            coreInitJson = if (server == null) coreInitJson else "",
+                            incomingMailtoDraft = incomingMailtoDraft,
+                            onMailtoDraftConsumed = ::consumeMailtoIntent,
+                            incomingOAuthCallbackUrl = incomingOAuthCallbackUrl,
+                            onOAuthCallbackConsumed = ::consumeOAuthIntent,
+                            incomingNotificationThreadTarget = incomingNotificationThreadTarget,
+                            onNotificationThreadTargetConsumed = ::consumeMoveRequest,
+                            // Storing and pushing to the OS both happen in MeronApp; the
+                            // Activity only has to reload its resources for the new language.
+                            onLanguageApplied = { recreate() },
+                        )
+                    }
                 }
             }
         }
@@ -387,7 +432,7 @@ class ComposeMainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        incomingMailtoDraft = intent.toSharedComposeDraft(this)
+        takeSharedDraft(intent)
         incomingOAuthCallbackUrl = intent.toOAuthCallbackUrl()
         incomingNotificationThreadTarget = intent.notificationTargetIn(this, openProfileId)
         intent.notificationProfileId(this)?.let { id ->
@@ -405,6 +450,54 @@ class ComposeMainActivity : ComponentActivity() {
     }
 
     private var openProfileId = jp.nonbili.meron.ui.LOCAL_PROFILE_ID
+
+    private var sharedDraftJob: Job? = null
+
+    /** Opens a mailto link's draft, or once its files are read, what was shared. */
+    private fun takeSharedDraft(intent: Intent) {
+        sharedDraftJob?.cancel()
+        incomingMailtoDraft = intent.toMailtoDraft()
+        if (incomingMailtoDraft != null || !intent.sharesContent) return
+        sharedDraftJob =
+            lifecycleScope.launch {
+                val shared = withContext(Dispatchers.IO) { intent.toSharedComposeDraft(applicationContext) }
+                incomingMailtoDraft = shared.draft
+                if (shared.tooLarge.isNotEmpty()) {
+                    val message =
+                        generatedIcuString(
+                            resourceLanguageTag(),
+                            "mobile.share.tooLarge",
+                            mapOf("name" to shared.tooLarge.joinToString(", "), "size" to MAX_SHARED_BYTES / 1024 / 1024),
+                        )
+                    Toast.makeText(this@ComposeMainActivity, message, Toast.LENGTH_LONG).show()
+                }
+            }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_MOVE_PENDING, intent.getBooleanExtra(AndroidNotificationService.EXTRA_MOVE, false))
+    }
+
+    /** Pressing a button leaves its row in the shade, unlike tapping the row, so
+     *  Move clears it here. The request also comes off the intent: recreating
+     *  the activity would otherwise ask again. */
+    private fun consumeMoveRequest() {
+        if (!intent.getBooleanExtra(AndroidNotificationService.EXTRA_MOVE, false)) return
+        val accountName = intent.getStringExtra(AndroidNotificationService.EXTRA_MOVE_ACCOUNT_NAME).orEmpty()
+        val accountId = intent.getStringExtra(AndroidNotificationService.EXTRA_ACCOUNT_ID).orEmpty()
+        val folder = intent.getStringExtra(AndroidNotificationService.EXTRA_FOLDER).orEmpty()
+        val threadKey = intent.getStringExtra(AndroidNotificationService.EXTRA_THREAD_KEY).orEmpty()
+        setIntent(
+            Intent(intent).apply {
+                removeExtra(AndroidNotificationService.EXTRA_MOVE)
+                removeExtra(AndroidNotificationService.EXTRA_MOVE_ACCOUNT_NAME)
+            },
+        )
+        val cleared = AndroidNotificationService.cancelThreadRows(this, accountId, threadKey, openProfileId)
+        if (cleared.isEmpty()) return
+        AndroidNotificationService.refreshNewMailSummary(this, accountId, accountName, folder, cleared, openProfileId)
+    }
 
     private fun consumeMailtoIntent() {
         incomingMailtoDraft = null
@@ -593,6 +686,7 @@ class ComposeMainActivity : ComponentActivity() {
     fun currentOAuthCallbackUrlForTesting(): String? = incomingOAuthCallbackUrl
 
     private companion object {
+        const val STATE_MOVE_PENDING = "move_pending"
         const val FOREGROUND_ENGINE_TAG = "MeronForegroundEngine"
         const val FOREGROUND_TOKEN_REFRESH_CHECK_INTERVAL_MS = 5 * 60 * 1_000L
     }
@@ -615,11 +709,20 @@ private fun Intent.notificationTargetIn(
 ): jp.nonbili.meron.ui.NotificationThreadTarget? = toNotificationThreadTarget()?.takeIf { notificationProfileId(context) == profileId }
 
 private fun Intent.toNotificationThreadTarget(): jp.nonbili.meron.ui.NotificationThreadTarget? {
+    AndroidChatNotifications.targetOf(this)?.let { (account, chat) ->
+        return jp.nonbili.meron.ui
+            .NotificationThreadTarget(accountId = account, folder = "", chatId = chat)
+    }
     val account = getStringExtra(AndroidNotificationService.EXTRA_ACCOUNT_ID).orEmpty()
     val folder = getStringExtra(AndroidNotificationService.EXTRA_FOLDER).orEmpty()
     val threadKey = getStringExtra(AndroidNotificationService.EXTRA_THREAD_KEY).orEmpty()
     // The group summary carries no thread key: it opens the folder, not a thread.
     if (account.isBlank() || folder.isBlank()) return null
     return jp.nonbili.meron.ui
-        .NotificationThreadTarget(accountId = account, folder = folder, threadKey = threadKey)
+        .NotificationThreadTarget(
+            accountId = account,
+            folder = folder,
+            threadKey = threadKey,
+            move = getBooleanExtra(AndroidNotificationService.EXTRA_MOVE, false),
+        )
 }

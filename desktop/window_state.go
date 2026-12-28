@@ -164,7 +164,7 @@ func (a *App) flushWindowState() {
 // Main-window closing controls application lifetime explicitly, independent
 // of how many document windows remain or whether a window is visible on macOS.
 func (a *App) mainWindowCloseRequested() {
-	if !a.quitting.Load() && a.closeToTray.Load() {
+	if !a.quitting.Load() && a.closeToTray.Load() && trayAvailable() {
 		a.hideMainWindow()
 		return
 	}
@@ -176,10 +176,11 @@ func (a *App) mainWindowCloseRequested() {
 }
 
 // beforeClose runs for the close button and for every quit. With
-// close-to-tray on, the close button only hides the window; the tray's Quit
+// close-to-tray on, the close button only hides the window, unless there is no
+// tray to bring it back from; the tray's Quit
 // and the updater mark the quit as intended first, so they still go through.
 func (a *App) beforeClose(ctx context.Context) (prevent bool) {
-	if !hideOnCloseNatively && !a.quitting.Load() && a.closeToTray.Load() {
+	if !hideOnCloseNatively && !a.quitting.Load() && a.closeToTray.Load() && trayAvailable() {
 		a.hideMainWindow()
 		return true
 	}
@@ -199,6 +200,9 @@ var appQuit = wailsRuntime.Quit
 // The close hook saved its state while it was still available; do not replace
 // that snapshot with the destroyed window's zero/default values.
 func (a *App) shouldQuit() bool {
+	if a.holdForUnsent() {
+		return false
+	}
 	if !a.closing.Load() {
 		a.rememberWindowState(a.ctx)
 	}
@@ -216,13 +220,8 @@ func (a *App) quit() {
 }
 
 // requestQuit is the Ctrl+Q shortcut (Linux/Windows; macOS has a native ⌘Q).
-// It exits like the tray's Quit, except that close-to-tray turns it into
-// hiding the window, the same as the close button.
+// It exits like the tray's Quit; close-to-tray is about the close button.
 func (a *App) requestQuit() {
-	if !hideOnCloseNatively && a.closeToTray.Load() {
-		a.hideMainWindow()
-		return
-	}
 	a.quit()
 }
 
@@ -234,6 +233,7 @@ func (a *App) quitOnSignal() {
 	signal.Notify(signals, syscall.SIGTERM, os.Interrupt)
 	go func() {
 		for range signals {
+			a.mustQuit.Store(true)
 			a.quit()
 		}
 	}()

@@ -130,6 +130,7 @@ pub fn dispatch_protocol_request(req: &Request) -> Result<Value, String> {
         "mail.starredItems" => Ok(json!(crate::mail_model::StarredPage::default())),
         "mail.allocateIdentity" => Ok(json!({ "message_id": "" })),
         "mail.send" => Ok(json!({ "ok": true })),
+        "mail.react" => Ok(json!({ "ok": true })),
         "invite.respond" => Ok(json!({ "ok": true })),
         "mail.saveDraft" => Ok(json!({ "ok": true })),
         "mail.discardDraft" => Ok(json!({ "ok": true, "deleted": 0, "permanent": true })),
@@ -142,6 +143,7 @@ pub fn dispatch_protocol_request(req: &Request) -> Result<Value, String> {
         "mail.emptyFolder" => Ok(json!({ "ok": true, "deleted": 0, "expunged": 0 })),
         "mail.markStarred" => Ok(json!({ "ok": true })),
         "mail.setTags" => Ok(json!({ "ok": true })),
+        "mail.setMuted" => Ok(json!({ "ok": true })),
         "mail.tagList" => Ok(json!({ "tags": [] })),
         "mail.replaceTag" => Ok(json!({ "ok": true, "rules": [], "queries": [] })),
         "mail.rules" | "mail.setRules" => Ok(json!(store::RuleList::default())),
@@ -309,6 +311,7 @@ pub fn dispatch_mobile_protocol_request(req: &Request, data_dir: &str) -> Result
         | "scheduled.dismiss"
         | "scheduled.next"
         | "scheduled.run" => scheduled::dispatch(data_dir, &req.method, &req.params),
+        "mail.react" => send_mobile_reaction(data_dir, &req.params),
         "invite.respond" => respond_mobile_invite(data_dir, &req.params),
         "mail.saveDraft" => save_mobile_draft(data_dir, &req.params),
         "mail.discardDraft" => discard_mobile_draft(data_dir, &req.params),
@@ -321,6 +324,7 @@ pub fn dispatch_mobile_protocol_request(req: &Request, data_dir: &str) -> Result
         "mail.emptyFolder" => empty_mobile_folder(data_dir, &req.params),
         "mail.markStarred" => mark_mobile_thread_starred(data_dir, &req.params),
         "mail.setTags" => set_mobile_thread_tags(data_dir, &req.params),
+        "mail.setMuted" => set_mobile_thread_muted(data_dir, &req.params),
         "mail.tagList" => list_mobile_tags(data_dir),
         "mail.replaceTag" => replace_mobile_tag(data_dir, &req.params),
         "mail.rules" => mobile_rules(data_dir),

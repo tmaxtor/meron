@@ -1,6 +1,7 @@
 // A throwaway Postfix/Dovecot server in a container, the same image and config
 // the Go integration tests use (desktop/mailserver_harness_test.go): plaintext
-// IMAP and SMTP submission on loopback, with alice@mail.test and bob@mail.test.
+// IMAP and SMTP submission on loopback, with alice@mail.test, bob@mail.test
+// and studio@mail.test.
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
@@ -12,8 +13,13 @@ export const MAIL_SERVER_IMAGE = 'ghcr.io/docker-mailserver/docker-mailserver:16
 export const MAIL_HOSTNAME = 'mail.test'
 export const TEST_PASSWORD = 'testpass'
 
+// Each app holds a few connections, and up to three of them have Alice's
+// mailbox at once: more than the ten Dovecot allows an address by default.
 const DOVECOT_CONF = `auth_allow_cleartext = yes
 ssl = no
+protocol imap {
+    mail_max_userip_connections = 100
+}
 namespace inbox {
     mailbox Archive {
         auto = subscribe
@@ -28,11 +34,11 @@ export interface MailServer {
   smtpPort: number
 }
 
-function requireDocker() {
+export function requireDocker() {
   try {
     execFileSync('docker', ['version'], { stdio: 'ignore' })
   } catch {
-    throw new Error('e2e tests need Docker to run the mail server')
+    throw new Error('Docker is needed to run the mail server, and it is not reachable')
   }
 }
 
@@ -47,21 +53,21 @@ export async function freePort(): Promise<number> {
   })
 }
 
-export async function startMailServer(): Promise<MailServer> {
-  requireDocker()
-  const config = mkdtempSync(path.join(tmpdir(), 'meron-e2e-mail-'))
-  onCleanup(() => rmSync(config, { recursive: true, force: true }))
+/** Writes the server's accounts and settings into `dir`, which the container
+ *  reads at every start. */
+export function writeMailServerConfig(dir: string) {
   const files: Record<string, string> = {
-    'postfix-accounts.cf': ['alice', 'bob'].map((user) => `${user}@${MAIL_HOSTNAME}|{PLAIN}${TEST_PASSWORD}\n`).join(''),
+    'postfix-accounts.cf': ['alice', 'bob', 'studio'].map((user) => `${user}@${MAIL_HOSTNAME}|{PLAIN}${TEST_PASSWORD}\n`).join(''),
     'dovecot.cf': DOVECOT_CONF,
     'postfix-master.cf': 'submission/inet/smtpd_tls_security_level=none\nsubmission/inet/smtpd_tls_auth_only=no\n',
   }
-  for (const [name, contents] of Object.entries(files)) writeFileSync(path.join(config, name), contents)
+  for (const [name, contents] of Object.entries(files)) writeFileSync(path.join(dir, name), contents)
+}
 
-  const imapPort = await freePort()
-  let smtpPort = await freePort()
-  while (smtpPort === imapPort) smtpPort = await freePort()
-
+/** Starts a container with the settings in `config`, and returns its ID.
+ *  `options` go to `docker run` as they are, say a name or a volume. */
+export function runMailServer(config: string, imapPort: number, smtpPort: number, options: string[]): string {
+  requireDocker()
   const disabled = [
     'AMAVIS',
     'SPAMASSASSIN',
@@ -75,12 +81,12 @@ export async function startMailServer(): Promise<MailServer> {
     'MTA_STS',
     'UPDATE_CHECK',
   ].flatMap((name) => ['-e', `ENABLE_${name}=0`])
-  const container = execFileSync(
+  return execFileSync(
     'docker',
     [
       'run',
       '-d',
-      '--rm',
+      ...options,
       '--hostname',
       `mail.${MAIL_HOSTNAME}`,
       // :Z relabels the bind mount for SELinux hosts; harmless elsewhere.
@@ -99,12 +105,28 @@ export async function startMailServer(): Promise<MailServer> {
     ],
     { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] },
   ).trim()
+}
 
+/** Waits until both IMAP and SMTP answer. */
+export async function waitForMailServer(imapPort: number, smtpPort: number) {
+  await waitForGreeting(imapPort, '* OK')
+  await waitForGreeting(smtpPort, '220 ')
+}
+
+export async function startMailServer(): Promise<MailServer> {
+  const config = mkdtempSync(path.join(tmpdir(), 'meron-e2e-mail-'))
+  onCleanup(() => rmSync(config, { recursive: true, force: true }))
+  writeMailServerConfig(config)
+
+  const imapPort = await freePort()
+  let smtpPort = await freePort()
+  while (smtpPort === imapPort) smtpPort = await freePort()
+
+  const container = runMailServer(config, imapPort, smtpPort, ['--rm'])
   const server = { container, imapPort, smtpPort }
   onCleanup(() => stopMailServer(server))
   try {
-    await waitForGreeting(imapPort, '* OK')
-    await waitForGreeting(smtpPort, '220 ')
+    await waitForMailServer(imapPort, smtpPort)
   } catch (error) {
     printMailServerLogs(server)
     throw error

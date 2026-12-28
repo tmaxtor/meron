@@ -4,7 +4,7 @@
   <img src="desktop/build/appicon.png" width="128" alt="Meron">
 </div>
 
-Meron is a fast and secure email app with chat and kanban views.
+Meron is a fast and secure email app with kanban boards and a chat-style view, and your Telegram, Signal and Matrix chats next to your mail.
 
 Install from Microsoft Store, Flathub, Snap Store, Google Play, App Store, F-Droid, or download installers from GitHub.
 
@@ -51,6 +51,9 @@ updater works as well and always fetches the full image.
 
 </details>
 
+On GNOME, there is also [Meron GNOME](https://github.com/nonbili/meron-lab), a
+native version built with GTK 4 and libadwaita on the same engine.
+
 ## Screenshots
 
 | Unified inbox | Kanban board |
@@ -67,18 +70,21 @@ updater works as well and always fetches the full image.
 
 ## Features
 
-- Unified Inbox, kanban and chat views
+- Unified inbox, kanban boards and chat-style mail
+- [Telegram, Signal and Matrix chats](https://meron.im/docs/chat-accounts) next to your mail, on boards and in smart folders
 - Tags that sync as IMAP keywords, with tag columns
 - Smart folders that merge folders across accounts, including saved searches
 - [Rules](https://meron.im/docs/mail-rules) that tag, mark read, star, archive, move or trash matching mail after arrival, reading, or a chosen message age
 - IMAP/SMTP email and RSS/Atom feeds ([Exchange via DavMail](https://meron.im/docs/exchange-davmail))
 - Threaded conversations with rich-text composing and media galleries
+- Built-in calendar, tasks and contacts
+- Send later, reminders and muted conversations
 - Easy setup with OAuth or automatic mailbox discovery
 - End-to-end OpenPGP encryption with automatic WKD and keyserver lookup
 - Encrypted local storage with credentials kept in the OS keyring
 - Optional local desktop MCP access for AI clients, with per-client account permissions
 - Themes and 20+ languages
-- A [web version](docs/web.md) to host for yourself, and a [server](server/README.md) for many people in the works
+- A [web version](docs/web.md) to host for yourself, and a [server](server/README.md) for many people that the Android and desktop apps can connect to
 
 ## Architecture
 

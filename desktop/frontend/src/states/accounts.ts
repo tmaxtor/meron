@@ -1,6 +1,7 @@
 import { observable } from '@legendapp/state'
 import { t } from '../lib/i18n'
 import { invoke } from '../lib/bridge'
+import { onMeronServer } from '../lib/gateway'
 import { boot } from '../boot'
 import type { Account, AccountProxy, AccountSignature, Alias, AliasSmtp, ChatWallpaper } from '../types'
 import { forgetThreadViews } from './threadView'
@@ -23,10 +24,27 @@ export function accountsLocked() {
   return ui$.system.get()?.accounts_locked === true
 }
 
-/** Whether mailboxes can be added, reconnected and removed: on a server
- * profile, the desktop app adds them on the server, where it lets its users. */
+/** Whether mailboxes can be added, reconnected and removed: on a Meron
+ * server, whose other accounts are locked, they are added there. */
 export function mailboxesAddable() {
   return !accountsLocked() || ui$.system.get()?.mailboxes_addable === true
+}
+
+/** Whether mailboxes are on a Meron server's own mail servers only: it adds
+ * them there, so there is no provider to sign in to and no server to name. */
+export function mailServersFixed() {
+  return onMeronServer() && ui$.system.get()?.mailbox_hosts === 'configured'
+}
+
+/** Whether feed accounts can be added and removed: a Meron server, whose
+ * accounts are locked, says so where it keeps them. */
+export function offersFeeds() {
+  return !accountsLocked() || ui$.system.get()?.feeds === true
+}
+
+/** Whether AI assistants can be given access: a Meron server says so. */
+export function offersMcp() {
+  return !onMeronServer() || ui$.system.get()?.mcp === true
 }
 
 export function getActiveAccount() {

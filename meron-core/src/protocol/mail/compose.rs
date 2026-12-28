@@ -66,6 +66,8 @@ pub(crate) fn send_mobile_message(data_dir: &str, params: &Value) -> Result<Valu
         "html",
         "in_reply_to",
         "references",
+        "forwards",
+        "forwards_account",
         "reply_to",
         "message_id",
         "from",
@@ -149,6 +151,21 @@ pub(crate) fn respond_mobile_invite(data_dir: &str, params: &Value) -> Result<Va
     Ok(answer)
 }
 
+/// React to a message with an emoji, through the shared
+/// [`react`](crate::commands::react), filing its Sent copy before it answers.
+pub(crate) fn send_mobile_reaction(data_dir: &str, params: &Value) -> Result<Value, String> {
+    let request = json!({
+        "message": req_str(params, "message")?,
+        "emoji": req_str(params, "emoji")?,
+        "prepare": params["prepare"].as_bool().unwrap_or(false),
+    });
+    let engine = crate::ffi::engine_for(data_dir)?;
+    let host = super::MobileCommandHost::new(data_dir);
+    let answer = crate::ffi::engine_block_on(crate::commands::react(&engine, &host, &request))?;
+    host.finish(&engine);
+    Ok(answer)
+}
+
 /// Save a draft: built, signed and encrypted by the engine's
 /// [`draft_message`](crate::engine::draft_message), as desktop's are, then
 /// written over its earlier copy in Drafts and the folder refreshed, mobile's
@@ -168,6 +185,8 @@ pub(crate) fn save_mobile_draft(data_dir: &str, params: &Value) -> Result<Value,
         "html",
         "in_reply_to",
         "references",
+        "forwards",
+        "forwards_account",
         "reply_to",
         "from",
     ] {

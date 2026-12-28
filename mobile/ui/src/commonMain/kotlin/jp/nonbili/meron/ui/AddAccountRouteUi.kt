@@ -1,7 +1,6 @@
 package jp.nonbili.meron.ui
 
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -20,12 +19,14 @@ internal fun AddAccountRouteContent(
             }
         }
         AddAccountScreen(
-            snackbarHost = { SnackbarHost(snackbarHost) },
+            snackbarHost = { MeronSnackbarHost(snackbarHost) },
             onBack = popAppBack,
             initialSection = addSection,
             // Reconnect pre-fills the address of an account core can no
             // longer sign in to; any other address is a new account.
             reconnecting = coreAccounts.any { it.needsReconnect && it.email.equals(email.trim(), ignoreCase = true) },
+            signingInAgain = chatSigningInAgain,
+            mailServersFixed = mailServersFixed,
             displayName = displayName,
             onDisplayNameChange = { displayName = it },
             senderName = senderName,
@@ -33,7 +34,10 @@ internal fun AddAccountRouteContent(
             email = email,
             onEmailChange = { email = it },
             username = username,
-            onUsernameChange = { username = it },
+            onUsernameChange = {
+                username = it
+                usernameTouched = it.isNotBlank()
+            },
             password = password,
             onPasswordChange = { password = it },
             host = host,
@@ -82,12 +86,21 @@ internal fun AddAccountRouteContent(
                 oauthProvider = "gmail"
                 if (!signInThroughServer("gmail")) connectGoogleDeviceAccount()
             },
+            // Only where the Google button opens the device's accounts: elsewhere,
+            // and on a server profile, it already signs in through the browser.
+            onConnectGoogleInBrowser =
+                if (mobileHost.supportsGoogleDeviceAuth && core.remote == null) {
+                    { connectGoogleInBrowser() }
+                } else {
+                    null
+                },
             rssFeedUrl = rssFeedUrl,
             onRssFeedUrlChange = { rssFeedUrl = it },
             rssDisplayName = rssDisplayName,
             onRssDisplayNameChange = { rssDisplayName = it },
             rssAccountAdding = rssAccountAdding,
             onAddRss = ::addRssAccount,
+            chatPanel = if (chats.services.isEmpty()) null else ({ shown -> ChatSignInPanel(state, shown) }),
         )
     }
 }

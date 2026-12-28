@@ -65,7 +65,9 @@ jobs:
         with:
           go-version-file: desktop/go.mod
           cache: true
-          cache-dependency-path: desktop/go.sum
+          cache-dependency-path: |
+            desktop/go.sum
+            web/go.sum
 
       - uses: oven-sh/setup-bun@v2
 
@@ -93,11 +95,32 @@ jobs:
             pkg-config \
             libfuse2 \
             imagemagick \
-            perl
+            perl \
+            protobuf-compiler \
+            libprotobuf-dev
           # `perl` (full, not perl-base) is required by openssl-src, which builds
           # the vendored OpenSSL pulled in via rusqlite's
           # bundled-sqlcipher-vendored-openssl feature. Its Configure script needs
           # core modules like FindBin, IPC::Cmd and Time::Piece.
+          # `libprotobuf-dev` has the google/protobuf/*.proto files Signal's
+          # import, which protobuf-compiler only recommends.
+
+      # Signal's protocol is compiled from its .proto files.
+      - name: install protoc on macOS
+        if: startsWith(matrix.os, 'macos')
+        run: brew install protobuf
+
+      - name: install protoc on Windows
+        if: startsWith(matrix.os, 'windows')
+        shell: pwsh
+        run: |
+          # Same retry as the NSIS install: choco exits 0 when the feed times out.
+          foreach ($attempt in 1..3) {
+            choco install protoc --no-progress -y | Out-Null
+            if (Get-Command protoc -ErrorAction SilentlyContinue) { break }
+            Start-Sleep -Seconds 15
+          }
+          protoc --version
 
       - name: install wails
         shell: bash
@@ -126,6 +149,29 @@ jobs:
           # The go:embed directive expects desktop/build/sidecar/meron-core (no extension)
           # on every platform; extension handling is the app's concern at runtime.
           cp "$SRC" desktop/build/sidecar/meron-core
+
+      # The web version (docs/web.md) for Macs, with the same core. Before the
+      # signing keychain is set up, which it has no use for. Linux's is built
+      # apart, on an older system: see the web job.
+      - name: build macOS web version
+        if: startsWith(matrix.os, 'macos')
+        run: |
+          set -euo pipefail
+          arch="${{ matrix.platform }}"
+          arch="${arch#darwin/}"
+          GOARCH="$arch" bun run build:web
+          cp desktop/build/sidecar/meron-core web/build/bin/meron-core
+          strip -x web/build/bin/meron-core
+
+          # The amd64 build runs on the arm64 runner only through Rosetta.
+          if [ "$arch" = arm64 ] || arch -x86_64 /usr/bin/true 2>/dev/null; then
+            scripts/check-web-build.sh web/build/bin
+          else
+            echo "no Rosetta on this runner, skipping the start check"
+          fi
+
+          mkdir -p dist
+          tar -C web/build/bin -czf "dist/meron-web-darwin-$arch.tar.gz" meron-web meron-core
 
       # ---------------------------------------------------------------- macOS
       - name: import mac signing cert
@@ -292,6 +338,7 @@ jobs:
         if: startsWith(matrix.os, 'ubuntu')
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
+          LDAI_RUNTIME_FILE: appimage-runtime
           LDAI_OUTPUT: dist/${{ matrix.artifact }}.AppImage
           # Embedding update information makes the AppImage self-describing for
           # AppImageUpdate, AppImageLauncher, AM and friends, and makes
@@ -303,10 +350,18 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          base="https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous"
-          aibase="https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous"
-          curl -fsSL -o linuxdeploy "$base/linuxdeploy-x86_64.AppImage"
-          curl -fsSL -o linuxdeploy-plugin-appimage "$aibase/linuxdeploy-plugin-appimage-x86_64.AppImage"
+          # Fixed versions, checked by their sums. The runtime is what starts the
+          # app on the user's machine; appimagetool downloads the newest when it
+          # is given none.
+          github="https://github.com"
+          curl -fsSL -o linuxdeploy "$github/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage"
+          curl -fsSL -o linuxdeploy-plugin-appimage "$github/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-appimage-x86_64.AppImage"
+          curl -fsSL -o appimage-runtime "$github/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64"
+          sha256sum -c - <<'SUMS'
+          c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d  linuxdeploy
+          992d502a248e14ab185448ddf6f6e7d25558cb84d4623c354c3af350c25fccb3  linuxdeploy-plugin-appimage
+          2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  appimage-runtime
+          SUMS
           chmod +x linuxdeploy linuxdeploy-plugin-appimage
 
           rm -rf AppDir && mkdir -p AppDir/usr/bin
@@ -521,8 +576,9 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # The web version (docs/web.md), for Linux servers. meron-web finds the core
-  # next to itself, so the archive holds both.
+  # The web version (docs/web.md), for Linux servers; the build job makes the
+  # one for Macs. meron-web finds the core next to itself, so the archive holds
+  # both.
   web:
     name: Build meron-web-linux-${{ matrix.arch }}
     strategy:
@@ -545,12 +601,13 @@ jobs:
 
     steps:
       - name: install build dependencies
-        # libdbus for meron-core, perl for its vendored OpenSSL; git, curl and
-        # unzip for the actions below.
+        # libdbus for meron-core, perl for its vendored OpenSSL, protoc and the
+        # messages it comes with for Signal; git, curl and unzip for the actions below.
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            build-essential ca-certificates curl git libdbus-1-dev perl pkg-config unzip
+            build-essential ca-certificates curl git libdbus-1-dev perl pkg-config \
+            protobuf-compiler libprotobuf-dev unzip
 
       - uses: actions/checkout@v7
 
@@ -602,82 +659,8 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # The web version for Macs. Like the desktop build, amd64 cross-compiles on
-  # Apple Silicon: meron-web is pure Go, and Rust targets x86_64 directly.
-  web-macos:
-    name: Build meron-web-darwin-${{ matrix.arch }}
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - arch: amd64
-            target: x86_64-apple-darwin
-          - arch: arm64
-            target: aarch64-apple-darwin
-
-    runs-on: macos-15
-    timeout-minutes: 60
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: desktop/go.mod
-          cache-dependency-path: |
-            desktop/go.sum
-            web/go.sum
-
-      - uses: oven-sh/setup-bun@v2
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: meron-core
-          key: web-darwin-${{ matrix.target }}
-
-      - name: build core
-        run: |
-          set -euo pipefail
-          cargo build --release --target ${{ matrix.target }} --manifest-path meron-core/Cargo.toml
-          strip -x meron-core/target/${{ matrix.target }}/release/meron-core
-
-      - name: build web version
-        env:
-          GOARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          bun run build:web
-          cp meron-core/target/${{ matrix.target }}/release/meron-core web/build/bin/
-
-      # The amd64 build runs on the arm64 runner only through Rosetta.
-      - name: check that it starts
-        run: |
-          set -euo pipefail
-          if [ "${{ matrix.arch }}" = arm64 ] || arch -x86_64 /usr/bin/true 2>/dev/null; then
-            scripts/check-web-build.sh web/build/bin
-          else
-            echo "no Rosetta on this runner, skipping the start check"
-          fi
-
-      - name: package tarball
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          tar -C web/build/bin -czf "dist/meron-web-darwin-${{ matrix.arch }}.tar.gz" meron-web meron-core
-
-      - name: upload artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: meron-web-darwin-${{ matrix.arch }}
-          path: dist/*
-          if-no-files-found: error
-
   release:
-    needs: [build, web, web-macos]
+    needs: [build, web]
     runs-on: ubuntu-latest
 
     steps:

@@ -34,6 +34,7 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -172,6 +173,11 @@ fun MeronApp(
         }
         state.coreMigrating = false
     }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { state.keepUnsentOnStop() }
+    LaunchedEffect(state.initialAccountsLoaded) {
+        // Back on the composer after Android closed the app under it.
+        if (state.initialAccountsLoaded && state.screen == Screen.Compose) state.restoreUnsentCompose()
+    }
     LaunchedEffect(coreLoaded, state.syncedSettingsRevision) {
         if (!coreLoaded) return@LaunchedEffect
         val changed = hydrateSettingsFromCore(prefs, kanbanPrefs, mirror)
@@ -199,6 +205,7 @@ fun MeronApp(
         LocalAppLocale provides appLanguageTag.ifBlank { resolveDeviceLanguageTag(deviceLanguageTag) },
         LocalMailTranslationLocale provides appLanguageTag.ifBlank { deviceLanguageTag },
         LocalMailTranslationPrefs provides backedPrefs,
+        LocalMailTranslationEngine provides state.mailTranslationEngine,
         LocalPlatformServices provides services,
         LocalAvatarCore provides core,
         LocalShowThreadAvatars provides state.showThreadAvatars,
@@ -289,7 +296,11 @@ private fun MeronMobileScreenContent(
         val contactsState = rememberContactsScreenState(core)
         androidx.compose.runtime.CompositionLocalProvider(
             LocalCryptoState provides state,
+            LocalChats provides chats,
             LocalShowMessageSource provides ::showMessageSource,
+            LocalReactToMessage provides { message, emoji -> reactToMessage(message, emoji) },
+            LocalShowEmojiPicker provides { message -> emojiPickerMessage = message },
+            LocalOwnReactions provides ownReactions,
             LocalAppConstants provides appConstants,
             LocalOpenContact provides { contact: ContactSuggestion ->
                 contactToOpen = contact
@@ -299,7 +310,9 @@ private fun MeronMobileScreenContent(
             },
         ) {
             MailTaskListPicker(state)
+            MailEmojiPicker(state)
             CryptoKeyChangeQuestion(state)
+            IncompleteRecipientQuestion(state)
             val navController = rememberNavController()
             val currentBackStackEntry by navController.currentBackStackEntryAsState()
             val startRoute = remember { screen.route() }
@@ -325,8 +338,15 @@ private fun MeronMobileScreenContent(
                     pendingRoute = targetRoute
                 } else if (currentRoute != targetRoute) {
                     if (!currentEntry.awaitSettled()) return@LaunchedEffect
-                    if (!navController.popBackStack(targetRoute, inclusive = false)) {
+                    // Over what a chat was opened from, even where the list of chats
+                    // is further back: going there would lose that place.
+                    val opensOver = targetRoute == AppRoutes.Chats && chatOpenedFrom != null
+                    if (opensOver || !navController.popBackStack(targetRoute, inclusive = false)) {
                         navController.navigate(targetRoute) {
+                            // Signed in to: back mustn't ask for the account again.
+                            if (currentRoute == AppRoutes.AddAccount && targetRoute == AppRoutes.Chats) {
+                                popUpTo(AppRoutes.AddAccount) { inclusive = true }
+                            }
                             launchSingleTop = true
                         }
                     }
@@ -372,6 +392,7 @@ private fun MeronMobileScreenContent(
                 }
             }
             CoreEventSubscription(state)
+            ChatLoading(state)
             CoreSyncEffects(state)
             val importOpml: (PickedFile?) -> Unit = { importOpmlFile(it) }
             installFileSaveLaunchers()
@@ -549,6 +570,14 @@ private fun MeronMobileScreenContent(
                             mobile = this@with,
                             drawerState = drawerState,
                             drawerContent = { ViewsDrawer(state, drawerState, drawerFolders) },
+                        )
+                    }
+
+                    composable(AppRoutes.Chats) {
+                        ChatsRouteContent(
+                            state = state,
+                            drawerState = drawerState,
+                            drawerFolders = drawerFolders,
                         )
                     }
 

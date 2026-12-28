@@ -373,6 +373,20 @@ internal suspend fun MeronMobileState.setThreadTags(
     return tags
 }
 
+/** Stop [thread]'s new mail from notifying, or let it again. */
+internal fun MeronMobileState.toggleMute(thread: ThreadSummary) {
+    val muted = !thread.muted
+    scope.launch {
+        runCatching {
+            requireCoreOk(withContext(ioDispatcher) { MobileMailCommandClient(core).setThreadMuted(thread.backendThreadId(), muted) })
+        }.onSuccess {
+            updateThreadEverywhere(selectedCoreThread?.takeIf { it.id == thread.id } ?: thread) { it.copy(muted = muted) }
+        }.onFailure {
+            status = it.message.orEmpty().ifBlank { trs(if (muted) "chats.mute" else "chats.unmute") }
+        }
+    }
+}
+
 /** A tag column may gain or lose threads, which no sync announces. */
 private fun MeronMobileState.reloadTagColumns() {
     kanbanBoards
@@ -553,12 +567,34 @@ internal fun MeronMobileState.updateMessageEverywhere(
     messages = messages.map { if (it.id == messageId) update(it) else it }
 }
 
+// The mails that reading unread `messages` reads, by folder: each message, or
+// with unread reactions shown on it, what the core says is unread behind it.
+private fun unreadMailsByFolder(messages: List<MessageBody>): Map<String, List<String>> =
+    messages
+        .flatMap { message ->
+            message.unreadMails.map { it.folderId to it.id }.ifEmpty { listOf(message.folderId to message.id) }
+        }.groupBy({ it.first }, { it.second })
+
+// How many more unread mails reading `messages` takes off the thread's card
+// than the messages themselves, which readLedger accounts for.
+private fun MeronMobileState.reactionsOnCard(
+    thread: ThreadSummary,
+    messages: List<MessageBody>,
+): Int =
+    unreadMailsByFolder(messages).entries.sumOf { (folder, ids) -> if (cardCountsFolder(thread, folder)) ids.size else 0 } -
+        messages.count { cardCountsFolder(thread, it.folderId) }
+
 internal fun MeronMobileState.toggleMessageRead(message: MessageBody) {
     val thread = selectedCoreThread ?: return
     val backendThreadId = thread.backendThreadId()
     val seen = message.unread
+    val mailsByFolder =
+        if (seen) unreadMailsByFolder(listOf(message)) else mapOf(message.folderId to listOf(message.id))
+    val reactions = if (seen) reactionsOnCard(thread, listOf(message)) else 0
+    // Marked unread by hand, it is unread itself, and its reactions stay read.
+    if (!seen) updateMessageEverywhere(message.id) { it.copy(unreadMails = emptyList()) }
     val (op, changes) = readLedger.begin(listOf(Triple(message.id, message.folderId, message.unread)), unread = !seen)
-    applyReadChanges(thread, changes)
+    applyReadChanges(thread, changes, extraCardDelta = -reactions)
     status = trs(if (seen) "mobile.status.markingRead" else "mobile.status.markingUnread")
     scope.launch {
         readMarkMutex.withLock {
@@ -573,16 +609,21 @@ internal fun MeronMobileState.toggleMessageRead(message: MessageBody) {
                                 RssMarkReadParams(threadId = backendThreadId, seen = seen, itemKeys = listOf(message.id)),
                             )
                         } else {
-                            withManagedGoogleAuth(client, thread.accountId) {
-                                client.markRead(
-                                    MarkReadParams(
-                                        threadId = backendThreadId,
-                                        seen = seen,
-                                        messageIds = listOf(message.id),
-                                        folderId = message.folderId,
-                                    ),
-                                )
-                            }
+                            mailsByFolder
+                                .map { (folder, ids) ->
+                                    requireCoreOk(
+                                        withManagedGoogleAuth(client, thread.accountId) {
+                                            client.markRead(
+                                                MarkReadParams(
+                                                    threadId = backendThreadId,
+                                                    seen = seen,
+                                                    messageIds = ids,
+                                                    folderId = folder,
+                                                ),
+                                            )
+                                        },
+                                    )
+                                }.last()
                         }
                     },
                 )
@@ -591,7 +632,7 @@ internal fun MeronMobileState.toggleMessageRead(message: MessageBody) {
                 refreshFeedCards(backendThreadId, thread.accountId)
                 status = trs(if (seen) "mail.toast.markedReadCount" else "mail.toast.markedUnreadCount", mapOf("count" to 1))
             }.onFailure {
-                applyReadChanges(thread, readLedger.finish(op, succeeded = false))
+                applyReadChanges(thread, readLedger.finish(op, succeeded = false), extraCardDelta = reactions)
                 Log.w("Mail", "toggle message read failed", it)
                 status = trsError("mobile.status.messageUpdateFailed", it)
             }
@@ -620,7 +661,7 @@ internal fun MeronMobileState.markMessagesReadOnScroll(messageIds: List<String>)
     val ops =
         idsByFolder.mapValues { (_, folderMessages) ->
             val (op, changes) = readLedger.begin(folderMessages.map { Triple(it.id, it.folderId, it.unread) }, unread = false)
-            applyReadChanges(thread, changes)
+            applyReadChanges(thread, changes, extraCardDelta = -reactionsOnCard(thread, folderMessages))
             op
         }
     scope.launch {
@@ -640,24 +681,27 @@ internal fun MeronMobileState.markMessagesReadOnScroll(messageIds: List<String>)
                         }
                 } else {
                     idsByFolder.forEach { (folder, folderMessages) ->
-                        runCatching {
-                            requireCoreOk(
-                                withManagedGoogleAuth(client, thread.accountId) {
-                                    client.markRead(
-                                        MarkReadParams(
-                                            threadId = backendThreadId,
-                                            seen = true,
-                                            messageIds = folderMessages.map { it.id },
-                                            folderId = folder,
-                                        ),
-                                    )
-                                },
-                            )
-                        }.onSuccess { responses += it }
-                            .onFailure {
-                                Log.w("Mail", "scroll mark read failed", it)
-                                failedFolders += folder
-                            }
+                        // Reactions shown on these messages may be in other folders.
+                        unreadMailsByFolder(folderMessages).forEach { (mailFolder, mailIds) ->
+                            runCatching {
+                                requireCoreOk(
+                                    withManagedGoogleAuth(client, thread.accountId) {
+                                        client.markRead(
+                                            MarkReadParams(
+                                                threadId = backendThreadId,
+                                                seen = true,
+                                                messageIds = mailIds,
+                                                folderId = mailFolder,
+                                            ),
+                                        )
+                                    },
+                                )
+                            }.onSuccess { responses += it }
+                                .onFailure {
+                                    Log.w("Mail", "scroll mark read failed", it)
+                                    failedFolders += folder
+                                }
+                        }
                     }
                 }
             }
@@ -665,7 +709,9 @@ internal fun MeronMobileState.markMessagesReadOnScroll(messageIds: List<String>)
             // unread counts of the folders that succeeded.
             responses.forEach(::applyCoreFolderUnreadChanges)
             ops.forEach { (folder, op) ->
-                applyReadChanges(thread, readLedger.finish(op, succeeded = folder !in failedFolders))
+                val failed = folder in failedFolders
+                val reactions = if (failed) reactionsOnCard(thread, idsByFolder.getValue(folder)) else 0
+                applyReadChanges(thread, readLedger.finish(op, succeeded = !failed), extraCardDelta = reactions)
             }
             if (responses.isNotEmpty()) refreshFeedCards(backendThreadId, thread.accountId)
         }
@@ -1065,7 +1111,8 @@ internal fun MeronMobileState.markKanbanColumnAllRead(column: KanbanColumnSpec) 
 
 internal fun MeronMobileState.markKanbanBoardAllRead() {
     val board = kanbanBoards.firstOrNull { it.id == activeKanbanBoardId } ?: return
-    markKanbanColumnsAllRead(board.columns.distinctBy(::kanbanColumnKey))
+    // Chats are read by opening them.
+    markKanbanColumnsAllRead(board.columns.filterNot { isChatSource(it.accountId) }.distinctBy(::kanbanColumnKey))
 }
 
 private fun MeronMobileState.markKanbanColumnsAllRead(columns: List<KanbanColumnSpec>) {
@@ -1275,7 +1322,7 @@ private fun MeronMobileState.markKanbanColumnsAllRead(columns: List<KanbanColumn
             if (revertIds.isNotEmpty()) {
                 coreThreads = coreThreads.map { thread -> coreUnreadBefore[thread.id]?.takeIf { thread.id in revertIds }?.let { thread.copy(unread = it) } ?: thread }
             }
-            val language = loadAppLanguageTag(prefs).ifBlank { "en" }
+            val language = textLanguageTag
             status =
                 if (failures > 0) {
                     localizedString(language, "notification.markReadFailed")

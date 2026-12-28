@@ -12,6 +12,7 @@ mod account_settings;
 mod accounts;
 mod avatar;
 mod calendar;
+pub(crate) mod chat;
 mod connection_settings;
 mod contacts;
 mod drafts;
@@ -21,6 +22,7 @@ mod folders;
 mod labels;
 mod manifest;
 mod marks;
+mod mutes;
 mod organize;
 mod outbox;
 mod params;
@@ -51,6 +53,7 @@ pub use folders::{Folder, Folders, read as read_folders};
 pub use labels::{check_replace_tag, replace_tag, set_tags, tag_list};
 pub use manifest::{COMMANDS, Command, Remote, command};
 pub use marks::{BeforeWrite, mark_read, mark_read_checked, mark_starred, mark_starred_checked};
+pub use mutes::set_muted;
 pub use params::*;
 pub use placement::{
     archive_messages, copy_messages, copy_messages_checked, delete_messages,
@@ -84,6 +87,16 @@ pub trait CommandHost: Send + Sync {
     /// File a sent message's copy (`raw`) in the account's Sent folder in
     /// the background, telling the frontend once it is there.
     fn sent(&self, account: String, raw: Vec<u8>);
+    /// [`sent`](Self::sent), and the wait for its copy to be filed, for a
+    /// client that may quit as soon as it is answered.
+    fn sent_and_filed(
+        &self,
+        account: String,
+        raw: Vec<u8>,
+    ) -> futures::future::BoxFuture<'static, ()> {
+        self.sent(account, raw);
+        Box::pin(std::future::ready(()))
+    }
     /// Whether a request may name files on this machine (an attachment's
     /// `path`): only when the host's own bridge put them there, never when
     /// the request comes from a browser.
@@ -122,6 +135,16 @@ pub fn handles(command: &str) -> bool {
 }
 
 /// Answer a frontend command; an error for one not answered here.
+/// Answer a `chat.*` command from `chats`, for a host that runs the chat
+/// accounts apart from the mail.
+pub async fn run_chat(
+    chats: &crate::chat::service::Chats,
+    command: &str,
+    params: &Value,
+) -> anyhow::Result<Value> {
+    chat::run(chats, command, params).await
+}
+
 pub async fn dispatch(
     engine: &Arc<Engine>,
     host: &dyn CommandHost,
@@ -164,6 +187,7 @@ pub async fn dispatch(
         }
         "mail.sync" => sync::sync(engine, host, parse(command, params)?).await,
         "mail.send" => send::send(engine, host, parse(command, params)?).await,
+        "mail.react" => react(engine, host, params).await,
         "mail.saveDraft" => drafts::save(engine, host, parse(command, params)?).await,
         "mail.discardDraft" => drafts::discard(engine, parse(command, params)?).await,
         "avatar.resolve" => avatar::resolve(engine, parse(command, params)?).await,
@@ -172,6 +196,10 @@ pub async fn dispatch(
             rules::dispatch(engine, host, command, params).await
         }
         "mail.setTags" => labels::set(engine, parse(command, params)?).await,
+        "mail.setMuted" => {
+            let p: MailSetMutedParams = parse(command, params)?;
+            set_muted(&engine.db.lock().unwrap(), &p)
+        }
         "mail.tagList" => {
             parse::<NoParams>(command, params)?;
             tag_list(engine, &serde_json::json!({}))
@@ -184,6 +212,7 @@ pub async fn dispatch(
         command if command.starts_with("scheduled.") => {
             outbox::dispatch(engine, host, command, params).await
         }
+        command if command.starts_with("chat.") => chat::dispatch(engine, command, params).await,
         command if command.starts_with("tasks.") => {
             tasks::dispatch(engine, host, command, params).await
         }
@@ -229,6 +258,28 @@ pub async fn dispatch(
         }
         other => Err(anyhow::anyhow!("unknown command: {other}")),
     }
+}
+
+/// How long `mail.react` waits for its Sent copy: the reaction is out, so a
+/// slow server must not make it look unsent. Filing goes on in the background.
+const REACTION_FILING_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// `mail.react`: mail an emoji reaction to a message, and file its copy in
+/// Sent. Shared with the mobile protocol.
+pub async fn react(
+    engine: &Arc<Engine>,
+    host: &dyn CommandHost,
+    params: &Value,
+) -> anyhow::Result<Value> {
+    let p: MailReactParams = parse("mail.react", params)?;
+    if p.prepare {
+        crate::reaction::prepare(engine, &p.message, &p.emoji).await?;
+        return Ok(serde_json::json!({ "ok": true }));
+    }
+    let sent = crate::reaction::send(engine, &p.message, &p.emoji).await?;
+    let filed = host.sent_and_filed(sent.account, sent.raw);
+    let _ = tokio::time::timeout(REACTION_FILING_WAIT, filed).await;
+    Ok(serde_json::json!({ "ok": true }))
 }
 
 /// A string parameter, empty when absent or not a string.

@@ -1,7 +1,6 @@
 package jp.nonbili.meron.ui
 
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -34,7 +33,17 @@ internal fun ComposeRouteContent(
         BackHandler(
             onBack = { closeCompose() },
         )
+        val generation = composeSessionGeneration
         ComposeScreen(
+            voiceNote =
+                voiceNotes?.let { notes ->
+                    VoiceNoteInput(
+                        notes,
+                        target = generation.toString(),
+                        onRecorded = { note -> if (generation == composeSessionGeneration) attachments = attachments + note },
+                        save = ::autoSaveComposeDraft,
+                    )
+                },
             sendIdentities = composeIdentityCandidates(),
             selectedFromKey = selectedComposeIdentity()?.let { identityKey(it) }.orEmpty(),
             onFromChange = { key ->
@@ -90,10 +99,10 @@ internal fun ComposeRouteContent(
             onAutoSaveDraft = ::autoSaveComposeDraft,
             onDiscardDraft = ::discardComposeDraft,
             onSend = { sendMail() },
-            onSchedule = if (platformName == "android" && coreLoaded) ({ choosingSendTime = true }) else null,
+            onSchedule = if (canScheduleMail()) ({ choosingSendTime = true }) else null,
             onBack = ::closeCompose,
             sending = composeSendInFlight,
-            snackbarHost = { SnackbarHost(snackbarHost) },
+            snackbarHost = { MeronSnackbarHost(snackbarHost) },
         )
     }
 }

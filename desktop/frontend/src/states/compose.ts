@@ -31,6 +31,7 @@ import {
   buildReplyThreading,
   detectAliasFrom,
   detectSenderFrom,
+  chosenReplyTarget,
   pickReplyTarget,
   quickReplyEncryptOff,
   quickReplyEncrypts,
@@ -156,7 +157,7 @@ export function openComposeTab(seed?: ComposeSeed): string | undefined {
   const sendable = accounts$.get().filter(isSendableAccount)
   if (sendable.length === 0) return undefined
   // The composer opens in the mail pane, which the calendar replaces.
-  leaveMainViews()
+  leaveMainViews({ keepCurrent: true })
   const selected = ui$.selectedAccount.get()
   // A seed from a thread in local folders names an account that cannot send;
   // the reply then goes out from the selected or first sendable account.
@@ -215,6 +216,7 @@ export function openComposeTab(seed?: ComposeSeed): string | undefined {
       }),
     inReplyTo: seed?.inReplyTo ?? '',
     references: seed?.references ?? '',
+    forwards: seed?.forwards,
     draftMessageId: seed?.draftMessageId ?? newDraftMessageId(),
     signature: tracking,
     quote: quote ? { html: quote.html, text: quote.text } : undefined,
@@ -240,7 +242,7 @@ export function openComposeTab(seed?: ComposeSeed): string | undefined {
     kind: 'compose',
     messageId: '',
     threadId: seed?.threadId ?? '',
-    subject: seed?.title || draft.subject || 'New message',
+    subject: seed?.title || draft.subject || t('notify.newMessage'),
     from: '',
     body: '',
     viewMode: 'plain',
@@ -325,7 +327,8 @@ export function openReplyInFullEditor(options?: { replyAll?: boolean }) {
   // it off, the composer adds none.
   const carried = compose$.composer.peek()
   // A bar holding a saved quoted reply already carries its quote.
-  const quote = replyQuote(target)
+  const chosen = !!chosenReplyTarget(t.thread_id)
+  const quote = replyQuote(target, chosen)
   const handed = compose$.composerAttachments.get()
   const tabId = openComposeTab({
     accountId: t.account_id || undefined,
@@ -357,7 +360,7 @@ export function openReplyInFullEditor(options?: { replyAll?: boolean }) {
     sign: quickReplySigns(),
     sensitiveSource: target.crypto?.encrypted ? 'reply' : undefined,
     encryptedDraft: quickReplyHoldsEncryptedDraft(t.thread_id) || undefined,
-    quoteWithheld: replyQuoteWithheld(target),
+    quoteWithheld: replyQuoteWithheld(target, chosen),
     threadId: t.thread_id,
     quote: quote && !bodyHasReplyQuote(carried, quote) ? quote : undefined,
   })
@@ -388,7 +391,7 @@ export function openMailtoCompose(raw: string) {
     subject: draft.subject,
     text: draft.body,
     showCcBcc: !!draft.cc || !!draft.bcc,
-    title: draft.subject || 'New message',
+    title: draft.subject || t('notify.newMessage'),
   })
 }
 
@@ -424,7 +427,7 @@ export async function editAsNewMessage(message: Message) {
     rich,
     html: rich ? html : '',
     text: rich ? '' : (message.body ?? ''),
-    title: message.subject || 'New message',
+    title: message.subject || t('notify.newMessage'),
     noSignature: true,
     // A copy of encrypted mail carries its decrypted text: encrypted only.
     encrypt: !!message.crypto?.encrypted || undefined,
@@ -532,6 +535,7 @@ export async function forwardMessage(message: Message) {
     html,
     text: rich ? '' : forwardedPlainBody(message),
     title: forwardedSubject(message.subject),
+    forwards: message.message_id ? { messageId: message.message_id, accountId: message.account_id } : undefined,
     signaturePlacement: 'aboveQuote',
     // A forward of encrypted mail carries its decrypted text in the body:
     // it can only go out encrypted.

@@ -9,7 +9,7 @@ use super::DEFAULT_RSS_SYNC_INTERVAL_MINUTES;
 use super::db::now_unix;
 
 /// An account's conversation background.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind")]
 pub enum ChatWallpaper {
@@ -1723,6 +1723,14 @@ pub fn account_paused(conn: &Connection, id: &str) -> Result<bool> {
     Ok(account_prefs(conn, id)?
         .map(|p| p.is_paused())
         .unwrap_or(false))
+}
+
+/// How often a feed account's feeds are checked, in seconds.
+pub fn rss_sync_interval_secs(conn: &Connection, id: &str) -> Result<i64> {
+    let minutes = account_prefs(conn, id)?.map_or(DEFAULT_RSS_SYNC_INTERVAL_MINUTES, |p| {
+        p.rss_sync_interval_minutes()
+    });
+    Ok(i64::try_from(minutes.clamp(5, 1440))? * 60)
 }
 
 /// The calendar an account files accepted invitations in: `Some("")` for

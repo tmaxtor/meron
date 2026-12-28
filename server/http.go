@@ -16,6 +16,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,11 +27,11 @@ const sessionCookie = "meron_session"
 // allowedMethod reports whether a client may have the user's worker run
 // method: a ping, one of the core's commands its manifest offers
 // (workerCommands, generated from meron-core/src/commands/manifest.rs), or
-// where mailboxes may be on any server, one of anyHostCommands. Everything
-// else is refused, but what the gateway answers itself: account management
+// where mailboxes may be on any server, one of anyHostCommands; feedCommands
+// too. Everything else is refused, but what the gateway answers itself: account management
 // above all (accountCommands).
 func (s *Server) allowedMethod(method string) bool {
-	return method == "ping" || workerCommands[method] ||
+	return method == "ping" || workerCommands[method] || feedCommands[method] ||
 		(s.cfg.MailboxHosts == mailboxHostsAny && anyHostCommands[method])
 }
 
@@ -75,15 +76,19 @@ func callTimeout(method string) time.Duration {
 // back once it starts.
 var delivers = map[string]bool{
 	"mail.send":      true,
+	"mail.react":     true,
 	"invite.respond": true,
+	outboxRun:        true,
 }
 
 // gatewayAnswers are the frontend commands the gateway answers itself: what
 // the desktop app learns from its own machine.
-var gatewayAnswers = map[string]func() any{
-	// Accounts come from sign-in: the page can't add, remove or reconnect
-	// them, and there is no local database, log or core binary to show.
-	"system.check": func() any {
+var gatewayAnswers = map[string]func(cfg Config) any{
+	// Mailboxes are the only accounts a page adds, removes or reconnects
+	// (accounts.go), and there is no local database, log or core binary to
+	// show.
+	"system.check": func(cfg Config) any {
+		anyHost := cfg.MailboxHosts == mailboxHostsAny
 		return map[string]any{
 			"platform":    "web",
 			"mail_engine": "meron_mail",
@@ -92,10 +97,20 @@ var gatewayAnswers = map[string]func() any{
 				"available":   true,
 				"server_path": "",
 			},
-			"gmail_oauth_configured":   false,
-			"outlook_oauth_configured": false,
+			"gmail_oauth_configured":   anyHost,
+			"outlook_oauth_configured": anyHost,
 			"database_path":            "",
 			"accounts_locked":          true,
+			"mailboxes_addable":        true,
+			"mailbox_hosts":            cfg.MailboxHosts,
+			// Feed accounts are the worker's own (feeds.go).
+			"feeds": true,
+			// They are fetched as they fall due, with no app asking.
+			"feeds_scheduled": cfg.Background,
+			// Mail to send later goes while its user is away (outbox.go).
+			"send_later": cfg.Background,
+			// AI assistants are given access here (mcp.go).
+			"mcp": !cfg.NoMCP,
 		}
 	},
 }
@@ -112,13 +127,15 @@ type Server struct {
 	// watchers watches the mail of sessions with a page open; nil watches
 	// nothing.
 	watchers *Watchers
-	// byClient counts a client's sign-ins, byClientEmail its sign-ins as
-	// one address, and failedByEmail an address's failed sign-ins from
-	// anywhere: someone else trying a user's address mostly limits
-	// themselves, and can lock the user out only by failing many times.
+	// byClient counts a client's sign-ins, bySite those of an IPv6 site's
+	// clients together, byClientEmail a client's sign-ins as one address, and
+	// failedByEmail an address's failed sign-ins from anywhere, past many of
+	// which wary counts each client's (signinlimits.go).
 	byClient      *limiter
+	bySite        *limiter
 	byClientEmail *limiter
 	failedByEmail *limiter
+	wary          *limiter
 	// inflight bounds each user's API calls at once; uploads, their uploads.
 	inflight, uploads *perUser
 	// login checks a sign-in against the mail server.
@@ -135,11 +152,23 @@ type Server struct {
 	oauth  oauthAttempts
 	pushes *Pushes
 	pusher *pusher
+	// outbox keeps when users' mail to send later is due (outbox.go).
+	outbox *Outbox
 	// syncs are the background syncs under way; polled, when each mailbox
 	// no watch covers was last polled (pollUncovered).
 	syncs  coalesce
 	pollMu sync.Mutex
 	polled map[string]time.Time
+	// mcp has users' MCP clients; nil while they may have none.
+	mcp *MCP
+	// chats runs users' chat accounts; nil where chat isn't offered.
+	chats *Chats
+	// chatPushes keeps each device's pushes of chat messages in order.
+	chatPushes queues
+	// reminders has whose tasks and events are reminded of, and when.
+	reminders *Reminders
+	// feeds has when users' feeds are due (feeds.go).
+	feeds *Feeds
 	// neverEnded is the end of the sessions background work runs as.
 	neverEnded chan struct{}
 	// syncEnds hands the end of an INBOX's sync to a background sync waiting
@@ -156,9 +185,11 @@ func newServer(cfg Config, sessions *Sessions, users *Users, pool *Pool, events 
 		pool:          pool,
 		events:        events,
 		watchers:      newWatchers(cfg.MaxWatchers, events.publish),
-		byClient:      newLimiter(30, 15*time.Minute),
-		byClientEmail: newLimiter(10, 15*time.Minute),
-		failedByEmail: newLimiter(50, 15*time.Minute),
+		byClient:      newLimiter(maxClientSignIns, signInWindow),
+		bySite:        newLimiter(maxSiteSignIns, signInWindow),
+		byClientEmail: newLimiter(maxClientNameSignIns, signInWindow),
+		failedByEmail: newLimiter(maxNameFailures, signInWindow),
+		wary:          newLimiter(maxWaryNameSignIns, signInWindow),
 		inflight:      newPerUser(32),
 		uploads:       newPerUser(4),
 		login: func(ctx context.Context, email, password string) error {
@@ -166,6 +197,7 @@ func newServer(cfg Config, sessions *Sessions, users *Users, pool *Pool, events 
 		},
 		guard:      newNetGuard(cfg),
 		neverEnded: make(chan struct{}),
+		reminders:  newReminders(),
 	}
 	srv.checkAccount = func(ctx context.Context, account MailAccount, password string) error {
 		return checkIMAPLogin(ctx, srv.guard, account.IMAP, account.user(), password)
@@ -174,7 +206,13 @@ func newServer(cfg Config, sessions *Sessions, users *Users, pool *Pool, events 
 		return dialIMAP(ctx, srv.guard, server, user, secret)
 	}
 	srv.watchers.accessToken = srv.accessToken
+	if cfg.Chat {
+		srv.chats = newChats(cfg, pool.keys, users, events)
+		srv.chats.onEvent = srv.chatEvent
+	}
 	pool.onSecrets = srv.keepRenewed
+	pool.onEvent = srv.workerEvent
+	pool.timeZone = users.timeZone
 	pool.latest = srv.latestSecret
 	srv.watchers.rejected = srv.passwordRefused
 	srv.watchers.changed = srv.mailChanged
@@ -236,6 +274,9 @@ func (s *Server) passwordRefused(session *Session) {
 	if s.devices != nil {
 		s.devices.endSession(session)
 	}
+	if s.mcp != nil {
+		s.mcp.sessions.endSession(session)
+	}
 	if device, ok := s.pushDevice(session); ok && s.pushes != nil {
 		_ = s.unregisterPush(session.User, device, "")
 	}
@@ -244,6 +285,7 @@ func (s *Server) passwordRefused(session *Session) {
 
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+healthPath, health)
 	mux.HandleFunc("GET /sign-in", s.signInPage)
 	mux.HandleFunc("POST /sign-in", s.signIn)
 	mux.HandleFunc("POST /sign-out", s.signOut)
@@ -252,6 +294,11 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/sign-out", s.deviceSignOut)
 	mux.HandleFunc("POST /api/call", s.call)
 	mux.HandleFunc("GET /api/events", s.eventStream)
+	for _, method := range []string{http.MethodPost, http.MethodGet, http.MethodDelete} {
+		mux.HandleFunc(method+" /mcp", s.mcpEndpoint)
+	}
+	mux.HandleFunc("PUT /mcp/uploads/{id}", s.mcpUploadEndpoint)
+	mux.HandleFunc("POST /mcp/uploads/{id}", s.mcpUploadEndpoint)
 	mux.HandleFunc("GET /media/", s.media)
 	mux.HandleFunc("POST /composer/upload", s.composerUpload)
 	mux.HandleFunc("GET /", s.app)
@@ -390,6 +437,7 @@ func (s *Server) signIn(w http.ResponseWriter, r *http.Request) {
 	id := s.sessions.createFor(user, name, "", password)
 	s.signedIn(s.sessions, id)
 	s.setSessionCookie(w, id, time.Time{})
+	s.markKnown(w, name)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
@@ -415,12 +463,7 @@ func (s *Server) checkSignIn(r *http.Request, name, password string) (user *User
 		return nil, "", http.StatusBadRequest, s.signInPrompt()
 	}
 	client, address := s.clientIP(r), normalizeEmail(name)
-	if !s.byClient.allow(client) || !s.byClientEmail.allow(client+"\x00"+address) {
-		return nil, "", http.StatusTooManyRequests, "Too many attempts. Try again later."
-	}
-	// Counted as a failure until it turns out not to be, so attempts in
-	// flight count too; a full table refuses, as the other limits do.
-	notFailed, ok := s.failedByEmail.take(address)
+	notFailed, ok := s.admitAttempt(r, address, s.knownBrowser(r, name))
 	if !ok {
 		return nil, "", http.StatusTooManyRequests, "Too many attempts. Try again later."
 	}
@@ -604,7 +647,14 @@ func (s *Server) call(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if answer, ok := gatewayAnswers[request.Method]; ok {
-		writeJSON(w, http.StatusOK, map[string]any{"result": answer()})
+		cfg := s.cfg
+		// As it is for this user: theirs may be off alone.
+		if allowed, err := s.users.backgroundAllowed(session.User, cfg.Background); err != nil {
+			log.Printf("%s of %s: %v", request.Method, shortUser(session.User), err)
+		} else {
+			cfg.Background = allowed
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"result": answer(cfg)})
 		return
 	}
 	if len(request.Params) > 0 && request.Params[0] != '{' {
@@ -614,12 +664,25 @@ func (s *Server) call(w http.ResponseWriter, r *http.Request) {
 	if len(request.Params) == 0 {
 		request.Params = json.RawMessage("{}")
 	}
-	if accountCommands[request.Method] || (s.cfg.MailboxHosts == mailboxHostsAny && oauthCommands[request.Method]) {
+	removesFeeds := request.Method == "account.remove" && namesFeedAccount(request.Params)
+	if (accountCommands[request.Method] && !removesFeeds) || (s.cfg.MailboxHosts == mailboxHostsAny && oauthCommands[request.Method]) {
 		s.accountCommand(w, r, session, request.Method, request.Params)
 		return
 	}
 	if pushCommands[request.Method] {
 		s.pushCommand(w, r, session, request.Method, request.Params)
+		return
+	}
+	if userCommands[request.Method] {
+		s.userCommand(w, session, request.Params)
+		return
+	}
+	if mcpCommands[request.Method] && s.mcp != nil {
+		s.mcpCommand(w, r, session, request.Method, request.Params)
+		return
+	}
+	if chatCommands[request.Method] && s.chats != nil {
+		s.chatCommand(w, r, session, request.Method, request.Params)
 		return
 	}
 	// The user's cache: where their mail's files and uploads are.
@@ -633,7 +696,7 @@ func (s *Server) call(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"result": result})
 		return
 	}
-	if !s.allowedMethod(request.Method) {
+	if !removesFeeds && !s.allowedMethod(request.Method) {
 		apiError(w, http.StatusForbidden, "not available")
 		return
 	}
@@ -643,6 +706,26 @@ func (s *Server) call(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer done()
+	if delivers[request.Method] {
+		// Before its files are read: a wait here holds none in memory.
+		delivered, err := s.pool.takeDelivery(r.Context(), session.User)
+		if err != nil {
+			apiError(w, http.StatusServiceUnavailable, errBusy.Error())
+			return
+		}
+		defer delivered()
+	}
+	// unanswered is set once the worker was given up on, still at work maybe.
+	unanswered := false
+	if schedules[request.Method] {
+		if err := s.beginSchedule(r.Context(), session, request.Params); err != nil {
+			scheduleError(w, session.User, err)
+			return
+		}
+		defer func() { s.endSchedule(session.User, unanswered) }()
+	} else if changesOutbox(request.Method) && s.outbox != nil {
+		defer s.tendOutbox(session.User)
+	}
 	if carriesAttachments[request.Method] {
 		// Every such request is checked (no paths); one naming files reads
 		// them in a turn of its own. The core refuses paths from a browser
@@ -663,9 +746,13 @@ func (s *Server) call(w http.ResponseWriter, r *http.Request) {
 		request.Params = params
 	}
 	parent := r.Context()
-	if delivers[request.Method] {
+	readsFeed := readsFeedSettings(request.Method, request.Params)
+	feeds := removesFeeds || changesFeeds[request.Method] && !readsFeed
+	if delivers[request.Method] || changesOutbox(request.Method) || feeds {
 		// A closed tab must not cut the wait short either: the worker would go
-		// idle and stop in the middle of the delivery.
+		// idle and stop in the middle of the delivery, or be asked when the
+		// outbox is due before it has the message; or its feeds, before it has
+		// the one it is adding.
 		parent = context.WithoutCancel(parent)
 	}
 	ctx, cancel := context.WithTimeout(parent, callTimeout(request.Method))
@@ -677,8 +764,25 @@ func (s *Server) call(w http.ResponseWriter, r *http.Request) {
 	if request.Method == "app.prefsSet" {
 		_ = json.Unmarshal(params, &pref)
 	}
+	// The feed account this adds, removes or sets up, for the user's other pages.
+	feedAccount := ""
+	if removesFeeds || request.Method == "account.setRSSSyncInterval" || request.Method == "account.setRSSRetention" {
+		feedAccount = feedAccountParam(params)
+	}
+	var edited []string
+	if editsFeeds[request.Method] && !readsFeed {
+		edited = editedFeedAccounts(params)
+	}
 	result, err := s.pool.Call(ctx, session, request.Method, params)
+	unanswered = ctx.Err() != nil && err != nil
 	var coreErr *CoreError
+	if feeds && !errors.As(err, &coreErr) {
+		// Unanswered, it may have been done all the same.
+		s.feeds.changed(session.User)
+	}
+	if err == nil {
+		s.announceFeeds(session.User, edited)
+	}
 	switch {
 	case err == nil:
 		// Where a page is (session_account, session_folder, ...) is its own,
@@ -687,6 +791,15 @@ func (s *Server) call(w http.ResponseWriter, r *http.Request) {
 			if written, ok := writtenPrefs(pref.Key, result); ok {
 				s.announcePref(session.User, written, pref.Session)
 			}
+			if reminderPrefs[pref.Key] {
+				s.remindersChanged(session.User)
+			}
+		}
+		if request.Method == "account.addRSS" {
+			feedAccount = addedFeedAccount(result)
+		}
+		if feedAccount != "" {
+			s.announceAccount(session.User, feedAccount)
 		}
 		writeJSON(w, http.StatusOK, map[string]json.RawMessage{"result": result})
 	case errors.As(err, &coreErr):
@@ -760,7 +873,23 @@ func (s *Server) eventStream(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusInternalServerError, "streaming unsupported")
 		return
 	}
-	ch, ok := s.events.subscribe(session.User)
+	var ch chan []byte
+	subscribe := func() { ch, ok = s.events.subscribe(session.User) }
+	opened := "data: " + streamOpenedLine + "\n\n"
+	// again brings what the app's last stream was sent but never brought it.
+	var again chan []sentReminder
+	reminds := r.URL.Query().Get("reminders") == "1"
+	if reminds {
+		last, _ := strconv.ParseInt(r.Header.Get("Last-Event-ID"), 10, 64)
+		at, missed := s.reminders.missed(session.User, last, subscribe)
+		opened = "data: " + streamOpenedLine + "\nid: " + strconv.FormatInt(at, 10) + "\n\n"
+		if len(missed) > 0 {
+			again = make(chan []sentReminder, 1)
+			go func() { again <- s.stillDue(session, missed) }()
+		}
+	} else {
+		subscribe()
+	}
 	if !ok {
 		apiError(w, http.StatusTooManyRequests, "too many open pages")
 		return
@@ -769,18 +898,28 @@ func (s *Server) eventStream(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.MaxWatchers > 0 {
 		defer s.watchers.attach(session)()
 	}
+	defer s.feeds.attach(session)()
+	if reminds {
+		// The app shows reminders: those due while none did come now.
+		defer s.reminders.attach(session)()
+	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	// Opened, or opened again after a drop: what was sent meanwhile is
 	// lost, so the page reads again what it must not miss (its accounts).
-	if _, err := io.WriteString(w, "data: "+streamOpenedLine+"\n\n"); err != nil {
+	if _, err := io.WriteString(w, opened); err != nil {
 		return
 	}
 	flusher.Flush()
 	heartbeat := time.NewTicker(25 * time.Second)
 	defer heartbeat.Stop()
 	for {
+		live := ch
+		if again != nil {
+			// Those missed first: the app names the last it got.
+			live = nil
+		}
 		select {
 		case <-r.Context().Done():
 			return
@@ -788,9 +927,16 @@ func (s *Server) eventStream(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-session.Ended():
 			return
-		case line := <-ch:
+		case line := <-live:
 			if _, err := io.WriteString(w, "data: "+string(line)+"\n\n"); err != nil {
 				return
+			}
+		case missed := <-again:
+			again = nil
+			for _, sent := range missed {
+				if _, err := io.WriteString(w, "data: "+string(sent.line)+"\n\n"); err != nil {
+					return
+				}
 			}
 		case <-heartbeat.C:
 			if _, err := io.WriteString(w, ": keep-alive\n\n"); err != nil {
@@ -817,17 +963,34 @@ var signedInTemplate = template.Must(template.New("signed-in").Parse(`<!DOCTYPE 
 // anywhere, as remote content the user lets a message load.
 const appContentSecurityPolicy = "default-src 'self'; " +
 	"script-src 'self'; " +
-	"style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
-	"font-src 'self' https://fonts.gstatic.com; " +
+	"style-src 'self' 'unsafe-inline'; " +
+	"font-src 'self'; " +
 	"img-src 'self' data: blob: http: https:; " +
 	"media-src 'self' data: blob: http: https:; " +
 	"connect-src 'self'; " +
 	"object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 
+// isMailFrameScript tells the script inside each mail's frame, which the frame
+// asks for without the session: its origin isn't the app's, so that nothing in
+// a mail can act as the user (desktop/frontend/src/mailFrame). It is the same
+// for everyone.
+func isMailFrameScript(name string) bool {
+	return strings.HasPrefix(name, "/assets/mail-frame-") && path.Clean(name) == name && path.Dir(name) == "/assets" && path.Ext(name) == ".js"
+}
+
 // app serves the built frontend to signed-in users, and sends everyone else
 // to sign in.
 func (s *Server) app(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", appContentSecurityPolicy)
+	if s.cfg.Static != "" && isMailFrameScript(r.URL.Path) {
+		// Its name changes with what is in it.
+		file := filepath.Join(s.cfg.Static, filepath.FromSlash(r.URL.Path))
+		if info, err := os.Stat(file); err == nil && info.Mode().IsRegular() {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			http.ServeFile(w, r, file)
+			return
+		}
+	}
 	session, ok := s.session(r)
 	if !ok {
 		// A page load goes to sign in; the app asking whether it is still

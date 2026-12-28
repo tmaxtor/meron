@@ -1,5 +1,6 @@
 package jp.nonbili.meron.ui
 
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.input.key.key
 import jp.nonbili.meron.shared.AttachmentReadParams
 import jp.nonbili.meron.shared.MessageBody
@@ -25,7 +26,10 @@ import jp.nonbili.meron.shared.parseThreadReadPage
 import jp.nonbili.meron.shared.rewriteMediaRefsToCid
 import jp.nonbili.meron.shared.splitAddressList
 import jp.nonbili.meron.shared.threadIdIsRss
+import jp.nonbili.meron.shared.withoutQuotedTail
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -46,7 +50,10 @@ private suspend fun MeronMobileState.savedReplyQuote(
     accountId: String,
 ): ReplyQuote? {
     val parent = draftParent(draft) ?: return null
-    return buildReplyQuote(parent, accountId)?.takeIf { it.endsBody(draft.body) }
+    // Whole, or as a message chosen to answer is quoted.
+    return listOf(parent, parent.withoutQuotedTail()).distinct().firstNotNullOfOrNull { quoted ->
+        buildReplyQuote(quoted, accountId)?.takeIf { it.endsBody(draft.body) }
+    }
 }
 
 internal fun MeronMobileState.openDraftCompose(
@@ -160,10 +167,12 @@ internal fun MeronMobileState.openDraftCompose(
             composeDraftAccountId = thread.accountId
             composeInReplyTo = message.inReplyTo
             composeReferences = message.references
+            composeForwards = message.draftForwards
             composeReturnScreen = returnScreen
             rememberComposeSeed()
             screen = Screen.Compose
             status = trs("mobile.status.draftReady")
+            restoreUnsentDraftEdits()
         }.onFailure {
             if (generation != composeSessionGeneration) return@onFailure
             status = trsError("compose.toast.couldNotOpenDraft", it)
@@ -259,6 +268,16 @@ private suspend fun MeronMobileState.readFirstThreadPage(thread: ThreadSummary):
     return parseThreadReadPage(response)
 }
 
+/** Whether [thread] is muted, as reading it says: one opened from a
+ *  notification or a task has no list row to say so. */
+private fun MeronMobileState.noteThreadMuted(
+    thread: ThreadSummary,
+    page: ThreadReadPage,
+) {
+    val open = selectedCoreThread ?: return
+    if (open.id == thread.id && page.messages.isNotEmpty() && open.muted != page.muted) selectedCoreThread = open.copy(muted = page.muted)
+}
+
 internal fun draftThreadShouldOpenConversation(messages: List<MessageBody>): Boolean =
     messages.any { it.folderId.isNotBlank() && !folderIsDrafts(it.folderId) } ||
         messages.any { folderIsDrafts(it.folderId) && (it.references.isNotBlank() || it.inReplyTo.isNotBlank()) }
@@ -274,6 +293,10 @@ internal fun MeronMobileState.readCoreThread(
         status = coreUnavailableMessage
         return
     }
+    // A picker for another conversation, its folders loaded while this one was
+    // on its way, would sit over this one but move the other.
+    if (selectedMailMoveThreads.any { it.id != thread.id }) selectedMailMoveThreads = emptyList()
+    if (selectedMailCopyThreads.any { it.id != thread.id }) selectedMailCopyThreads = emptyList()
     val backendThreadId = thread.backendThreadId()
     val readToken = activeThreadReadToken + 1
     activeThreadReadToken = readToken
@@ -314,10 +337,8 @@ internal fun MeronMobileState.readCoreThread(
         quickReplyReferences = ""
         quickReplyFrom = ""
         quickReplyThreadId = backendThreadId
-        // Starts the new thread's bar on the replying account's signature rather
-        // than blank — the bar is what gets sent, so it shows what will go out.
-        // Set after quickReplyThreadId, which the late-signature re-seed keys on.
-        seedQuickReplySignature()
+        quickReplyUnsentKept = false
+        clearQuickReplyText()
     }
     if (!readsDraftThread) {
         screen = Screen.Thread
@@ -347,7 +368,10 @@ internal fun MeronMobileState.readCoreThread(
         scope.launch {
             runCatching { reloadCurrentThreadMessages() }
                 .onSuccess {
-                    if (activeThreadReadToken == readToken) hydrateQuickReplyFromTailDraft(backendThreadId, messages)
+                    if (activeThreadReadToken == readToken) {
+                        hydrateQuickReplyFromTailDraft(backendThreadId, messages)
+                        restoreUnsentReply(backendThreadId)
+                    }
                 }.onFailure {
                     if (activeThreadReadToken != readToken) return@onFailure
                     status = trsError("mobile.status.openMessageFailed", it)
@@ -366,8 +390,9 @@ internal fun MeronMobileState.readCoreThread(
             }
             messages = mergeLocalSendMessages(messages, page.messages)
             messageCursor = page.nextCursor
+            noteThreadMuted(thread, page)
             hydrateQuickReplyFromTailDraft(backendThreadId, messages)
-            routeDraftThread(page.messages)
+            if (!routeDraftThread(page.messages)) restoreUnsentReply(backendThreadId)
         }.onFailure {
             if (activeThreadReadToken != readToken) return@onFailure
             status = trsError("mobile.status.openMessageFailed", it)
@@ -415,41 +440,79 @@ internal fun MeronMobileState.hydrateQuickReplyFromTailDraft(
     // thread would quietly rewrite the draft without them, unseen. Edit on the
     // draft shows what the full composer keeps (a Bcc, though not a Reply-To).
     if (tail.bcc.isNotBlank() || tail.replyTo.isNotBlank()) return
+    // Nor a forward: saved from the bar it would become a reply, and lose the
+    // message it forwards.
+    if (tail.draftForwards != null) return
     // Only into a bar that is free. Hydration fills an empty reply from a saved
     // draft; it is not entitled to replace a reply the user began before this
     // read came back, nor to drop the id that reply is already saved under.
-    if (!quickReplyIsBlank() || quickReplyDraftId.isNotBlank()) return
-    quickReplyBody = tail.body
+    if (!quickReplyIsBlank() || quickReplyDraftId.isNotBlank() || quickReplyTarget != null) return
+    // A voice note being recorded is a reply begun, too.
+    if (voiceNotes?.recording == true) return
     ++quickReplyGeneration
     quickReplyDraftId = tailDraftId
+    quickReplyLoadedAttachments = emptyList()
+    val chosen = savedReplyTarget(tail, mergedMessages)
+    quickReplyTarget = chosen?.message
+    if (chosen == null) {
+        loadQuickReplyDraftText(tail.body, tailDraftId, tail.bodyQuoteStart)
+    } else {
+        // Its quote shows as the message above the box, not as text in it.
+        loadQuickReplyDraftText(chosen.text, tailDraftId, tail.bodyQuoteStart?.takeIf { it < chosen.text.length })
+    }
     quickReplyDraftSaved = true
     quickReplyInReplyTo = tail.inReplyTo
     quickReplyReferences = tail.references
     quickReplyFrom = tail.fromAddr
     quickReplyFailure = ""
-    // The saved body already carries whatever signature it was written with, so
-    // none of it is this app's to strip, re-seed, or discount as "not content".
-    quickReplySignature = null
     if (!tail.hasAttachments) {
         quickReplyAttachments = emptyList()
         return
     }
-    scope.launch {
-        val copied =
+    val load =
+        scope.async {
             runCatching {
                 withContext(ioDispatcher) {
                     val client = MobileMailCommandClient(core)
-                    forwardableAttachments(tail).mapNotNull { attachment ->
+                    forwardableAttachments(tail).map { attachment ->
                         val data = parseAttachmentDataResponse(client.readAttachment(AttachmentReadParams(attachment.key)))
-                        data.takeIf { it.isNotBlank() }?.let { attachmentToDraftAttachment(attachment, it) }
+                        check(data.isNotBlank()) { "attachment unavailable" }
+                        attachmentToDraftAttachment(attachment, data)
                     }
                 }
-            }.getOrElse { emptyList() }
-        if (quickReplyThreadId == threadBackendId && quickReplyDraftId.normalizedComposeDraftId() == normalizedTailId) {
-            quickReplyAttachments = copied
-            ++quickReplyGeneration
+            }.getOrNull()
         }
+    quickReplyAttachmentsLoad = load
+    scope.launch {
+        val copied = load.await()
+        // The bar has moved on, or loaded the draft again.
+        if (quickReplyAttachmentsLoad !== load) return@launch
+        quickReplyAttachmentsLoad = null
+        if (copied == null) {
+            releaseQuickReplyDraft()
+            return@launch
+        }
+        // Any picked while these loaded stay.
+        quickReplyLoadedAttachments = copied
+        quickReplyAttachments = copied + quickReplyAttachments
+        ++quickReplyGeneration
     }
+}
+
+/**
+ * Let go of a draft whose attachments can't be read: saved or sent from the bar
+ * it would lose them. It shows as a bubble of its own again, to be opened from
+ * there; what was written meanwhile stays, as a new reply.
+ */
+internal fun MeronMobileState.releaseQuickReplyDraft() {
+    ++quickReplyGeneration
+    quickReplyDraftId = ""
+    quickReplyDraftSaved = false
+    quickReplyInReplyTo = ""
+    quickReplyReferences = ""
+    if (quickReplyBody == quickReplyLoadedText) clearQuickReplyText()
+    if (!quickReplyIsBlank()) autoSaveQuickReplyDraft()
+    status = trs("chat.messageLoadFailed")
 }
 
 internal fun ThreadSummary.backendThreadId(): String = threadId.ifBlank { id }
@@ -497,6 +560,7 @@ internal suspend fun MeronMobileState.reloadCurrentThreadMessages(reportOlderPag
         val older = if (wholeThread) emptyList() else messagesOlderThan(messages, loaded)
         messages = mergeLocalSendMessages(messages, older + loaded)
         if (older.isEmpty()) messageCursor = page.nextCursor
+        noteThreadMuted(thread, page)
         if (wholeThread || page.messages.isEmpty() || refreshReachedBoundary(loaded, boundary)) return
         // An older page that cannot be read keeps what it showed before; the
         // newer pages above are already refreshed. Only a caller with somewhere
@@ -730,11 +794,36 @@ internal fun MeronMobileState.openNotificationThread(target: NotificationThreadT
         status = coreUnavailableMessage
         return
     }
+    // A picker left open would sit over this conversation but move another.
+    selectedMailMoveThreads = emptyList()
+    selectedMailCopyThreads = emptyList()
+    if (target.chatId != 0L) {
+        selectedCoreThread = null
+        chatOpenedFrom = null
+        chats.open(ChatRef(target.accountId, target.chatId))
+        screen = Screen.Chats
+        return
+    }
     if (target.threadKey.isBlank()) {
         openNotificationMailbox(target)
         return
     }
-    openLinkedThread(notificationThreadId(target.accountId, target.folder, target.threadKey), target.accountId)
+    openLinkedThread(notificationThreadId(target.accountId, target.folder, target.threadKey), target.accountId) { thread ->
+        if (target.move) askWhereToMoveOpenThread(thread)
+    }
+}
+
+/** Shows the folder picker over [thread], just opened. On a cold start the
+ *  conversation can be there before the accounts whose folders it lists. */
+private fun MeronMobileState.askWhereToMoveOpenThread(thread: ThreadSummary) {
+    scope.launch {
+        snapshotFlow { initialAccountsLoaded }.first { it }
+        ensureThreadActionFolders(thread, includeAllMailAccounts = true) {
+            // Left or swiped away from while the folders loaded: nothing to ask.
+            // Back leaves the conversation selected, so the screen counts too.
+            if (screen == Screen.Thread && selectedCoreThread?.id == thread.id) selectedMailMoveThreads = listOf(thread)
+        }
+    }
 }
 
 /** A group summary names an account and folder but no conversation, so this one

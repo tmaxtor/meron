@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,7 +38,9 @@ type fakeMeronServer struct {
 	authSeen   []string
 	media      []string
 	signOuts   []string
-	events     chan string
+	// chat answers the chat commands it has.
+	chat   map[string]any
+	events chan string
 }
 
 func newFakeMeronServer(t *testing.T) *fakeMeronServer {
@@ -47,7 +50,7 @@ func newFakeMeronServer(t *testing.T) *fakeMeronServer {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"server": "meron", "api": 1, "name": "Studio mail", "sign_in": "local", "mailbox_hosts": "any",
 			"commands": []string{"mail.threadList", "system.check", "composer.attachmentDigest", "account.addPassword",
-				"oauth.gmailBegin", "oauth.completeRedirect", "oauth.cancelRedirect"},
+				"oauth.gmailBegin", "oauth.completeRedirect", "oauth.cancelRedirect", "account.addRSS", "rss.exportOpml"},
 		})
 	})
 	mux.HandleFunc("POST /api/sign-in", func(w http.ResponseWriter, r *http.Request) {
@@ -104,6 +107,10 @@ func newFakeMeronServer(t *testing.T) *fakeMeronServer {
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{
 				"ok": true, "account": map[string]any{"id": "acc-9", "email": "ada@example.com"},
 			}})
+		case "chat.accounts", "chat.list", "chat.messages":
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": f.chat[body.Method]})
 		default:
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"threads": []any{}, "echo": body.Method}})
 		}
@@ -111,6 +118,9 @@ func newFakeMeronServer(t *testing.T) *fakeMeronServer {
 	mux.HandleFunc("GET /api/events", func(w http.ResponseWriter, r *http.Request) {
 		if !f.authorized(w, r) {
 			return
+		}
+		if r.URL.Query().Get("reminders") != "1" {
+			f.t.Error("the event stream doesn't say this app shows reminders")
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
@@ -569,7 +579,7 @@ func TestServerEventsAreRelayed(t *testing.T) {
 	f.events <- "data: not json\n\n"
 	f.events <- `data: {"event":"mail.newMessages","detail":{"count":2}}` + "\n\n"
 	go func() {
-		_ = c.events(ctx, func(name string, detail any) { got <- fmt.Sprintf("%s %v", name, detail) })
+		_ = c.events(ctx, true, func(name string, detail any) { got <- fmt.Sprintf("%s %v", name, detail) })
 	}()
 	for _, want := range []string{"mail.synced map[account:mail-1]", "mail.newMessages map[count:2]"} {
 		select {
@@ -584,8 +594,33 @@ func TestServerEventsAreRelayed(t *testing.T) {
 	f.mu.Lock()
 	f.revoked = true
 	f.mu.Unlock()
-	if err := c.events(ctx, func(string, any) {}); err != errSignedOut {
+	if err := c.events(ctx, true, func(string, any) {}); err != errSignedOut {
 		t.Fatalf("revoked stream: %v", err)
+	}
+}
+
+// A stream takes up where the last ended, to be sent the reminders lost with it.
+func TestServerEventsResume(t *testing.T) {
+	var asked []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.Header.Get("Last-Event-ID"))
+		_, _ = io.WriteString(w, "data: {\"event\":\"reminder.due\",\"detail\":{}}\nid: 7\n\n")
+	}))
+	defer server.Close()
+	c := newServerClient(server.URL, "device-token")
+	for range 2 {
+		if err := c.events(context.Background(), true, func(string, any) {}); err != io.EOF {
+			t.Fatal(err)
+		}
+	}
+	// Not shown for a while, they start anew.
+	for _, reminds := range []bool{false, true} {
+		if err := c.events(context.Background(), reminds, func(string, any) {}); err != io.EOF {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(asked, []string{"", "7", "", ""}) {
+		t.Fatalf("asked from %q", asked)
 	}
 }
 
@@ -711,7 +746,7 @@ func TestOversizedServerFilesArentKept(t *testing.T) {
 func TestNotificationClicksStayInTheirSignIn(t *testing.T) {
 	f := newFakeMeronServer(t)
 	app, s := openTestServerSession(t, f)
-	thread := "mail-1:INBOX:42"
+	thread := "mail-1#INBOX#42"
 	if got := profileNotificationThread(localProfileID, thread); got != thread {
 		t.Fatalf("this computer's: %q", got)
 	}
@@ -737,6 +772,15 @@ func TestNotificationClicksStayInTheirSignIn(t *testing.T) {
 	clicks := app.consumePendingNotificationClicks()
 	if len(clicks) != 1 || clicks[0]["threadId"] != thread || clicks[0][clickSignIn] != "" {
 		t.Fatalf("on the server: %v", clicks)
+	}
+	// A reminder's: of a task made from mail, and of an event.
+	app.notificationClickMu.Lock()
+	app.notificationClickListened = false
+	app.notificationClickMu.Unlock()
+	app.openThreadFromNotification(reminderNotificationAccount, carried)
+	app.openThreadFromNotification(reminderNotificationAccount, "calendar")
+	if clicks := app.consumePendingNotificationClicks(); len(clicks) != 1 || clicks[0]["threadId"] != thread {
+		t.Fatalf("reminders: %v", clicks)
 	}
 	s.close()
 	if _, ok := clickForOpenProfile(map[string]string{"threadId": thread}); !ok {
@@ -890,5 +934,18 @@ func TestRelayedTransfersEndWithTheSession(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the transfer went on")
+	}
+}
+
+// A feed account's OPML is the server's: it is asked for before any dialog.
+func TestExportsTheServersFeeds(t *testing.T) {
+	f := newFakeMeronServer(t)
+	a, s := openTestServerSession(t, f)
+	_, err := a.invokeOnServer(context.Background(), s, "rss.exportOpml", map[string]any{"account": "rss-1"})
+	if err == nil || err.Error() != "no feeds to export" {
+		t.Fatalf("export: %v", err)
+	}
+	if calls, _, _ := f.seen(); !slices.Contains(calls, "rss.exportOpml") {
+		t.Fatalf("the server was asked for %v", calls)
 	}
 }

@@ -16,6 +16,11 @@ use crate::avatar::SenderImage;
 #[cfg(feature = "schema")]
 use crate::calendar::events::{CalendarItems, EventInput};
 #[cfg(feature = "schema")]
+use crate::chat::view::{
+    ChatAccounts, ChatFile, ChatHits, ChatJoined, ChatList, ChatMembers, ChatPage, ChatSignInStep,
+    ChatVerifyStep,
+};
+#[cfg(feature = "schema")]
 use crate::engine::scheduled::{ScheduledContent, ScheduledList};
 #[cfg(feature = "schema")]
 use crate::protocol::DiscoveredMailSettings;
@@ -37,6 +42,9 @@ use crate::tls::CertificateProbe;
 pub enum Remote {
     /// The worker runs it.
     Allowed,
+    /// The user's chat process runs it, on a server that offers chat; any
+    /// other refuses it.
+    Chat,
     /// The server refuses it; the manifest says why.
     Refused,
 }
@@ -46,6 +54,7 @@ impl Remote {
     pub fn as_str(self) -> &'static str {
         match self {
             Remote::Allowed => "allowed",
+            Remote::Chat => "chat",
             Remote::Refused => "refused",
         }
     }
@@ -101,9 +110,8 @@ manifest! {
     "account.setInviteCalendar" => Allowed, AccountSetInviteCalendarParams -> _;
     // A wallpaper is a file on the host.
     "account.setChatWallpaper" => Refused, AccountSetChatWallpaperParams -> _;
-    // A worker syncs no feeds.
-    "account.setRSSSyncInterval" => Refused, AccountSetRssSyncIntervalParams -> _;
-    "account.setRSSRetention" => Refused, AccountSetRssRetentionParams -> _;
+    "account.setRSSSyncInterval" => Allowed, AccountSetRssSyncIntervalParams -> _;
+    "account.setRSSRetention" => Allowed, AccountSetRssRetentionParams -> _;
     // The worker refuses an alias SMTP server of the user's choosing.
     "account.setAliases" => Allowed, AccountSetAliasesParams -> _;
     // The server keeps the user's accounts: their order and which are paused
@@ -136,6 +144,7 @@ manifest! {
     "mail.markStarred" => Allowed, MailMarkStarredParams -> _;
     "mail.sync" => Allowed, MailSyncParams -> SyncResult;
     "mail.send" => Allowed, MailSendParams -> SendResult;
+    "mail.react" => Allowed, MailReactParams -> _;
     "mail.saveDraft" => Allowed, MailSaveDraftParams -> _;
     "mail.discardDraft" => Allowed, MailDiscardDraftParams -> _;
     // At Gravatar and DuckDuckGo's icons only, through the worker's network
@@ -150,21 +159,51 @@ manifest! {
     "mail.ruleStatus" => Allowed, NoParams -> RuleStatus;
     "mail.stopRule" => Allowed, MailRuleIdParams -> _;
     "mail.setTags" => Allowed, MailSetTagsParams -> TagsSet;
+    "mail.setMuted" => Allowed, MailSetMutedParams -> _;
     "mail.tagList" => Allowed, NoParams -> TagCounts;
     "mail.replaceTag" => Allowed, MailReplaceTagParams -> TagReplacement;
     "mail.delete" => Allowed, MailDeleteParams -> _;
     "mail.move" => Allowed, MailMoveParams -> _;
     "mail.copy" => Allowed, MailMoveParams -> _;
     "mail.archive" => Allowed, MailArchiveParams -> _;
-    // The outbox: a worker runs no scheduler, so mail kept to send later
-    // would never go.
-    "scheduled.create" => Refused, ScheduledCreateParams -> _;
-    "scheduled.list" => Refused, NoParams -> ScheduledList;
-    "scheduled.read" => Refused, ScheduledIdParams -> ScheduledContent;
-    "scheduled.reschedule" => Refused, ScheduledRescheduleParams -> _;
-    "scheduled.sendNow" => Refused, ScheduledRescheduleParams -> _;
-    "scheduled.cancel" => Refused, ScheduledIdParams -> _;
-    "scheduled.dismiss" => Refused, ScheduledIdParams -> _;
+    // The outbox. A worker runs no scheduler: the server's has it send what
+    // is due (`worker.outboxRun`), and refuses to queue mail where it runs none.
+    "scheduled.create" => Allowed, ScheduledCreateParams -> _;
+    "scheduled.list" => Allowed, NoParams -> ScheduledList;
+    "scheduled.read" => Allowed, ScheduledIdParams -> ScheduledContent;
+    "scheduled.reschedule" => Allowed, ScheduledRescheduleParams -> _;
+    "scheduled.sendNow" => Allowed, ScheduledRescheduleParams -> _;
+    "scheduled.cancel" => Allowed, ScheduledIdParams -> _;
+    "scheduled.dismiss" => Allowed, ScheduledIdParams -> _;
+    // Chat accounts stay connected, which a worker that comes and goes can't.
+    // Where the administrator offers chat, a process of the user's own runs
+    // them; it holds the keys to their chats on the server.
+    "chat.accounts" => Chat, NoParams -> ChatAccounts;
+    "chat.signIn" => Chat, ChatSignInParams -> ChatSignInStep;
+    "chat.signOut" => Chat, ChatSignOutParams -> _;
+    "chat.list" => Chat, ChatListParams -> ChatList;
+    "chat.messages" => Chat, ChatMessagesParams -> ChatPage;
+    "chat.fetch" => Chat, ChatFetchParams -> _;
+    "chat.join" => Chat, ChatJoinParams -> ChatJoined;
+    "chat.writeTo" => Chat, ChatWriteToParams -> ChatJoined;
+    "chat.answerInvitation" => Chat, ChatAnswerParams -> _;
+    "chat.members" => Chat, ChatMembersParams -> ChatMembers;
+    "chat.typing" => Chat, ChatTypingParams -> _;
+    "chat.set" => Chat, ChatSetParams -> _;
+    "chat.setAccount" => Chat, ChatSetAccountParams -> _;
+    "chat.leave" => Chat, ChatLeaveParams -> _;
+    "chat.verify" => Chat, ChatVerifyParams -> ChatVerifyStep;
+    "chat.search" => Chat, ChatSearchParams -> ChatHits;
+    "chat.download" => Chat, ChatDownloadParams -> ChatFile;
+    "chat.send" => Chat, ChatSendParams -> _;
+    "chat.saveDraft" => Chat, ChatSaveDraftParams -> _;
+    "chat.forward" => Chat, ChatForwardParams -> _;
+    "chat.edit" => Chat, ChatEditParams -> _;
+    "chat.delete" => Chat, ChatDeleteParams -> _;
+    "chat.react" => Chat, ChatReactParams -> _;
+    "chat.markRead" => Chat, ChatMessageParams -> _;
+    "chat.resend" => Chat, ChatMessageParams -> _;
+    "chat.discard" => Chat, ChatMessageParams -> _;
     // Boards: the user's own task lists. A worker has no CalDAV or Google
     // account to sync them with.
     "tasks.lists" => Allowed, NoParams -> TaskLists;
@@ -199,13 +238,13 @@ manifest! {
     "invite.addToCalendar" => Allowed, InviteParams -> _;
     "invite.removeFromCalendar" => Allowed, InviteParams -> _;
     "invite.respond" => Allowed, InviteRespondParams -> _;
-    // A worker syncs no feeds.
-    "rss.addFeed" => Refused, RssAddFeedParams -> _;
-    "rss.removeFeed" => Refused, RssFeedParams -> _;
-    "rss.moveFeed" => Refused, RssMoveFeedParams -> _;
-    "rss.renameFeed" => Refused, RssRenameFeedParams -> _;
-    "rss.setFeedFolder" => Refused, RssSetFeedFolderParams -> _;
-    "rss.feedSettings" => Refused, RssFeedSettingsParams -> _;
+    // A feed account's feeds, which a worker fetches as the server's guard allows.
+    "rss.addFeed" => Allowed, RssAddFeedParams -> _;
+    "rss.removeFeed" => Allowed, RssFeedParams -> _;
+    "rss.moveFeed" => Allowed, RssMoveFeedParams -> _;
+    "rss.renameFeed" => Allowed, RssRenameFeedParams -> _;
+    "rss.setFeedFolder" => Allowed, RssSetFeedFolderParams -> _;
+    "rss.feedSettings" => Allowed, RssFeedSettingsParams -> _;
     // Between a search's text and the search form's fields.
     "search.parse" => Allowed, SearchParseParams -> SearchFields;
     "search.build" => Allowed, SearchBuildParams -> BuiltSearch;

@@ -2,15 +2,21 @@ import { t } from '../lib/i18n'
 import type { Attachment, ComposerAttachment, Message } from '../types'
 import { invoke } from '../lib/bridge'
 import { ui$, showToast } from './ui'
+import { holdQuit } from './quitHold'
+import { threadData$ } from './threadData'
 import { thread$ } from './thread'
 import { accounts$, isLocalAccountId } from './accounts'
-import { mail$, getActiveThread, loadThread, normalizeMessageId } from './mail'
+import { bubblesWithServerCopy, mail$, getActiveThread, loadThread, normalizeMessageId } from './mail'
 import { isDraftFolder } from './mailFolders'
 import { discardSavedDraftCopy } from './mailMoves'
 import {
   LOCAL_SEND_PREFIX,
   type PendingSend,
   setPendingSend,
+  setPendingSendStatus,
+  notePendingSendKnown,
+  pendingSendKnown,
+  pendingSendBubbles,
   getPendingSend,
   discardPendingSend,
   pendingSendIds,
@@ -23,6 +29,7 @@ import {
 import { attachmentSrc, releaseComposerFiles } from '../lib/composerMedia'
 import { offerCertificateTrust } from './certificateTrust'
 import { deliveryOf, warnUndelivered } from './undelivered'
+import { settleReactions } from './reactions'
 import {
   bodyHasReplyQuote,
   draftIdOfFailedSave,
@@ -30,12 +37,15 @@ import {
   replyQuote,
   saveComposedDraft,
   textToHtml,
+  withDraftReplyQuote,
 } from './compose'
 import { inlineRichStyles, prepareInlineImages } from '../components/composer/composerHelpers'
 import {
   addressQuickReply,
   buildReplyRecipients,
   buildReplyThreading,
+  chosenReplyTarget,
+  conversationReplyTarget,
   pickReplyTarget,
   quickReplyEncrypts,
   quickReplySigns,
@@ -66,6 +76,7 @@ import {
   startFreshQuickReply,
   unconfirmedDraftIds,
   unconfirmedQuickReplyDraftId,
+  restoreUnsentBubbles,
 } from './quickReply'
 
 // Sending from the quick-reply composer: optimistic bubbles, dispatch, retry,
@@ -112,7 +123,43 @@ export function conversationHtmlBody(text: string, attachments: ComposerAttachme
   return `${body}<p>${images.map(inlineImageTag).join(' ')}</p>`
 }
 
-export async function sendReply() {
+/** Sends the quick reply, or with `sendAt` (epoch seconds) puts it in the
+ * outbox to go out then. A scheduled reply shows no bubble: it is listed under
+ * Scheduled, not in the conversation, until it is sent. */
+export function sendReply(sendAt?: number): Promise<void> {
+  // From the click on: until the core has the reply, this window is all that
+  // does, and quitting would lose it.
+  return holdUntilSettled(prepareAndSend(sendAt))
+}
+
+/** Keeps the app from quitting while `work` puts a reply out. Work that answers
+ * false failed without leaving a bubble to retry. */
+async function holdUntilSettled(work: Promise<void | false>) {
+  const release = holdQuit(settleQuickReplySends)
+  const failedSends = () => pendingSendBubbles().flatMap((m) => (m.send_status === 'failed' ? [m.id] : []))
+  const failedBefore = new Set(failedSends())
+  let failed = true
+  try {
+    const answer = await work
+    failed = answer === false || failedSends().some((id) => !failedBefore.has(id))
+  } finally {
+    // One that failed is still here to retry: the app stays open to say so.
+    release(failed)
+  }
+}
+
+/** Saves a reply that never went out as a draft. Until it lands, this window is
+ * all that has it, so the app may not quit meanwhile. */
+async function retryRescue(tempId: string) {
+  const release = holdQuit(settleQuickReplySends)
+  try {
+    await getUnsentRescue(tempId)?.retry()
+  } finally {
+    release(!!getUnsentRescue(tempId))
+  }
+}
+
+async function prepareAndSend(sendAt?: number): Promise<void | false> {
   const scope = quickReplyScope
   const pending = waitForQuickReplyRead()
   if (pending) await pending
@@ -209,12 +256,14 @@ export async function sendReply() {
   // Recipients and threading follow the reply target, which the thread load
   // below can change; the From indicator's pick, else the alias the original
   // was delivered to. Ignore this send's own bubble after it is inserted: in a
-  // sent-only thread, pickReplyTarget otherwise falls back to that newest local
+  // sent-only thread, conversationReplyTarget otherwise falls back to that newest local
   // message while it is still waiting for its Message-ID.
   // Who the box had added from its recipient line, read now: it is cleared below.
   const added = compose$.quickReplyAdded.peek()
+  // Likewise the message chosen to answer; one chosen later is the next reply's.
+  const chosen = chosenReplyTarget(activeT.thread_id)
   const addressReply = () => {
-    const target = pickReplyTarget(activeT, tempId)
+    const target = chosen ?? conversationReplyTarget(activeT, tempId)
     const { to, cc } = addressQuickReply(target, added)
     const { in_reply_to, references } = buildReplyThreading(target)
     return { target, to, cc, in_reply_to, references, from: resolveQuickReplyFrom(target, activeAcc) }
@@ -259,11 +308,16 @@ export async function sendReply() {
       mime: a.mime,
       size: a.size,
       key: null,
+      staged_key: a.key,
       url: a.mime.startsWith('image/') || a.mime.startsWith('video/') ? attachmentSrc(a) : undefined,
     })),
   }
-  mail$.messages.push(sent)
-  thread$.pendingOwnSendId.set(tempId)
+  // Read now: another conversation may be open by the time this goes out.
+  const shownBefore = mail$.messages.peek().map((message) => message.id)
+  if (sendAt === undefined) {
+    mail$.messages.push(sent)
+    thread$.pendingOwnSendId.set(tempId)
+  }
 
   // Clear the composer optimistically, in the same tick as the click: nothing
   // has happened since that could make the box anyone else's. On a failed SMTP
@@ -276,6 +330,7 @@ export async function sendReply() {
     attachments,
     from: compose$.quickReplyFrom.peek(),
     added,
+    chosen: compose$.quickReplyChosen.peek(),
     signatureOff: compose$.quickReplySignatureOff.peek(),
     signatureUnmanaged: compose$.quickReplySignatureUnmanaged.peek(),
     signatureKey: compose$.quickReplySignatureKey.peek(),
@@ -319,7 +374,10 @@ export async function sendReply() {
       // the same reply twice in Drafts. The claim has to stay in the pending
       // list until then for the handover to find it.
       while (quickReplyDraftSaveInFlight) await quickReplyDraftSaveInFlight
-      if (!claim.draftId) {
+      // A scheduled reply leaves nothing to retry, and its last edits may not
+      // have reached the claim's draft: write them over it.
+      if (!claim.draftId || sendAt !== undefined) {
+        const ownDraftId = draftOpenInComposeTab(claim.draftId) ? '' : claim.draftId
         savedDraftId = await saveComposedDraft({
           accountId: replyAccountId,
           from: addressed.from,
@@ -327,10 +385,10 @@ export async function sendReply() {
           cc: addressed.cc,
           subject,
           rich: false,
-          content: text,
+          content: withDraftReplyQuote(text, chosen),
           inReplyTo: addressed.in_reply_to,
           references: addressed.references,
-          draftMessageId: rescueDraftId || claim.unconfirmedDraftId || newDraftMessageId(),
+          draftMessageId: rescueDraftId || ownDraftId || claim.unconfirmedDraftId || newDraftMessageId(),
           attachments: box.attachments,
           encrypt,
           sign,
@@ -379,6 +437,7 @@ export async function sendReply() {
       compose$.composerAttachments.set(box.attachments)
       compose$.quickReplyFrom.set(box.from)
       compose$.quickReplyAdded.set(box.added)
+      compose$.quickReplyChosen.set(box.chosen)
       compose$.quickReplySignatureOff.set(box.signatureOff)
       compose$.quickReplySignatureUnmanaged.set(box.signatureUnmanaged)
       compose$.quickReplySignatureKey.set(box.signatureKey)
@@ -388,7 +447,7 @@ export async function sendReply() {
       claim.generation = quickReplyBoxGeneration
       dropUnsentBubble()
       releaseUnsentQuickReplyClaim(claim)
-    } else if (claim.draftId) {
+    } else if (claim.draftId && sendAt === undefined) {
       // The box has moved on, but the reply survives in the draft the claim
       // took and is about to unsuppress — the bubble is redundant.
       dropUnsentBubble()
@@ -399,6 +458,8 @@ export async function sendReply() {
       // deleting the bubble in that window has to reach the rescue. Releases
       // the claim itself, once the autosave it may be waiting on has had its
       // chance to hand a draft over.
+      // A scheduled reply had none until now.
+      if (sendAt !== undefined && ui$.selectedThread.peek() === activeT.thread_id) mail$.messages.push(sent)
       setSendStatus(tempId, 'failed')
       const bubble = mail$.messages.peek().find((message) => message.id === tempId) ?? sent
       setUnsentRescue(tempId, {
@@ -408,9 +469,15 @@ export async function sendReply() {
         inFlight: false,
         cancelled: false,
       })
-      void rescueUnsentQuickReply()
+      void retryRescue(tempId)
     }
     return error
+  }
+
+  const failSchedule = (error: unknown): false => {
+    abortUnsent(error)
+    showToast(error instanceof Error ? error.message : t('compose.toast.sendFailed'), 'error')
+    return false
   }
 
   // Guarantee the open thread is loaded *with Message-IDs* before choosing a
@@ -429,6 +496,7 @@ export async function sendReply() {
     try {
       await loadThread(activeT.thread_id)
     } catch (error) {
+      if (sendAt !== undefined) return failSchedule(error)
       throw abortUnsent(error)
     }
     addressed = addressReply()
@@ -443,7 +511,7 @@ export async function sendReply() {
   if (!encryptChosen) encrypt ||= !!addressed.target?.crypto?.encrypted
   // A decrypted original is never quoted into an unencrypted reply ("Re:
   // What's up Johnny?"): its text would go out in the clear.
-  const quote = mayQuoteInto(addressed.target, encrypt) ? replyQuote(addressed.target) : undefined
+  const quote = mayQuoteInto(addressed.target, encrypt) ? replyQuote(addressed.target, !!chosen) : undefined
   // A saved quoted reply carried back into the box already holds its quote.
   if (quote && !bodyHasReplyQuote(text, quote)) {
     const body = text.trim() ? `${text.replace(/\n+$/, '')}\n\n${quote.text}` : quote.text
@@ -457,6 +525,42 @@ export async function sendReply() {
     } catch (error) {
       throw abortUnsent(error)
     }
+  }
+
+  if (sendAt !== undefined) {
+    const files = outgoing.attachments.map(outgoingAttachment)
+    try {
+      await invoke('scheduled.create', {
+        id: claim.draftId || newDraftMessageId(),
+        send_at: sendAt,
+        // The core discards it once the reply is safely in the outbox, even if
+        // that has to wait for a connection.
+        ...(claim.draftId && !draftOpenInComposeTab(claim.draftId) ? { draft_id: claim.draftId } : {}),
+        account_id: replyAccountId,
+        from: addressed.from,
+        to: addressed.to,
+        cc: addressed.cc,
+        bcc: '',
+        reply_to: '',
+        subject,
+        body: outgoing.body,
+        html: outgoing.html,
+        in_reply_to: addressed.in_reply_to,
+        references: addressed.references,
+        encrypt,
+        plain: !encrypt,
+        ...(sign === undefined || encrypt ? {} : { sign }),
+        attachments: files,
+      })
+    } catch (error) {
+      return failSchedule(error)
+    }
+    // The outbox keeps copies of its own.
+    releaseComposerFiles({ keys: files.flatMap((file) => (file.key ? [file.key] : [])) })
+    guardSendingDraft(tempId, claim, replyAccountId)
+    showToast(t('scheduled.saved'))
+    finishAfterSend(tempId)
+    return
   }
 
   let messageId: string
@@ -489,50 +593,67 @@ export async function sendReply() {
   // fresh thread. The bubble may be gone by now — a thread switch during the
   // awaits above drops it from the list — in which case there is nothing to
   // patch; the send itself is unaffected.
-  const bubbleIndex = mail$.messages.peek().findIndex((message) => message.id === tempId)
-  if (bubbleIndex >= 0) {
-    mail$.messages[bubbleIndex].assign({
-      message_id: messageId,
-      references: addressed.references,
-      to: addressed.to,
-      cc: addressed.cc,
-      from_addr: addressed.from || activeAcc?.email || '',
-    })
+  const identity = {
+    message_id: messageId,
+    references: addressed.references,
+    to: addressed.to,
+    cc: addressed.cc,
+    from_addr: addressed.from || activeAcc?.email || '',
   }
-  // From this point the current quick reply belongs to the optimistic send.
-  // Keep background thread refreshes from hydrating its still-persisted draft
-  // back into the editor until SMTP and the post-send discard settle. This is
-  // keyed by the send so navigation cannot accidentally reopen the race.
-  // The claim becomes the guard, carrying whatever a save that landed during the
-  // allocation above handed to it.
-  pendingQuickReplySendClaims.splice(pendingQuickReplySendClaims.indexOf(claim), 1)
-  quickReplySendHydrationGuards.set(tempId, {
-    threadId: activeT.thread_id,
-    accountId: replyAccountId,
-    draftId: claim.draftId,
-    unconfirmedDraftId: claim.unconfirmedDraftId,
-    claimTick,
-    inFlight: true,
-    suppressDraft: true,
+  patchBubble(tempId, identity)
+  guardSendingDraft(tempId, claim, replyAccountId)
+  setPendingSend(tempId, payload, {
+    ...sent,
+    ...identity,
   })
-  publishSendingDraftIds()
-  setPendingSend(tempId, payload)
+  notePendingSendKnown(tempId, shownBefore)
 
   await dispatchSend(tempId)
 }
 
+// From this point the current quick reply belongs to the send. Keep background
+// thread refreshes from hydrating its still-persisted draft back into the
+// editor until the send and the post-send discard settle. This is keyed by the
+// send so navigation cannot accidentally reopen the race. The claim becomes the
+// guard, carrying whatever a save that landed meanwhile handed to it.
+function guardSendingDraft(tempId: string, claim: QuickReplySendClaim, accountId: string) {
+  pendingQuickReplySendClaims.splice(pendingQuickReplySendClaims.indexOf(claim), 1)
+  quickReplySendHydrationGuards.set(tempId, {
+    threadId: claim.threadId,
+    accountId,
+    draftId: claim.draftId,
+    unconfirmedDraftId: claim.unconfirmedDraftId,
+    claimTick: claim.tick,
+    inFlight: true,
+    suppressDraft: true,
+  })
+  publishSendingDraftIds()
+}
+
 // Set the send lifecycle status on the optimistic message with the given id.
 function setSendStatus(tempId: string, status: Message['send_status']) {
-  const idx = mail$.messages.get().findIndex((m) => m.id === tempId)
-  if (idx >= 0) mail$.messages[idx].send_status.set(status)
+  setPendingSendStatus(tempId, status)
+  patchBubble(tempId, { send_status: status })
+}
+
+function patchBubble(tempId: string, patch: Partial<Message>) {
+  const idx = mail$.messages.peek().findIndex((m) => m.id === tempId)
+  if (idx >= 0) mail$.messages[idx].assign(patch)
+  // A conversation out of view keeps its page, which would come back with what
+  // the bubble had when it was left.
+  for (const [threadId, data] of Object.entries(threadData$.peek())) {
+    const at = data?.messages.findIndex((m) => m.id === tempId) ?? -1
+    if (at >= 0) threadData$[threadId].messages[at].assign(patch)
+  }
 }
 
 const sendsInFlight = new Set<Promise<unknown>>()
 
-/** Waits for the replies being sent, and for those that never went out to be
+/** Waits for the replies and reactions being sent, and for those that never went out to be
  * saved to Drafts instead, for signing out. False when one failed: a draft of
  * it may be older than what was sent. */
 export async function settleQuickReplySends(): Promise<boolean> {
+  const reactionsSent = await settleReactions()
   await Promise.all(unsentRescues().map(([id]) => retrySend(id)))
   const busy = () =>
     // Being prepared for sending, saved instead, or sent.
@@ -540,7 +661,7 @@ export async function settleQuickReplySends(): Promise<boolean> {
     unsentRescues().some(([, rescue]) => rescue.inFlight) ||
     sendsInFlight.size > 0
   while (busy()) await new Promise((resolve) => setTimeout(resolve, 100))
-  return unsentRescues().length === 0 && pendingSendIds().length === 0
+  return reactionsSent && unsentRescues().length === 0 && pendingSendIds().length === 0
 }
 
 // Fire the `mail.send` bridge call for a pending message and reconcile its
@@ -571,10 +692,16 @@ async function dispatchSend(tempId: string) {
     setSendStatus(tempId, 'sent')
     if (thrownAway) releaseComposerFiles({ sent: tempId })
     warnUndelivered(deliveryOf(result))
-    void finishQuickReplySendLifecycle(tempId)
+    finishAfterSend(tempId)
   } catch (error) {
     settleFailedQuickReplySendGuard(tempId)
     setSendStatus(tempId, 'failed')
+    if (getPendingSend(tempId)) {
+      // Its copy may have come, and taken the bubble's place, while this waited.
+      letGoOfDelivered(mail$.messages.peek())
+      if (!getPendingSend(tempId)) return
+      restoreUnsentBubbles(mail$.messages.peek())
+    }
     // The bubble was thrown away while this send was out (deleteMessage forgot
     // its payload): nothing will retry it.
     if (!getPendingSend(tempId))
@@ -585,10 +712,32 @@ async function dispatchSend(tempId: string) {
     // until that certificate is pinned. Offer it and retry on acceptance
     // instead of leaving a failed bubble the user can only retry into the same
     // failure.
-    if (await offerCertificateTrust(payload.account_id, message, () => dispatchSend(tempId))) return
+    if (await offerCertificateTrust(payload.account_id, message, () => holdUntilSettled(dispatchSend(tempId)))) return
     showToast(message, 'error')
   }
 }
+
+/** Discards the draft of a reply that is out. Quitting before it is gone would
+ * leave the reply looking unsent. */
+function finishAfterSend(tempId: string) {
+  const release = holdQuit(settleQuickReplySends)
+  void finishQuickReplySendLifecycle(tempId).finally(() => release())
+}
+
+// A send can fail here and have gone out all the same (the server took the
+// reply, and its answer was lost): once its copy shows, there is nothing left
+// to retry, and its draft goes.
+const letGoOfDelivered = (messages: Message[]) => {
+  const failed = pendingSendBubbles().filter((bubble) => bubble.send_status === 'failed')
+  if (failed.length === 0) return
+  for (const id of bubblesWithServerCopy(failed, messages, pendingSendKnown)) {
+    const payload = getPendingSend(id)
+    discardPendingSend(id)
+    releaseComposerFiles({ keys: payload?.attachments.flatMap((a) => (a.key ? [a.key] : [])) ?? [] })
+    finishAfterSend(id)
+  }
+}
+mail$.messages.onChange(({ value }) => letGoOfDelivered(value))
 
 async function finishQuickReplySendLifecycle(tempId: string) {
   const guard = quickReplySendHydrationGuards.get(tempId)
@@ -639,9 +788,9 @@ export async function retrySend(messageId: string) {
   // by the in-flight flag instead.
   const rescue = getUnsentRescue(messageId)
   if (rescue) {
-    if (!rescue.inFlight) await rescue.retry()
+    if (!rescue.inFlight) await retryRescue(messageId)
     return
   }
   if (!getPendingSend(messageId)) return
-  await dispatchSend(messageId)
+  await holdUntilSettled(dispatchSend(messageId))
 }

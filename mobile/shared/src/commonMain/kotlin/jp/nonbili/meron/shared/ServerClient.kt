@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
@@ -24,11 +25,13 @@ const val SERVER_API_VERSION: Int = 1
 /** How the app reaches a server: HTTP, done by the platform. */
 interface ServerTransport {
     /** POSTs [bodyJson] (or nothing, when null) to [url], with [token] as a
-     *  bearer token if given, and returns the reply, whatever its status. */
+     *  bearer token if given, and returns the reply, whatever its status.
+     *  A [slow] one may take the server longer than others. */
     suspend fun post(
         url: String,
         bodyJson: String?,
         token: String?,
+        slow: Boolean = false,
     ): ServerReply
 
     suspend fun get(url: String): ServerReply
@@ -39,6 +42,14 @@ interface ServerTransport {
         url: String,
         token: String,
     ): ServerFile
+
+    /** POSTs [bytes], a file of type [mime], to [url] with [token]. */
+    suspend fun upload(
+        url: String,
+        bytes: ByteArray,
+        mime: String,
+        token: String,
+    ): ServerReply
 
     /** Reads the server-sent events at [url] until closed, giving each
      *  `data:` line to [onData]; [onEnd] runs once the stream ends for good,
@@ -120,6 +131,18 @@ fun normalizeServerUrl(url: String): String {
     return value.trimEnd('/')
 }
 
+/** Whether [url] is plain `http://` to another machine: a password sent there
+ *  crosses the network unencrypted. This device itself is no network hop. */
+fun sendsPlainText(url: String): Boolean {
+    val value = url.trim().lowercase()
+    if (!value.startsWith("http://")) return false
+    val authority = value.removePrefix("http://").substringBefore('/').substringAfterLast('@')
+    val host = if (authority.startsWith("[")) authority.substringBefore(']') + "]" else authority.substringBefore(':')
+    return !(host == "localhost" || host.endsWith(".localhost") || host == "[::1]" || LOOPBACK_ADDRESS.matches(host))
+}
+
+private val LOOPBACK_ADDRESS = Regex("""127\.\d+\.\d+\.\d+""")
+
 /** The calls a server answers outside a profile's commands. */
 class ServerApi(
     baseUrl: String,
@@ -167,6 +190,41 @@ class ServerApi(
     }
 }
 
+/** Those that wait for a chat's attachments to come from its service, which a
+ *  server gives longer (chatDownloadTimeout in server/chat.go). */
+private val slowCommands = setOf("chat.download", "chat.forward")
+
+/** The commands for feeds that this app's own core takes under names of its
+ *  own, by the names every core shares, which a server lists. */
+private val sharedFeedCommands =
+    mapOf(
+        MobileCommand.AccountAddRss to "account.addRSS",
+        MobileCommand.FeedAdd to "rss.addFeed",
+        MobileCommand.FeedSettings to "rss.feedSettings",
+        MobileCommand.FeedRemove to "rss.removeFeed",
+        MobileCommand.FeedMove to "rss.moveFeed",
+        MobileCommand.FeedRename to "rss.renameFeed",
+        MobileCommand.FeedSetFolder to "rss.setFeedFolder",
+        MobileCommand.RssSync to MobileCommand.Sync,
+        MobileCommand.RssThread to MobileCommand.ThreadRead,
+        MobileCommand.RssMarkRead to MobileCommand.MarkRead,
+        MobileCommand.RssMarkStarred to MobileCommand.MarkStarred,
+    )
+
+private fun serverCommand(command: String): String = sharedFeedCommands[command] ?: command
+
+/** [params] of [command] as the server reads them: it knows the account a feed
+ *  is added to by another name. */
+private fun serverParams(
+    command: String,
+    params: String,
+): String {
+    if (command != MobileCommand.FeedAdd) return params
+    val fields = runCatching { serverJson.parseToJsonElement(params) as JsonObject }.getOrNull() ?: return params
+    val account = fields["account"] ?: return params
+    return JsonObject(fields - "account" + ("account_id" to account)).toString()
+}
+
 /** The message a server's error reply carries, or one for its status. */
 internal fun errorMessage(reply: ServerReply): String =
     runCatching { (serverJson.parseToJsonElement(reply.body) as JsonObject)["error"]?.stringOrNull() }
@@ -180,19 +238,22 @@ private fun JsonElement.stringOrNull(): String? = (this as? JsonPrimitive)?.take
  * The core of a server profile: each command goes to the server, which runs
  * it in the user's own core there. Replies come back as the local core's
  * (`{"id":..,"result":..}`), so the app reads them alike; an error the server
- * gives is thrown as the local core's are. [onSignedOut] runs once the
- * device's token stops working.
+ * gives is thrown as the local core's are. [showsReminders] says, as each
+ * event stream opens, whether its `reminder.due` events are shown: the server
+ * keeps those due for an app that does. [onSignedOut] runs once the device's
+ * token stops working.
  */
 class RemoteMeronCore(
     baseUrl: String,
     private val token: String,
     private val transport: ServerTransport,
+    private val showsReminders: () -> Boolean = { false },
     private val onSignedOut: () -> Unit = {},
 ) : MeronCore {
     private val base = normalizeServerUrl(baseUrl)
     private var nextId = 1L
     private val eventStream = RemoteEventStream()
-    private var commands: Set<String>? = null
+    private var info: ServerInfo? = null
 
     override val remote: RemoteMeronCore get() = this
 
@@ -204,11 +265,53 @@ class RemoteMeronCore(
      *  command is tried and fails on its own. */
     override suspend fun offers(command: String): Boolean {
         if (command == MobileCommand.AttachmentRead) return true
-        val known =
-            commands ?: runCatching { ServerApi(base, transport).info().commands.toSet() }
-                .getOrNull()
-                ?.also { commands = it }
-        return known == null || command in known
+        val known = knownCommands()
+        return known == null || serverCommand(command) in known
+    }
+
+    private suspend fun knownCommands(): List<String>? = knownInfo()?.commands
+
+    private suspend fun knownInfo(): ServerInfo? =
+        info ?: try {
+            ServerApi(base, transport).info().also { info = it }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+
+    /** Whether the server keeps chat accounts for its users; null when it
+     *  can't be asked now. */
+    suspend fun offersChat(): Boolean? = knownCommands()?.contains("chat.accounts")
+
+    /** Whether mailboxes are on the server's own mail servers only: there is
+     *  no provider to sign in to and no server to name. Null when it can't be
+     *  asked now. */
+    suspend fun mailServersFixed(): Boolean? = knownInfo()?.let { !it.mailboxesAnywhere }
+
+    /** Whether the server sends mail later for this user: it may be off for
+     *  them alone. When it doesn't say, scheduling is tried. */
+    suspend fun sendsLater(): Boolean {
+        if (!offers(MobileCommand.ScheduledCreate)) return false
+        return checked("send_later") != "false"
+    }
+
+    /** Whether the server fetches this user's feeds as they fall due by
+     *  itself, so that the app needn't. */
+    suspend fun schedulesFeeds(): Boolean = checked("feeds_scheduled") == "true"
+
+    /** What the server's system.check says of [name] for this user; null when
+     *  it doesn't. */
+    private suspend fun checked(name: String): String? {
+        val check =
+            try {
+                serverJson.parseToJsonElement(invoke("system.check", "{}")) as? JsonObject
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+        return ((check?.get("result") as? JsonObject)?.get(name) as? JsonPrimitive)?.content
     }
 
     override suspend fun invoke(
@@ -217,8 +320,9 @@ class RemoteMeronCore(
     ): String {
         val params = payloadJson.ifBlank { "{}" }
         if (command == MobileCommand.AttachmentRead || command == "mail.readAttachment") return readMedia(params)
-        val body = """{"method":${command.jsonString()},"params":$params}"""
-        val reply = transport.post("$base/api/call", body, token)
+        val method = serverCommand(command)
+        val body = """{"method":${method.jsonString()},"params":${serverParams(command, params)}}"""
+        val reply = transport.post("$base/api/call", body, token, slow = command in slowCommands)
         val id = nextId++
         return when (reply.status) {
             200 -> {
@@ -250,11 +354,17 @@ class RemoteMeronCore(
                 .getOrNull()
                 .orEmpty()
         if (key.isBlank()) throw RuntimeException("invalid attachment key")
+        val bytes = media(key)
+        return """{"id":${nextId++},"result":{"data":${Base64.Default.encode(bytes).jsonString()}}}"""
+    }
+
+    /** The bytes of a file of the user's, which the server serves at
+     *  /media/<key>. */
+    suspend fun media(key: String): ByteArray {
         val file = transport.fetch("$base/media/${encodeMediaKey(key)}", token)
-        val id = nextId++
         return when (file.status) {
             200 -> {
-                """{"id":$id,"result":{"data":${Base64.Default.encode(file.bytes).jsonString()}}}"""
+                file.bytes
             }
 
             401 -> {
@@ -268,6 +378,37 @@ class RemoteMeronCore(
         }
     }
 
+    /** Leaves a file with the server, to be sent: the key it goes by there,
+     *  until [releaseFiles] or for a day. */
+    suspend fun stageFile(
+        bytes: ByteArray,
+        name: String,
+        mime: String,
+    ): String {
+        val reply = transport.upload("$base/composer/upload?name=${encodeMediaKey(name)}", bytes, mime, token)
+        return when (reply.status) {
+            200 -> {
+                runCatching { (serverJson.parseToJsonElement(reply.body) as JsonObject)["key"]?.stringOrNull() }
+                    .getOrNull()
+                    ?: throw RuntimeException("The server didn't take the file")
+            }
+
+            401 -> {
+                onSignedOut()
+                throw ServerSignedOutException()
+            }
+
+            else -> {
+                // Why, in plain words.
+                throw ServerException(reply.status, reply.body.trim().ifEmpty { "The server answered HTTP ${reply.status}" })
+            }
+        }
+    }
+
+    suspend fun releaseFiles(keys: List<String>) {
+        invoke("composer.releaseFiles", """{"keys":[${keys.joinToString(",") { it.jsonString() }}]}""")
+    }
+
     override fun events(): CoreEventStream = eventStream
 
     // The server checked the API version when the profile was made.
@@ -276,7 +417,7 @@ class RemoteMeronCore(
     private inner class RemoteEventStream : CoreEventStream {
         override fun subscribe(listener: (CoreEvent) -> Unit): CloseableHandle =
             transport.stream(
-                "$base/api/events",
+                if (showsReminders()) "$base/api/events?reminders=1" else "$base/api/events",
                 token,
                 onData = { line -> runCatching { parseCoreEventEnvelope(line) }.getOrNull()?.let(listener) },
                 onEnd = { error -> if (error is ServerSignedOutException) onSignedOut() },

@@ -5,6 +5,7 @@ mod actions;
 mod backup;
 pub(crate) mod caldav;
 mod calendar;
+pub(crate) mod chat;
 mod compose;
 mod feeds;
 mod folders;
@@ -35,6 +36,9 @@ pub(crate) async fn dispatch(
         return crate::sidecar::local::dispatch(engine, req, out).await;
     }
     let host = CommandHost::new(engine, out);
+    if req.method == "scheduled.create" && crate::sidecar::worker::enabled() {
+        scheduled::check_room(engine, p)?;
+    }
     if meron_core::commands::handles(&req.method) {
         return meron_core::commands::dispatch(engine, &host, &req.method, p).await;
     }
@@ -43,9 +47,38 @@ pub(crate) async fn dispatch(
         "mcp.prepareDelete" => meron_core::mcp_mail::prepare_delete(engine, p.clone()).await,
         "mcp.delete" => meron_core::mcp_mail::delete(engine, p.clone()).await,
         "mcp.organize" => meron_core::mcp_mail::organize(engine, p.clone()).await,
+        "mcp.compose" => meron_core::mcp_mail::compose(engine, p),
+        "mcp.signatures" => meron_core::mcp_mail::signatures(engine, p),
         "ping" => Ok(ping_response()),
         "worker.accessToken" if crate::sidecar::worker::enabled() => {
             crate::sidecar::worker::access_token(engine, p).await
+        }
+        // The due reminders, claimed, and when the next is (null: none in a
+        // month): the server shows them, a worker coming and going.
+        "worker.reminders" if crate::sidecar::worker::enabled() => {
+            crate::sidecar::db::run(&engine.db, "worker.reminders", move |db| {
+                let (due, next) =
+                    meron_core::reminders::take_due(db, meron_core::store::now_unix())?;
+                Ok(serde_json::json!({ "due": due, "next": next }))
+            })
+            .await
+        }
+        // Which of the reminders named still stand, to show them again.
+        "worker.remindersStill" if crate::sidecar::worker::enabled() => {
+            let keys: Vec<String> = serde_json::from_value(p["keys"].clone())?;
+            crate::sidecar::db::run(&engine.db, "worker.remindersStill", move |db| {
+                let still =
+                    meron_core::reminders::still_due(db, &keys, meron_core::store::now_unix())?;
+                Ok(serde_json::json!({ "keys": still }))
+            })
+            .await
+        }
+        "worker.outboxNext" if crate::sidecar::worker::enabled() => scheduled::next(engine),
+        "worker.outboxRun" if crate::sidecar::worker::enabled() => {
+            scheduled::run_once(engine, out).await
+        }
+        "worker.feedsRun" if crate::sidecar::worker::enabled() => {
+            crate::sidecar::spawn::run_due_feeds(engine, out).await
         }
         "eml.read" => {
             let path = crate::sidecar::params::req_str(p, "path")?;
@@ -170,8 +203,10 @@ pub(crate) async fn dispatch(
             accounts::dispatch(engine, req, out).await
         }
 
-        "account.addRss" | "rss.exportOpml" | "rss.importOpml" | "rss.thread" | "rss.markRead"
-        | "rss.markAllRead" | "rss.markStarred" => feeds::dispatch(engine, req, out).await,
+        "account.addRss" | "account.addRSS" | "rss.exportOpml" | "rss.importOpml"
+        | "rss.thread" | "rss.markRead" | "rss.markAllRead" | "rss.markStarred" => {
+            feeds::dispatch(engine, req, out).await
+        }
 
         "calendar.previewImport" | "calendar.importIcs" | "calendar.exportIcs" => {
             calendar::dispatch(engine, req, out).await
@@ -274,6 +309,19 @@ impl meron_core::commands::CommandHost for CommandHost {
     }
     fn sent(&self, account: String, raw: Vec<u8>) {
         compose::finish_sent(&self.engine, &self.out, account, raw);
+    }
+    fn sent_and_filed(
+        &self,
+        account: String,
+        raw: Vec<u8>,
+    ) -> futures::future::BoxFuture<'static, ()> {
+        let (done, filed) = tokio::sync::oneshot::channel();
+        compose::finish_sent_then(&self.engine, &self.out, account, raw, |_| async {
+            let _ = done.send(());
+        });
+        Box::pin(async {
+            let _ = filed.await;
+        })
     }
     fn outbox_changed(&self) {
         let out = self.out.clone();

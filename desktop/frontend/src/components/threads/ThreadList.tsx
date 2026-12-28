@@ -1,6 +1,13 @@
-import { useEffect, useRef, useState } from 'react'
+import { mixChats } from '../../lib/chatSources'
+import { chatOnScreen, openChatBeside } from '../../states/chatTabs'
+import { chatKey, chats$, serviceOf, showArchivedChats, titleOf } from '../../states/chats'
+import { viewChatsOf } from '../../states/customViews'
+import { ChatRow } from '../chats/ChatsList'
+import { serviceName, useChatLabels } from '../chats/labels'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { CSSProperties, DragEvent, PointerEventHandler } from 'react'
 import { Plus, SquarePen, MoreHorizontal, Loader2 } from 'lucide-react'
+import { ChatsButton } from '../chats/ChatsButton'
 import { ScheduledMailButton } from '../scheduled/ScheduledMail'
 import { useValue } from '@legendapp/state/react'
 import { useTranslation } from '../../lib/i18n'
@@ -66,7 +73,7 @@ import { LOAD_MORE_THRESHOLD, useFillScroller } from '../../lib/useFillScroller'
 import { FolderSwitcher } from '../menu/FolderSwitcher'
 import { ThreadActionsMenu } from './ThreadActionsMenu'
 import { ThreadContextMenu, useThreadContextMenu } from './ThreadContextMenu'
-import { ThreadListItem } from './ThreadListItem'
+import { ThreadListRow, type ThreadRowActions } from './ThreadListRow'
 import { ThreadSearchInput } from './ThreadSearchInput'
 import { BulkActionBar, type BulkActionBarHandle } from './BulkActionBar'
 
@@ -115,9 +122,10 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
   // true from the first paint of a navigation, which is a frame or more before
   // the effect that starts the load.
   const threadsLoadedKey = useValue(mail$.threadsLoadedKey)
-  const coreMigrating = useValue(connectivity$.migrating)
+  // Nothing can be read while the core upgrades its store or is started again.
+  const coreBusy = useValue(() => connectivity$.migrating.get() || connectivity$.coreDown.get())
   const threadsLoading =
-    coreMigrating ||
+    coreBusy ||
     threadsLoadedKey !==
       threadListViewKey(selectedAccount, selectedFolder, query, listFilterKey(filterMode, attachmentsOnly), searchScope)
   const threadMenu = useThreadContextMenu(accounts)
@@ -201,6 +209,8 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
   // toggle narrows the same cursor-paged listing, so it does not stop paging.
   // A saved search view is a search, typed into or not.
   const savedSearch = useValue(() => isSavedSearchAccount(ui$.selectedAccount.get()))
+  const viewChats = useValue(() => viewChatsOf(ui$.selectedAccount.get()))
+  const openChatKey = useValue(chatOnScreen)
   const canLoadMore = !!threadsCursor && (!!query.trim() || savedSearch || filterMode === 'all')
   const scrollerRef = useRef<HTMLDivElement | null>(null)
   useFillScroller(scrollerRef, {
@@ -252,6 +262,22 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
           : inLocalFolders
             ? t('settings.sections.noLocalFolders')
             : t('empty.pullLatestMessages')
+  const chatLabel = useChatLabels()
+  const words = query.trim().toLowerCase()
+  const shownChats = viewChats.filter(
+    (chat) =>
+      !attachmentsOnly &&
+      (filterMode === 'all' ||
+        // The open one stays, though it is read by now.
+        (filterMode === 'unread' && (chat.unread > 0 || chat.invited || chatKey(chat) === openChatKey))) &&
+      titleOf(chatLabel, chat).toLowerCase().includes(words),
+  )
+  const rows = mixChats(filteredThreads, shownChats, canLoadMore)
+  // The list may have been left at the archived ones.
+  const archivedChats = useValue(chats$.archived)
+  useEffect(() => {
+    if (archivedChats && isViewAccount(selectedAccount)) showArchivedChats(false)
+  }, [archivedChats, selectedAccount])
   const loadMoreButton = (
     <button
       className="mx-3 my-3 flex h-9 shrink-0 items-center justify-center rounded-lg border border-border text-xs font-semibold text-secondary hover:bg-hover disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer transition-colors"
@@ -331,6 +357,79 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
     )
     event.dataTransfer.setData('text/plain', thread.subject || thread.from_name || t('feeds.fallbackName'))
   }
+
+  const rowHandlers: ThreadRowActions = {
+    startDrag: (thread, event) => startFeedDrag(event, thread),
+    select: (thread, event) => {
+      if (!bulkInThisList && (event.metaKey || event.ctrlKey)) {
+        openInNewTab(thread)
+        return
+      }
+      if (desktopBulk && event.shiftKey) {
+        selectRangeTo(bulkItemFor(thread))
+        return
+      }
+      if (bulkInThisList) {
+        toggleBulkSelection(bulkItemFor(thread))
+        return
+      }
+      clearBulkSelection()
+      if (isDraftFolder(thread.folder_id, thread.account_id)) {
+        ui$.selectedThread.set(thread.thread_id)
+        ui$.mobilePane.set('conversation')
+        void openDraftConversationOrCompose(thread)
+        return
+      }
+      if (isStarredView) {
+        // RSS rows carry their full body: open the item directly in
+        // a reader tab. Mail rows are ordinary threads.
+        const account = accounts.find((acc) => acc.id === thread.account_id)
+        if (isRssAccount(account, thread.account_id)) {
+          openMessageTab(thread)
+          ui$.mobilePane.set('conversation')
+          return
+        }
+      }
+      showPickedThread(thread.thread_id)
+    },
+    keep: (thread) => {
+      // A draft's first click already resumed it in the composer.
+      if (bulkInThisList || isDraftFolder(thread.folder_id, thread.account_id)) return
+      const account = accounts.find((acc) => acc.id === thread.account_id)
+      // A starred feed item's first click opened its reader tab.
+      if (isStarredView && isRssAccount(account, thread.account_id)) return
+      keepThread(thread)
+    },
+    openMenu: (thread, event) => {
+      if (bulkInThisList) {
+        event.preventDefault()
+        event.stopPropagation()
+        // Right-click acts on the selection; an unselected row joins it
+        // rather than replacing rows the user picked one by one.
+        const bulkItem = bulkItemFor(thread)
+        if (!bulkItems.some((item) => item.key === bulkItem.key)) toggleBulkSelection(bulkItem)
+        bulkBarRef.current?.openMenuAt(event.clientX, event.clientY)
+        return
+      }
+      threadMenu.open(event, thread)
+    },
+    delete: (thread) => {
+      void deleteThread(thread.thread_id)
+    },
+  }
+  // The rows keep one set of actions, which run the handlers drawn last.
+  const latestHandlers = useRef(rowHandlers)
+  useLayoutEffect(() => {
+    latestHandlers.current = rowHandlers
+  })
+  const [rowActions] = useState<ThreadRowActions>(() => ({
+    startDrag: (...args) => latestHandlers.current.startDrag(...args),
+    select: (...args) => latestHandlers.current.select(...args),
+    keep: (...args) => latestHandlers.current.keep(...args),
+    openMenu: (...args) => latestHandlers.current.openMenu(...args),
+    delete: (...args) => latestHandlers.current.delete(...args),
+  }))
+  const today = new Date().toDateString()
 
   return (
     <section
@@ -413,6 +512,7 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
                   />
                 )}
                 {/* Compose remains in the header when the side navigation is hidden. */}
+                <ChatsButton className="min-[769px]:hidden" />
                 <ScheduledMailButton className="min-[769px]:hidden" />
                 {hasSendableAccount && !isStarredView && !isRSSAccount && (
                   <IconButton
@@ -540,9 +640,9 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
           }
         }}
       >
-        {accounts.length === 0 && !coreMigrating ? (
+        {accounts.length === 0 && !coreBusy ? (
           <EmptyState title={t('empty.welcomeTitle')} text={t('empty.mailSetupText')} />
-        ) : filteredThreads.length === 0 ? (
+        ) : rows.length === 0 ? (
           // An empty list mid-load is "not here yet", not "nothing here": telling
           // the user their folder is empty and then filling it a moment later is
           // the wrong answer twice. Spin until the load lands, same as the
@@ -565,15 +665,28 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
           )
         ) : (
           <>
-            {filteredThreads.map((thread) => {
+            {rows.map((row) => {
+              if (!('thread_id' in row))
+                return (
+                  <div key={chatKey(row)} className="border-b border-border/40">
+                    <ChatRow
+                      chat={row}
+                      active={chatKey(row) === openChatKey}
+                      service={serviceName(serviceOf(row.account_id))}
+                      onOpen={openChatBeside}
+                    />
+                  </div>
+                )
+              const thread = row
               const bulkItem = bulkItemFor(thread)
               const inDrafts = thread.folder_role === 'drafts' || bulkItem.draft
               const permanent = thread.folder_role === 'trash' || deletesForever(thread.account_id, thread.folder_id)
               return (
-                <ThreadListItem
+                <ThreadListRow
                   key={thread.id}
                   thread={thread}
-                  className="border-b border-border/40"
+                  actions={rowActions}
+                  selectedRef={selectedItemRef}
                   active={thread.thread_id === selectedThread}
                   badgeAccount={
                     isStarredView || isMergedAccount(selectedAccount)
@@ -589,76 +702,20 @@ export function ThreadList({ width, onResizeStart }: ThreadListProps = {}) {
                     accounts,
                     t,
                   )}
-                  contextMenuOpen={threadMenu.isOpen(thread)}
-                  rootRef={thread.thread_id === selectedThread ? selectedItemRef : undefined}
+                  menuOpen={threadMenu.isOpen(thread)}
                   draggable={feedRowsDraggable && !thread.all_feeds}
-                  onDragStart={(event) => startFeedDrag(event, thread)}
                   bulkSelectable={desktopBulk && bulkInThisList}
                   bulkSelected={!!bulkSelection[bulkItem.key]}
-                  deleteAction={
+                  deleteLabel={
                     bulkItem.kind === 'mail'
-                      ? {
-                          label: inDrafts
-                            ? t('threads.actions.discardDraft')
-                            : permanent
-                              ? t('threads.actions.deleteForever')
-                              : t('threads.actions.moveToTrash'),
-                          run: () => void deleteThread(thread.thread_id),
-                        }
+                      ? inDrafts
+                        ? t('threads.actions.discardDraft')
+                        : permanent
+                          ? t('threads.actions.deleteForever')
+                          : t('threads.actions.moveToTrash')
                       : undefined
                   }
-                  onSelect={(event) => {
-                    if (!bulkInThisList && (event.metaKey || event.ctrlKey)) {
-                      openInNewTab(thread)
-                      return
-                    }
-                    if (desktopBulk && event.shiftKey) {
-                      selectRangeTo(bulkItem)
-                      return
-                    }
-                    if (bulkInThisList) {
-                      toggleBulkSelection(bulkItem)
-                      return
-                    }
-                    clearBulkSelection()
-                    if (isDraftFolder(thread.folder_id, thread.account_id)) {
-                      ui$.selectedThread.set(thread.thread_id)
-                      ui$.mobilePane.set('conversation')
-                      void openDraftConversationOrCompose(thread)
-                      return
-                    }
-                    if (isStarredView) {
-                      // RSS rows carry their full body: open the item directly in
-                      // a reader tab. Mail rows are ordinary threads.
-                      const account = accounts.find((acc) => acc.id === thread.account_id)
-                      if (isRssAccount(account, thread.account_id)) {
-                        openMessageTab(thread)
-                        ui$.mobilePane.set('conversation')
-                        return
-                      }
-                    }
-                    showPickedThread(thread.thread_id)
-                  }}
-                  onKeep={() => {
-                    // A draft's first click already resumed it in the composer.
-                    if (bulkInThisList || isDraftFolder(thread.folder_id, thread.account_id)) return
-                    const account = accounts.find((acc) => acc.id === thread.account_id)
-                    // A starred feed item's first click opened its reader tab.
-                    if (isStarredView && isRssAccount(account, thread.account_id)) return
-                    keepThread(thread)
-                  }}
-                  onContextMenu={(event) => {
-                    if (bulkInThisList) {
-                      event.preventDefault()
-                      event.stopPropagation()
-                      // Right-click acts on the selection; an unselected row joins it
-                      // rather than replacing rows the user picked one by one.
-                      if (!bulkItems.some((item) => item.key === bulkItem.key)) toggleBulkSelection(bulkItem)
-                      bulkBarRef.current?.openMenuAt(event.clientX, event.clientY)
-                      return
-                    }
-                    threadMenu.open(event, thread)
-                  }}
+                  today={today}
                 />
               )
             })}

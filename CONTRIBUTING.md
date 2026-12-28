@@ -6,6 +6,7 @@
 - [Rust](https://www.rust-lang.org) (with `cargo`)
 - [Bun](https://bun.sh) 1.4.4+ for desktop frontend formatting and its pre-commit hook
 - The [Wails v3 CLI](https://wails.io): `go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0`
+- `protoc`, the [Protocol Buffers](https://protobuf.dev/installation/) compiler, on your `PATH`
 - SQLite, and on Linux: GTK 4 + WebKitGTK 6.0
 
 Desktop builds use `desktop/Taskfile.yml` and `scripts/build-desktop.ts`.
@@ -39,6 +40,13 @@ enters [`desktop/`](desktop/) for you:
 
 ```sh
 bun run dev           # wails3 dev
+```
+
+Try the app by hand on a local mail server with sample conversations (in
+Docker; it prints the account to add in the app):
+
+```sh
+bun run dev:mail start    # also stop, reseed and clean
 ```
 
 ### Keychain prompts on macOS

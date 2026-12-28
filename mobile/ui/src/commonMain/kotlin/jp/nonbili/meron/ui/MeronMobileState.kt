@@ -15,8 +15,8 @@ import jp.nonbili.meron.shared.MeronCore
 import jp.nonbili.meron.shared.MessageAttachment
 import jp.nonbili.meron.shared.MessageBody
 import jp.nonbili.meron.shared.ProxySpec
+import jp.nonbili.meron.shared.QuickReplySignature
 import jp.nonbili.meron.shared.QuietRange
-import jp.nonbili.meron.shared.SignatureMark
 import jp.nonbili.meron.shared.SignatureTracking
 import jp.nonbili.meron.shared.StarredItemSummary
 import jp.nonbili.meron.shared.StorageUsage
@@ -25,10 +25,12 @@ import jp.nonbili.meron.shared.TaskSummary
 import jp.nonbili.meron.shared.ThreadSummary
 import jp.nonbili.meron.shared.coercePollIntervalMinutes
 import jp.nonbili.meron.shared.defaultOAuthRedirectUri
+import jp.nonbili.meron.shared.protocol.DraftForwards
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
@@ -53,6 +55,8 @@ internal data class ComposeDraftOwner(
     val threadId: String = "",
 )
 
+private val topScreens = setOf(Screen.Mail, Screen.Kanban, Screen.Tasks, Screen.Calendar, Screen.Contacts, Screen.Chats)
+
 @OptIn(ExperimentalUuidApi::class)
 internal class MeronMobileState(
     val scope: CoroutineScope,
@@ -73,6 +77,27 @@ internal class MeronMobileState(
 
     val snackbarHost = SnackbarHostState()
     val deviceSync = DeviceSyncState(core)
+
+    /** Null where there is no microphone. */
+    val voiceNotes =
+        services.voiceRecorder?.let { recorder ->
+            VoiceNotes(recorder) { problem ->
+                status =
+                    trs(
+                        when (problem) {
+                            VoiceNoteProblem.Refused -> "composer.voiceNote.denied"
+                            VoiceNoteProblem.Failed -> "composer.voiceNote.failed"
+                        },
+                    )
+            }
+        }
+    val chats = ChatsState(core, scope, text = { key, args -> trs(key, args) }, say = { scope.launch { snackbarHost.showSnackbar(it) } }, sounds = services.soundPlayer?.let { SoundPlayback(it, scope) { voiceNotes?.recording == true } })
+
+    /** The service picked to sign in to for chats, or empty. */
+    var chatSignInService by mutableStateOf("")
+
+    /** Whether that is for an account already here, so not to be picked anew. */
+    var chatSigningInAgain by mutableStateOf(false)
     var syncedSettingsRevision by mutableStateOf(0)
 
     /** A server's settings reload waits for its turn: news of more writes
@@ -113,6 +138,7 @@ internal class MeronMobileState(
     var imapSecurity by mutableStateOf(MailSecurity.TLS)
     var imapSecurityTouched by mutableStateOf(false)
     var smtpHost by mutableStateOf("")
+    var usernameTouched = false
     var smtpHostTouched by mutableStateOf(false)
     var smtpPort by mutableStateOf("465")
     var smtpPortTouched by mutableStateOf(false)
@@ -197,6 +223,10 @@ internal class MeronMobileState(
     // stays within one column.
     var kanbanSelectionColumnKey by mutableStateOf<String?>(null)
     var selectedMailMoveThreads by mutableStateOf(emptyList<ThreadSummary>())
+
+    // Counts mail list swipes, so a Move's folder load opens the picker only if
+    // nothing was swiped since.
+    var swipeMoveRequest = 0
     var selectedTagThread by mutableStateOf<ThreadSummary?>(null)
     var showTagsDialog by mutableStateOf(false)
 
@@ -251,6 +281,10 @@ internal class MeronMobileState(
     // the session; other conversations follow their account's setting.
     var conversationHtmlOverrides by mutableStateOf(emptyMap<String, Boolean>())
     var previousTopScreen by mutableStateOf(Screen.Mail)
+
+    /** The board or smart folder the open chat was opened from, which leaving it
+     *  goes back to; null for the list of chats. */
+    var chatOpenedFrom by mutableStateOf<Screen?>(null)
     var composeReturnScreen by mutableStateOf(Screen.Mail)
 
     // Custom views, in the core `settings` row desktop shares. Read with the
@@ -336,8 +370,16 @@ internal class MeronMobileState(
     /** The composer answers an encrypted message: switching encryption off asks
      *  first and leaves its quote out. */
     var composeReplyEncrypted by mutableStateOf(false)
+    var incompleteRecipientQuestion by mutableStateOf<Pair<String, CompletableDeferred<Boolean>>?>(null)
     var cryptoKeyChangeQuestion by mutableStateOf<Pair<String, CompletableDeferred<Boolean>>?>(null)
     var composeReferences by mutableStateOf("")
+
+    /** The message the composer forwards, marked as forwarded once this is sent. */
+    var composeForwards by mutableStateOf<DraftForwards?>(null)
+
+    /** The account a recovered mail was written from, gone since: it is saved
+     *  on no server until the user chooses another. */
+    var composeLostAccountId = ""
 
     // The quoted original of a forward or a quoted reply, as HTML, plus the
     // inline images it references. The composer itself edits plain text; these
@@ -367,6 +409,9 @@ internal class MeronMobileState(
     // Moves focus into the reply bar, with the caret where it says ("Quote in reply").
     var quickReplyFocusRequest by mutableStateOf(QuickReplyFocusRequest(0, 0))
     var quickReplyAttachments by mutableStateOf(emptyList<DraftAttachment>())
+
+    /** While the bar's reply moves to the full editor, which saves it from then on. */
+    var quickReplyHandingOver = false
     var quickReplyFailure by mutableStateOf("")
     var quickReplyDraftId by mutableStateOf("")
     var quickReplyDraftSaved by mutableStateOf(false)
@@ -382,16 +427,26 @@ internal class MeronMobileState(
     // leaks into the next conversation.
     var quickReplyFrom by mutableStateOf("")
 
-    // The signature this app seeded into the reply bar, or null when there is
-    // none to account for — the account sends none, or the body was hydrated
-    // from a saved draft that already carries its own.
-    //
-    // Unlike [composeSignature] this needs no third "inserted nothing, but
-    // managed" state: a quick reply cannot change sending account, since its
-    // From row only offers aliases of the one account and those share a
-    // signature. With nothing to swap, the only question ever asked of this is
-    // which part of the box is the user's.
-    var quickReplySignature by mutableStateOf<SignatureMark?>(null)
+    // Where the reply bar's signature stands. The box holds only what the user
+    // writes: the signature is added on save and send (quickReplyOutgoingText).
+    // Which one needs no tracking, unlike [composeSignature]: the bar's From row
+    // only offers aliases of the one account, and those share a signature.
+    var quickReplySignature by mutableStateOf(QuickReplySignature.On)
+
+    // The quote the draft loaded into the bar ended in, which the signature goes
+    // above while the box still ends in it.
+    var quickReplyQuote = ""
+
+    // The message the user chose to answer (swiped, or its menu's Reply), quoted
+    // whatever the setting says. Null answers the conversation: see quickReplyAnswered.
+    var quickReplyTarget by mutableStateOf<MessageBody?>(null)
+
+    // The box as the draft's text was put in it, to tell what has been written since.
+    var quickReplyLoadedText = ""
+
+    // The attachments of the draft in the bar, while they are being read back;
+    // it gives null when they can't be.
+    var quickReplyAttachmentsLoad by mutableStateOf<Deferred<List<DraftAttachment>?>?>(null)
 
     // Same double-send/autosave-race gate as composeSendInFlight, for the
     // inline reply bar.
@@ -500,6 +555,9 @@ internal class MeronMobileState(
     var taskLists by mutableStateOf(emptyList<TaskListSummary>())
     var pendingTaskThread by mutableStateOf<ThreadSummary?>(null)
 
+    /** The open task [pendingTaskThread] already has, to move or make due. */
+    internal var pendingTask by mutableStateOf<TaskSummary?>(null)
+
     /** A thread is being filed in Tasks; a second tap meanwhile is dropped. */
     internal var filingMailToTasks = false
 
@@ -538,7 +596,12 @@ internal class MeronMobileState(
     var pullToClose by mutableStateOf(loadAppBoolean(prefs, PULL_TO_CLOSE_PREF, true))
     var quoteReplies by mutableStateOf(loadAppBoolean(prefs, QUOTE_REPLIES_PREF, false))
     var suggestContactsFrom by mutableStateOf(prefs.getString(SUGGEST_CONTACTS_FROM_PREF, "everyone"))
+    var suggestDeviceContacts by mutableStateOf(loadAppBoolean(prefs, SUGGEST_DEVICE_CONTACTS_PREF, false))
+
+    /** The user just refused access to them, which only the system settings may undo. */
+    var deviceContactsRefused by mutableStateOf(false)
     var liveMailPushEnabled by mutableStateOf(loadAppBoolean(prefs, LIVE_MAIL_PUSH_PREF, false))
+    var chatPushAsked by mutableStateOf(loadAppBoolean(prefs, CHAT_PUSH_ASKED_PREF, false))
     var backgroundSyncEnabled by mutableStateOf(loadAppBoolean(prefs, BACKGROUND_SYNC_ENABLED_PREF, true))
     var notificationActions by mutableStateOf(loadNotificationActions(prefs))
     var pollIntervalMinutes by mutableStateOf(
@@ -546,10 +609,12 @@ internal class MeronMobileState(
     )
     var sendShortcutMode by mutableStateOf(loadSendShortcutMode(prefs))
     var markAsReadAfter by mutableStateOf(loadMarkAsReadAfter(prefs))
+    var mailTranslationEngine by mutableStateOf(loadMailTranslationEngine(prefs))
     var conversationLayout by mutableStateOf(loadConversationLayout(prefs))
     var conversationFooter by mutableStateOf(loadConversationFooter(prefs))
     var swipeStartToEndAction by mutableStateOf(loadSwipeAction(prefs, SWIPE_START_TO_END_PREF))
     var swipeEndToStartAction by mutableStateOf(loadSwipeAction(prefs, SWIPE_END_TO_START_PREF))
+    var swipeMessageToReply by mutableStateOf(loadAppBoolean(prefs, SWIPE_MESSAGE_TO_REPLY_PREF, false))
     var conversationToolbar by mutableStateOf(loadConversationToolbar(prefs))
     var appFontScale by mutableStateOf(loadAppFontScale(prefs))
     var messageFontScale by mutableStateOf(loadMessageFontScale(prefs))
@@ -568,6 +633,16 @@ internal class MeronMobileState(
         set(value) {
             messagesState = readLedger.overlay(value, { it.id }, { it.unread }) { message, unread -> message.copy(unread = unread) }
         }
+
+    /** The user's reactions made here, by message id: shown at once, and until
+     *  a reload brings their Sent copy. See [reactToMessage]. */
+    var ownReactions by mutableStateOf(emptyMap<String, List<String>>())
+
+    /** The message every emoji is offered for (see [MailEmojiPicker]). */
+    var emojiPickerMessage by mutableStateOf<MessageBody?>(null)
+
+    /** The emoji last picked there, latest first. */
+    var recentReactions by mutableStateOf(loadRecentReactions(prefs))
     var messageCursor by mutableStateOf("")
     var loadingMoreMessages by mutableStateOf(false)
     var attachments by mutableStateOf(emptyList<DraftAttachment>())
@@ -585,7 +660,7 @@ internal class MeronMobileState(
         get() = screenState
         set(value) {
             screenState = value
-            if (value == Screen.Mail || value == Screen.Kanban || value == Screen.Tasks || value == Screen.Calendar || value == Screen.Contacts) {
+            if (value in topScreens) {
                 saveLastTopScreen(prefs, value)
             }
         }
@@ -605,7 +680,7 @@ internal class MeronMobileState(
     // that one rather than whatever the composer holds by then.
     var pendingComposeSend: PendingComposeSend? = null
     var pendingQuickReplySend: PendingQuickReplySend? = null
-    var addSection by mutableStateOf(0)
+    var addSection by mutableStateOf(AddAccountSection.Mail)
     var notificationPermissionGranted by mutableStateOf(mobileHost.notificationsEnabled())
     var notificationBannerDismissed by mutableStateOf(loadAppBoolean(prefs, NOTIFICATION_BANNER_DISMISSED_PREF, false))
     var accountsLoading by mutableStateOf(false)
@@ -614,6 +689,9 @@ internal class MeronMobileState(
     var accountSettingsTargetId by mutableStateOf<String?>(null)
     var accountSettingsProxyTargetId by mutableStateOf<String?>(null)
     var settingsGeneralTarget by mutableStateOf(false)
+
+    /** Whether the settings are to open at the chat accounts. */
+    var chatAccountsSettingsTarget by mutableStateOf(false)
     var showAddFeedDialog by mutableStateOf(false)
     var addFeedUrl by mutableStateOf("")
     var addFeedError by mutableStateOf("")
@@ -622,6 +700,15 @@ internal class MeronMobileState(
     var showAboutDialog by mutableStateOf(false)
     var showScheduledMail by mutableStateOf(false)
     var scheduledMailRevision by mutableStateOf(0)
+
+    // Whether the open profile's core keeps mail to send later.
+    var sendLaterOffered by mutableStateOf(false)
+
+    // Whether the open profile's server keeps chats.
+    var serverChatsOffered by mutableStateOf(false)
+
+    // Whether mailboxes are on that server's own mail servers only.
+    var mailServersFixed by mutableStateOf(false)
 
     // The queue, read again on each scheduled.changed: the drawer shows its row
     // only while this holds something, and the Scheduled screen lists it.
@@ -724,6 +811,25 @@ internal class MeronMobileState(
     // message attached, so "did the user write anything" is measured against this
     // rather than against empty fields.
     var composeSeed by mutableStateOf(ComposeSeed())
+
+    val unsentMail = UnsentMailStore()
+
+    // The key the open composer is kept under, once it has been.
+    var composeUnsentKey = ""
+
+    // What the server was last given of the composer and of the reply bar.
+    var composeSavedMail: UnsentMail? = null
+
+    // A mail put back without its files: not saved as a draft until the user
+    // edits it or leaves.
+    var composeIncompleteMail: UnsentMail? = null
+    var quickReplySavedMail: UnsentMail? = null
+
+    /** The files the draft in the bar came with. */
+    var quickReplyLoadedAttachments: List<DraftAttachment> = emptyList()
+
+    /** The bar's reply is kept on the device, or was: emptying the bar drops it. */
+    var quickReplyUnsentKept = false
 
     // Whether the app-wide signature row has been read back from the core.
     // A compose opened before it lands (a cold-start `mailto:` link) would

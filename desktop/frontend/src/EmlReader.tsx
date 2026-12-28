@@ -2,8 +2,8 @@ import { useEffect, useState } from 'react'
 import { Download, FolderOpen } from 'lucide-react'
 import { invoke } from './lib/bridge'
 import { openEmlFile } from './lib/eml'
-import i18n, { resolveI18nLanguageFromWebLocale, useTranslation } from './lib/i18n'
-import { hydrateSettings, SETTINGS_DB_KEYS, settings$, watchSystemAppearance } from './states/settings'
+import i18n, { useTranslation } from './lib/i18n'
+import { appLanguage, hydrateSettings, SETTINGS_DB_KEYS, settings$, watchSystemAppearance } from './states/settings'
 import { HtmlMessageView } from './components/chat/HtmlMessageView'
 import { ReaderCorrespondents } from './components/chat/ReaderCorrespondents'
 import { ReaderViewMode } from './components/chat/ReaderViewMode'
@@ -17,6 +17,7 @@ import {
   isMac,
   isTyping,
   matchShortcut,
+  setWindowShortcuts,
   shortcutForChord,
   type Chord,
 } from './lib/shortcuts'
@@ -41,12 +42,12 @@ export function EmlReader({ session }: { session: string }) {
   const [error, setError] = useState('')
   const [mode, setMode] = useState<'html' | 'plain'>('html')
   const [remote, setRemote] = useState(false)
-  const language = useValue(settings$.language)
+  const language = useValue(appLanguage)
   useValue(settings$.shortcutOverrides)
   const openShortcut = formatShortcut('eml.open').join(isMac ? '' : '+')
 
   useEffect(() => {
-    void i18n.changeLanguage(language || resolveI18nLanguageFromWebLocale(navigator.language) || 'en')
+    void i18n.changeLanguage(language)
   }, [language])
 
   useEffect(() => {
@@ -97,6 +98,7 @@ export function EmlReader({ session }: { session: string }) {
         void invoke('eml.close', { session }).catch(console.error)
       }
     }
+    setWindowShortcuts(['eml.open'], ['tab.close'])
     window.addEventListener('meron.frameKeyDown', frameKeydown)
     window.addEventListener('keydown', keydown)
     return () => {

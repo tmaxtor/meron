@@ -52,12 +52,18 @@ type App struct {
 	closeToTray atomic.Bool
 	// ctxSet is set once Startup has set ctx, for code that can run before it
 	// (an early notification click) to read ctx without a race.
-	ctxSet            atomic.Bool
-	quitting          atomic.Bool
-	closing           atomic.Bool
-	windowHidden      atomic.Bool
-	windowReadyOnce   sync.Once
-	startInBackground bool
+	ctxSet   atomic.Bool
+	quitting atomic.Bool
+	closing  atomic.Bool
+	// mustQuit is set once the app has to go, whatever is left unsent.
+	mustQuit    atomic.Bool
+	quitHold    quitHold
+	coreRestart coreRestart
+	// The core keeps the passwords in a file (key_file.go).
+	passwordsInKeyFile atomic.Bool
+	windowHidden       atomic.Bool
+	windowReadyOnce    sync.Once
+	startInBackground  bool
 
 	windowMu        sync.Mutex
 	window          windowState
@@ -108,6 +114,10 @@ type App struct {
 	notificationClickMu       sync.Mutex
 	notificationClickListened bool
 	pendingNotificationClicks []map[string]string
+
+	// What to do to the chats' notifications, in order.
+	chatNotificationsOnce sync.Once
+	chatNotifications     chan<- func(*chatNotifications)
 
 	updaterOnce        sync.Once
 	updater            *updater
@@ -190,6 +200,7 @@ func (a *App) Startup(ctx context.Context) {
 	a.logf("startup: core path=%s", coreBinaryPath())
 	a.sidecar = NewSidecar(coreBinaryPath(), a.coreLogWriter())
 	a.sidecar.onEvent = a.handleSidecarEvent
+	a.sidecar.onExit = a.coreRestart.exited(a)
 	if err := a.sidecar.Start(ctx); err != nil {
 		a.setCoreError(fmt.Sprintf("core failed to start: %v (path: %s)", err, coreBinaryPath()))
 		a.logf("core failed to start: %v", err)
@@ -285,6 +296,7 @@ func (a *App) Shutdown(ctx context.Context) {
 	// The core first: calls still waiting for it then fail at once instead
 	// of holding up whatever below waits on them (the core may never have
 	// started, waiting for another Meron app or for a choice).
+	a.coreRestart.stop()
 	if a.sidecar != nil {
 		a.sidecar.Close()
 	}
@@ -327,6 +339,32 @@ var coreCommands = map[string]func(a *App, payload map[string]any) (any, error){
 		return nil, a.engineUnavailable()
 	},
 	"mail.markStarred": answer(map[string]any{"ok": true}),
+	"chat.accounts":    answer(map[string]any{"services": []any{}, "accounts": []any{}}),
+	// The rest of chat is the core's.
+	"chat.signIn":           waitsForCore,
+	"chat.signOut":          waitsForCore,
+	"chat.list":             waitsForCore,
+	"chat.messages":         waitsForCore,
+	"chat.fetch":            waitsForCore,
+	"chat.search":           waitsForCore,
+	"chat.download":         waitsForCore,
+	"chat.edit":             waitsForCore,
+	"chat.delete":           waitsForCore,
+	"chat.react":            waitsForCore,
+	"chat.markRead":         waitsForCore,
+	"chat.resend":           waitsForCore,
+	"chat.discard":          waitsForCore,
+	"chat.join":             waitsForCore,
+	"chat.writeTo":          waitsForCore,
+	"chat.answerInvitation": waitsForCore,
+	"chat.members":          waitsForCore,
+	"chat.forward":          waitsForCore,
+	"chat.saveDraft":        waitsForCore,
+	"chat.typing":           waitsForCore,
+	"chat.set":              waitsForCore,
+	"chat.setAccount":       waitsForCore,
+	"chat.leave":            waitsForCore,
+	"chat.verify":           waitsForCore,
 	// The outbox is the core's: nothing to show or change without it.
 	"scheduled.list":       waitsForCore,
 	"scheduled.read":       waitsForCore,
@@ -373,6 +411,8 @@ var coreCommands = map[string]func(a *App, payload map[string]any) (any, error){
 	"invite.addToCalendar":      waitsForCore,
 	"invite.removeFromCalendar": waitsForCore,
 	"invite.respond":            waitsForCore,
+	// Nothing is mailed without the core.
+	"mail.react": waitsForCore,
 	// So are an account's settings, and the accounts' order.
 	"account.setImages":           waitsForCore,
 	"account.setConversationHtml": waitsForCore,
@@ -433,6 +473,7 @@ var coreCommands = map[string]func(a *App, payload map[string]any) (any, error){
 		}
 		return waitsForCore(a, payload)
 	},
+	"mail.setMuted":   waitsForCore,
 	"mail.replaceTag": waitsForCore,
 	// Mail that names nothing to move stays put; any other waits.
 	"mail.delete":  movesNothingWithout("thread_id"),
@@ -527,6 +568,9 @@ func (a *App) InvokeContext(ctx context.Context, command string, payload map[str
 	if err == nil && windowMailMutations[command] && a.hasThreadWindows() {
 		wailsRuntime.EventsEmit(a.ctx, "mail.windowChanged", windowMailChangeDetail(payload))
 	}
+	if err == nil && command == "chat.saveDraft" && a.hasThreadWindows() {
+		wailsRuntime.EventsEmit(a.ctx, "chat.draftSaved", map[string]any{"account_id": payload["account_id"], "chat_id": payload["chat_id"]})
+	}
 	if notify, _ := payload["notify_windows"].(bool); err == nil && command == "app.prefsSet" && notify && a.hasThreadWindows() {
 		if key, ok := payload["key"].(string); ok {
 			wailsRuntime.EventsEmit(a.ctx, "configuration.changed", map[string]any{"keys": []string{key}, "session": payload["session"]})
@@ -534,6 +578,9 @@ func (a *App) InvokeContext(ctx context.Context, command string, payload map[str
 	}
 	if err == nil && notifyReconcileCommands[command] {
 		a.requestNotificationReconcile()
+	}
+	if step, ok := result.(map[string]any); ok && command == "chat.signIn" && step["kind"] == "done" {
+		_, _ = afterAccountAdded(nil, err)
 	}
 	elapsed := time.Since(start)
 	if err == nil && quietCommands[command] && elapsed < slowInvoke {
@@ -627,7 +674,11 @@ func (a *App) invokeLocal(ctx context.Context, command string, payload map[strin
 	case "profile.list", "profile.serverInfo", "profile.addServer", "profile.rename", "profile.switch", "profile.remove":
 		return a.profileCommand(ctx, command, payload)
 	case "core.status":
-		status := map[string]any{"migrating": a.sidecar != nil && a.sidecar.Migrating()}
+		status := map[string]any{
+			"migrating": a.sidecar != nil && a.sidecar.Migrating(),
+			"down":      a.coreRestart.down.Load(),
+			"keyFile":   a.passwordsInKeyFile.Load(),
+		}
 		if a.sidecar != nil {
 			if newer := a.sidecar.NewerSchema(); newer != nil {
 				status["newerSchema"] = newer
@@ -684,6 +735,8 @@ func (a *App) invokeLocal(ctx context.Context, command string, payload map[strin
 		return map[string]any{"ok": true}, nil
 	// Quit for real, even with close-to-tray on: the newer-store prompt's
 	// Quit, which must not leave the app waiting in the tray.
+	case "app.holdQuit":
+		return a.setQuitHold(payload)
 	case "app.exit":
 		a.quit()
 		return map[string]any{"ok": true}, nil
@@ -726,9 +779,9 @@ func (a *App) invokeLocal(ctx context.Context, command string, payload map[strin
 	case "account.localRestore":
 		return a.accountLocalRestore(ctx, payload)
 	case "rss.exportOpml":
-		return a.exportOpml(ctx, payload)
+		return a.exportOpml(ctx, payload, a.callCore)
 	case "rss.importOpml":
-		return a.importOpml(ctx, payload)
+		return a.importOpml(ctx, payload, a.callCore)
 	case "calendar.previewImport", "calendar.importIcs":
 		return a.importCalendarFile(ctx, command, payload)
 	case "calendar.exportIcs":
@@ -774,6 +827,8 @@ func (a *App) invokeLocal(ctx context.Context, command string, payload map[strin
 		return a.watchFolder(command, payload)
 	case "mail.send":
 		return a.mailSend(payload)
+	case "chat.send":
+		return a.chatSend(payload)
 	case "scheduled.create":
 		return a.mailSchedule(payload)
 	case "mail.saveDraft":

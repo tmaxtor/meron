@@ -241,6 +241,27 @@ pub(super) async fn holds_copy(session: &mut Session, id: &str, size: u32) -> Re
     Ok(found)
 }
 
+/// One message's header block, without its body; `None` when it is gone.
+pub async fn fetch_message_header(
+    session: &mut Session,
+    folder: &str,
+    uid: u32,
+) -> Result<Option<Vec<u8>>> {
+    session.select(folder).await.context("SELECT")?;
+    let mut stream = session
+        .uid_fetch(uid.to_string(), "(UID BODY.PEEK[HEADER])")
+        .await
+        .context("UID FETCH header")?;
+    let mut header = None;
+    while let Some(item) = stream.next().await {
+        let fetch = item.context("UID FETCH header item")?;
+        if fetch.uid == Some(uid) {
+            header = fetch.header().map(<[u8]>::to_vec).or(header);
+        }
+    }
+    Ok(header)
+}
+
 #[derive(Clone)]
 pub struct RawMessageCopy {
     /// The source UID, or 0 when the server left it out of the FETCH reply.
@@ -552,6 +573,26 @@ pub(super) async fn draft_uids(
         }
     }
     Ok(uids)
+}
+
+/// The newest copy of the draft `message_id` in `folder`, whole; none when
+/// the folder has none.
+pub async fn fetch_draft(
+    session: &mut Session,
+    folder: &str,
+    message_id: &str,
+) -> Result<Option<Vec<u8>>> {
+    let mut uids = draft_uids(session, folder, message_id).await?;
+    uids.sort_unstable();
+    for uid in uids.into_iter().rev() {
+        for copy in fetch_raw_messages_for_copy(session, folder, &[uid]).await? {
+            // A server's search may match only a part of the id.
+            if header_is_message(&copy.raw, message_id) {
+                return Ok(Some(copy.raw));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Whether the header block `header` carries `message_id` (bare, no angle

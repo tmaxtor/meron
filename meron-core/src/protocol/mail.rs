@@ -12,7 +12,7 @@ mod threads;
 
 pub(crate) use compose::{
     discard_mobile_draft, finish_mobile_sent, respond_mobile_invite, save_mobile_draft,
-    send_mobile_message,
+    send_mobile_message, send_mobile_reaction,
 };
 pub(crate) use folders::{
     create_mobile_folder, delete_mobile_folder, empty_mobile_folder, list_mobile_folders,
@@ -24,7 +24,8 @@ pub(crate) use sync::mobile_messages_still_unread;
 pub(crate) use sync::sync_mobile_mail;
 pub(crate) use tags_and_rules::{
     list_mobile_tags, mobile_rule_matches, mobile_rule_status, mobile_rules, replace_mobile_tag,
-    run_mobile_rule, set_mobile_rules, set_mobile_thread_tags, stop_mobile_rule,
+    run_mobile_rule, set_mobile_rules, set_mobile_thread_muted, set_mobile_thread_tags,
+    stop_mobile_rule,
 };
 pub(crate) use thread_flags::{mark_mobile_thread_read, mark_mobile_thread_starred};
 pub(crate) use thread_moves::{

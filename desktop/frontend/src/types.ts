@@ -4,13 +4,16 @@
 import type { MessageCrypto, Trust } from './lib/crypto'
 import type { SignatureMark } from './lib/signature'
 import type {
-  Attachment,
+  Attachment as GeneratedAttachment,
   BodyLink as GeneratedBodyLink,
+  DraftForwards,
   MessageInvite,
+  MessageReaction,
   MessageReply,
   ThreadCard,
   ThreadList,
   ThreadMessage,
+  UnreadMail,
 } from './generated/protocol'
 
 // The account, attachments, invite and the shapes they carry are generated
@@ -21,12 +24,17 @@ export type {
   AccountSignature,
   Alias,
   AliasSmtp,
-  Attachment,
   MessageInvite as Invite,
   ChatWallpaper,
   NamedSignature,
   SignatureMode,
 } from './generated/protocol'
+
+export type Attachment = GeneratedAttachment & {
+  /** The composer's file (lib/composerMedia.ts) a message just sent shows until
+   *  its own copy arrives. Set by the app only: a feed writes its own `url`s. */
+  staged_key?: string
+}
 
 export type AuthType = 'password' | 'gmail_oauth' | 'outlook_oauth' | 'rss' | 'local'
 
@@ -53,6 +61,8 @@ export type ComposerAttachment = {
   /** An image's pixel size, when known. */
   width?: number
   height?: number
+  /** How long a voice message recorded here is; other files have none. */
+  voiceMs?: number
   /** Content-ID for images embedded in the rich-text body. */
   inlineId?: string
 }
@@ -68,6 +78,8 @@ export type BodyLink = {
 
 /** A [BodyLink] as the core sends it: no `href` when it is the linked text. */
 export type CoreBodyLink = GeneratedBodyLink
+
+export type { MessageReaction }
 
 export type Message = {
   id: string
@@ -87,6 +99,8 @@ export type Message = {
   bcc?: string
   /** Normalized Message-ID ("id@host", no angle brackets). Replies use this for In-Reply-To. */
   message_id?: string
+  /** The Message-ID this message answers, normalized like `message_id`. */
+  in_reply_to?: string
   /** Normalized References chain (space-separated bare ids). */
   references?: string
   subject: string
@@ -127,6 +141,8 @@ export type Message = {
   message_count?: number
   starred: boolean
   tags?: string[]
+  /** New mail in the conversation raises no notification. */
+  muted?: boolean
   /** RSS thread only: at least one item in the feed is starred. This does not
    * mean the feed card itself is starred. */
   has_starred_items?: boolean
@@ -136,6 +152,14 @@ export type Message = {
   /** The calendar event this message carries, when it is an invitation (or an
    * update, cancellation or reply to one). Read by meron-core/src/calendar.rs. */
   invite?: MessageInvite
+  /** Emoji reactions to this message, oldest first; the mails that brought them
+   * are not on the page themselves (see meron-core/src/reaction.rs). */
+  reactions?: MessageReaction[]
+  /** Whether the user may react to this message, decided by the core. */
+  can_react?: boolean
+  /** The unread mails behind an unread message with unread reactions, itself
+   * included when it is one; absent, it is the message alone. */
+  unread_mails?: UnreadMail[]
   /** The recipients a reply to this message gets, decided by the core (see
    * meron-core/src/reply.rs) so desktop, mobile and the MCP tools all address a
    * reply the same way. Absent on thread cards, which carry no recipient
@@ -173,6 +197,10 @@ export type Message = {
   crypto?: MessageCrypto | null
   /** On a draft: the composer's sign switch as it was saved. */
   draft_sign?: boolean | null
+  /** The user forwarded it, here or in another mail client. */
+  forwarded?: boolean
+  /** On a draft that forwards a message: that message. */
+  draft_forwards?: DraftForwards
   /** On a thread card: its newest message is encrypted, with the trust of
    * its signature (null when not encrypted). */
   encrypted?: Trust | null
@@ -211,6 +239,9 @@ export type ComposeDraft = {
   inReplyTo: string
   /** Parent's References chain (space-separated bare ids) plus parent's Message-ID. */
   references: string
+  /** The message this draft forwards, marked as forwarded once it is sent: its
+   * Message-ID, and its account unless a reopened draft doesn't say. */
+  forwards?: { messageId: string; accountId?: string }
   /** Stable Message-ID reused across draft autosaves so the server-side Drafts
    * copy is replaced in place instead of duplicated. Generated on tab creation. */
   draftMessageId: string
@@ -263,11 +294,13 @@ export type ComposeDraft = {
  * reloads `mail$.messages`). */
 export type MessageTab = {
   id: string
-  kind: 'reader' | 'compose' | 'thread'
+  kind: 'reader' | 'compose' | 'thread' | 'chat'
   messageId: string
   threadId: string
   /** Present on thread tabs so they can render outside the currently selected mailbox. */
   accountId?: string
+  /** Present on chat tabs, whose account is one of chats. */
+  chatId?: number
   /** Present on thread tabs so message loading does not depend on side navigation. */
   folderId?: string
   /** Thread tabs opened from a board card: the board column it came from,
@@ -324,8 +357,16 @@ export type SystemCheck = {
   log_path?: string
   /** A shared demo: accounts can't be added, removed or reconnected. */
   accounts_locked?: boolean
-  /** On a server profile: mailboxes are added there, from this app. */
+  /** On a Meron server: mailboxes are added there, from here. */
   mailboxes_addable?: boolean
-  /** On a server profile: where its mailboxes may be (server/hosts.go). */
+  /** On a Meron server: where its mailboxes may be (server/hosts.go). */
   mailbox_hosts?: 'configured' | 'any'
+  /** On a Meron server, whether it keeps feed accounts. */
+  feeds?: boolean
+  /** On a Meron server, whether it fetches feeds as they fall due by itself. */
+  feeds_scheduled?: boolean
+  /** On a Meron server, whether it sends mail later. */
+  send_later?: boolean
+  /** On a Meron server, whether AI assistants are given access there. */
+  mcp?: boolean
 }

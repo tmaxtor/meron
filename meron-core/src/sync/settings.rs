@@ -23,6 +23,7 @@ const SYNCED_SETTINGS: &[&str] = &[
     "mobile.app.mark_as_read_after_v1",
     "mobile.app.quote_replies_v1",
     "mobile.app.swipe_end_to_start_v1",
+    "mobile.app.swipe_message_to_reply_v1",
     "mobile.app.swipe_start_to_end_v1",
     "mobile.app.tasks_enabled_v1",
     "mobile.kanban.kanban_boards_v1",
@@ -89,6 +90,7 @@ const LOCAL_SETTINGS: &[&str] = &[
     "conversation_tabs",
     "dismissed_update_version",
     "hidden_sidenav_accounts",
+    "sidenav_account_order",
     "invite_calendar",
     "kanban_column_width",
     "kanban_lock_scroll",
@@ -100,6 +102,8 @@ const LOCAL_SETTINGS: &[&str] = &[
     "mobile.app.kanban_column_width_v1",
     "mobile.app.live_mail_push_v1",
     "mobile.app.mail_search_scope_v1",
+    // Meronpan may be installed on only some devices.
+    "mobile.app.mail_translation_engine_v1",
     "mobile.app.notification_actions_v1",
     "mobile.app.notification_banner_dismissed_v1",
     "mobile.app.poll_interval_minutes_v1",
@@ -108,6 +112,8 @@ const LOCAL_SETTINGS: &[&str] = &[
     "mobile.app.show_unified_inbox_v1",
     "mobile.app.show_unread_badges_v1",
     "mobile.app.suggest_contacts_from_v1",
+    // The system grants contacts access per device.
+    "mobile.app.suggest_device_contacts_v1",
     "mobile.kanban.active_kanban_board_id_v1",
     "mobile.kanban.kanban_search_folder_scope_v1",
     "openpgp_refetch_encrypted_cached_without_openpgp",
@@ -137,6 +143,7 @@ const LOCAL_SETTINGS: &[&str] = &[
     "session_task_list",
     "session_tasks_panel",
     "shortcut_overrides",
+    "show_all_chats_in_sidenav",
     "show_calendar_in_sidenav",
     "show_taskbar_unread_badge",
     "show_unified_inbox_in_sidenav",
@@ -150,7 +157,7 @@ const LOCAL_SETTINGS: &[&str] = &[
     "update_channel",
 ];
 
-const SYNCED_PREFIXES: &[&str] = &["contact_note:"];
+const SYNCED_PREFIXES: &[&str] = &["contact_note:", crate::store::MUTED_THREAD_PREFIX];
 
 /// Unknown settings are device-local.
 pub fn setting_label(key: &str) -> SettingLabel {
@@ -350,10 +357,11 @@ fn toolbar_actions(platform: Platform) -> &'static [&'static str] {
             "print",
             "saveEml",
             "openInNewWindow",
+            "mute",
         ],
         Platform::Mobile => &[
             "archive", "spam", "delete", "tags", "tasks", "star", "search", "moveTo", "copyTo",
-            "print",
+            "print", "mute",
         ],
     }
 }
@@ -513,7 +521,7 @@ fn shared(key: &str) -> bool {
             | "reminder_lead_minutes"
             | "remote_image_senders"
             | "signature"
-    ) || key.starts_with("contact_note:")
+    ) || SYNCED_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
 }
 
 fn mobile_only(key: &str) -> bool {

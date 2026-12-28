@@ -70,15 +70,21 @@ internal class QuickReplyBar(
     val onChange: (String) -> Unit,
     val attachments: List<DraftAttachment>,
     val failure: String,
-    // See ReplyBar's `hasContent`: a bar holding only its seeded signature has
-    // nothing to send.
+    /** The message the user chose to answer; null when the reply answers the conversation. */
+    val replyingTo: ReplyingTo?,
     val hasContent: Boolean,
     val sending: Boolean,
     val sendShortcutMode: SendShortcutMode,
+    /** Null when the replying account sends no signature. */
+    val signature: ReplySignature?,
     val onAttach: () -> Unit,
+    /** Null on a page beside the open one, or without a microphone. */
+    val voiceNote: VoiceNoteInput?,
     val onRemoveAttachment: (DraftAttachment) -> Unit,
     val onOpenFullEditor: () -> Unit,
     val onSend: () -> Unit,
+    /** Schedules the reply for a time in epoch seconds; null where nothing would send it then. */
+    val onSchedule: ((Long) -> Unit)?,
     val onRetry: () -> Unit,
     val fromIdentities: List<SendIdentity>,
     val recipients: ReplyRecipients,
@@ -126,10 +132,16 @@ internal class ThreadToolbarCallbacks(
     val onDelete: () -> Unit,
     val onToggleStar: () -> Unit,
     val onMarkAsSpam: (() -> Unit)?,
+    /** Null for a feed, which is muted with its account. */
+    val onToggleMute: (() -> Unit)?,
     /** Null for a feed, which has no tags. */
     val onTags: (() -> Unit)?,
     /** Null when Tasks is switched off, which hides the action entirely. */
     val onAddToTasks: (() -> Unit)?,
+    /** The same from the ⋯ menu, which asks for the list or a reminder first. */
+    val onAskToTasks: (() -> Unit)? = null,
+    /** A long press on the button: the list to use, or when to be reminded. */
+    val onTasksMenu: (() -> Unit)? = null,
     /** The conversation has an open task: Tasks is lit, and completes it. */
     val taskOpen: Boolean = false,
     /** Its task was just completed from the button, which shows a tick. */
@@ -171,6 +183,8 @@ internal class ThreadToolbar(
 
             ConversationToolbarAction.Tags -> callbacks.onTags != null
 
+            ConversationToolbarAction.Mute -> callbacks.onToggleMute != null
+
             ConversationToolbarAction.Tasks -> callbacks.onAddToTasks != null
 
             // A feed's delete is its archive action.
@@ -180,6 +194,15 @@ internal class ThreadToolbar(
             ConversationToolbarAction.Print,
             -> !isRss
         }
+
+    /** Run [action] from the ⋯ menu, where Tasks has no long press to ask with. */
+    fun runFromMenu(action: ConversationToolbarAction) {
+        if (action == ConversationToolbarAction.Tasks) callbacks.onAskToTasks?.invoke() else run(action)
+    }
+
+    fun openTasksMenu() {
+        callbacks.onTasksMenu?.invoke()
+    }
 
     fun run(action: ConversationToolbarAction) {
         when (action) {
@@ -200,6 +223,10 @@ internal class ThreadToolbar(
 
             ConversationToolbarAction.Tags -> {
                 callbacks.onTags?.invoke()
+            }
+
+            ConversationToolbarAction.Mute -> {
+                callbacks.onToggleMute?.invoke()
             }
 
             ConversationToolbarAction.Tasks -> {
@@ -422,30 +449,44 @@ internal fun MeronMobileState.threadMessageActions(popAppBack: () -> Unit): Thre
         onAddInviteToCalendar = { message -> scope.launch { addInviteToCalendar(message) } },
     )
 
-/** The quick reply of [pageThread]: the open one's, or a preview's seeded body
+/** The quick reply of [pageThread]: the open one's, or a preview's empty one
  *  beside it. */
 internal fun MeronMobileState.quickReplyBar(
     pageThread: ThreadSummary?,
     pageMessages: List<MessageBody>,
     active: Boolean,
     pickAttachmentInto: ((DraftAttachment) -> Unit) -> Unit,
-): QuickReplyBar =
-    QuickReplyBar(
-        body = if (active) quickReplyBody else pageThread?.let(::seededQuickReplyBody).orEmpty(),
+): QuickReplyBar {
+    val attach: (DraftAttachment) -> Unit = { attachment ->
+        quickReplyAttachments = quickReplyAttachments + attachment
+        ++quickReplyGeneration
+        quickReplyFailure = ""
+        if (!quickReplyHandingOver) autoSaveQuickReplyDraft()
+    }
+    return QuickReplyBar(
+        body = if (active) quickReplyBody else "",
         onChange = ::onQuickReplyBodyChange,
         attachments = if (active) quickReplyAttachments else emptyList(),
         failure = if (active) quickReplyFailure else "",
-        hasContent = active && !quickReplyIsBlank(),
+        replyingTo = if (active) chosenReplyTarget()?.let { ReplyingTo(it, ::clearReplyTarget) } else null,
+        hasContent = active && !quickReplyIsBlank() && quickReplyAttachmentsLoad == null,
         sending = active && quickReplySendInFlight,
         sendShortcutMode = sendShortcutMode,
-        onAttach = {
-            pickAttachmentInto { picked ->
-                quickReplyAttachments = quickReplyAttachments + picked
-                ++quickReplyGeneration
-                quickReplyFailure = ""
-                autoSaveQuickReplyDraft()
-            }
-        },
+        signature =
+            if (active) {
+                quickReplySignatureText().takeIf { it.isNotBlank() }?.let { ReplySignature(it, quickReplySignature, ::toggleQuickReplySignature) }
+            } else {
+                null
+            },
+        onAttach = { pickAttachmentInto(attach) },
+        voiceNote =
+            voiceNotes?.takeIf { active && pageThread != null }?.let { notes ->
+                VoiceNoteInput(
+                    notes,
+                    target = pageThread?.id.orEmpty(),
+                    onRecorded = { note -> if (selectedCoreThread?.id == pageThread?.id) attach(note) },
+                )
+            },
         onRemoveAttachment = { attachment ->
             quickReplyAttachments = quickReplyAttachments.filterNot { it.id == attachment.id }
             ++quickReplyGeneration
@@ -457,7 +498,8 @@ internal fun MeronMobileState.quickReplyBar(
             }
         },
         onOpenFullEditor = { openQuickReplyInFullEditor() },
-        onSend = ::sendQuickReply,
+        onSend = { sendQuickReply() },
+        onSchedule = if (canScheduleMail()) ({ time -> sendQuickReply(time) }) else null,
         onRetry = ::retryQuickReplySend,
         fromIdentities = quickReplyIdentities(pageThread),
         recipients = quickReplyRecipients(pageThread, pageMessages),
@@ -473,6 +515,7 @@ internal fun MeronMobileState.quickReplyBar(
         canReplyAll = canReplyAllToThread(pageThread, pageMessages),
         onReplyAll = { openQuickReplyInFullEditor(replyAll = true) },
     )
+}
 
 /** Moving and copying the open conversation to the mail accounts' folders. */
 internal fun MeronMobileState.threadTransfers(
@@ -572,6 +615,10 @@ internal fun MeronMobileState.threadToolbarCallbacks(
             pageThread
                 ?.takeIf { active && spamFolderForThread(it) != null }
                 ?.let { thread -> { markThreadAsSpam(thread, onMoved = popAppBack) } },
+        onToggleMute =
+            selectedCoreThread
+                ?.takeIf { !threadIdIsRss(it.id) }
+                ?.let { thread -> { toggleMute(thread) } },
         onTags =
             selectedCoreThread
                 ?.takeIf { !threadIdIsRss(it.id) }
@@ -587,6 +634,20 @@ internal fun MeronMobileState.threadToolbarCallbacks(
                         Unit
                     }
                 },
+        onAskToTasks =
+            selectedCoreThread?.let { thread ->
+                {
+                    scope.launch { requestAddMailToTasks(thread, ask = true) }
+                    Unit
+                }
+            },
+        onTasksMenu =
+            selectedCoreThread?.let { thread ->
+                {
+                    scope.launch { openMailTaskMenu(thread) }
+                    Unit
+                }
+            },
         taskOpen = threadTaskOpen(pageThread?.id),
         taskJustDone = threadTaskJustDone(pageThread?.id),
         loadPrintMessages = { loadThreadForPrinting() },

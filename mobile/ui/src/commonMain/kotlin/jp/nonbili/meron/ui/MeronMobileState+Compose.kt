@@ -44,6 +44,7 @@ import jp.nonbili.meron.shared.parseAllocatedMessageId
 import jp.nonbili.meron.shared.parseAttachmentDataResponse
 import jp.nonbili.meron.shared.parseContactSuggestResponse
 import jp.nonbili.meron.shared.plainTextToHtml
+import jp.nonbili.meron.shared.protocol.DraftForwards
 import jp.nonbili.meron.shared.recipientTail
 import jp.nonbili.meron.shared.replaceRecipientTail
 import jp.nonbili.meron.shared.replyAllAddsRecipients
@@ -57,7 +58,9 @@ import jp.nonbili.meron.shared.toReplyMailParams
 import jp.nonbili.meron.shared.toSaveDraftParams
 import jp.nonbili.meron.shared.toSendMailParams
 import jp.nonbili.meron.shared.untrustedCertificateProtocol
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
@@ -127,6 +130,7 @@ internal fun MeronMobileState.changeComposeIdentity(
         composeDraftAccountId = ""
     }
     val suggestionsAccountId = selectedComposeIdentity()?.accountId
+    composeLostAccountId = ""
     composeFromAccountId = accountId
     composeFromEmail = email
     refreshRecipientSuggestionsAfterIdentityChange(suggestionsAccountId)
@@ -161,6 +165,7 @@ internal fun MeronMobileState.clearComposeDraftState() {
     bcc = ""
     subject = ""
     body = ""
+    composeLostAccountId = ""
     composeFromAccountId = ""
     composeFromEmail = ""
     composeSignaturePending = false
@@ -174,12 +179,15 @@ internal fun MeronMobileState.clearComposeDraftState() {
     composeCryptoLocked = false
     composeReplyEncrypted = false
     composeReferences = ""
+    composeForwards = null
     composeForwardHtml = ""
     composeForwardInlineAttachments = emptyList()
     composeQuoteMarker = FORWARD_QUOTE_MARKER
     composeReplyQuote = ""
     composeFoldedQuote = null
     composeSeed = ComposeSeed()
+    composeUnsentKey = ""
+    composeSavedMail = null
     recipientSuggestionField = ""
     recipientSuggestions = emptyList()
 }
@@ -230,7 +238,7 @@ private fun recipientEntries(value: String): List<String> {
 // plus — for a forward or a quoted reply — the rebuilt HTML alternative and the
 // inline images it references. A reply whose quote the user has edited goes out
 // plain: the cached HTML quote would no longer say what the plain one does.
-private fun MeronMobileState.currentComposeDraft(): ComposeDraft {
+internal fun MeronMobileState.currentComposeDraft(): ComposeDraft {
     composeFoldedQuote?.takeUnless { composeEncrypt == false && composeReplyEncrypted }?.let { quote ->
         // A folded quote goes out under whatever the body holds.
         val own = body.trim()
@@ -287,17 +295,84 @@ internal fun MeronMobileState.loadRecipientSuggestions(
     recipientSuggestionJob =
         scope.launch {
             delay(RECIPIENT_SUGGESTION_DEBOUNCE_MS)
-            val result =
+            val from = suggestContactsFrom
+            val deviceContacts = services.deviceContacts.takeIf { suggestDeviceContacts }
+            // Asked together, so the device's contacts don't wait for a slow server.
+            val onDevice =
+                async(ioDispatcher) {
+                    runCatching {
+                        deviceContacts
+                            ?.takeIf { it.allowed() }
+                            ?.search(query, RECIPIENT_SUGGESTION_LIMIT)
+                            .orEmpty()
+                    }.getOrDefault(emptyList())
+                }
+            val known =
                 runCatching {
                     withContext(ioDispatcher) {
-                        MobileMailCommandClient(core).suggestContacts(
-                            ContactSuggestParams(accountId = accountId, query = query, limit = 6, from = suggestContactsFrom),
+                        parseContactSuggestResponse(
+                            MobileMailCommandClient(core).suggestContacts(
+                                ContactSuggestParams(
+                                    accountId = accountId,
+                                    query = query,
+                                    limit = RECIPIENT_SUGGESTION_LIMIT,
+                                    from = from,
+                                ),
+                            ),
                         )
                     }
-                }
+                }.getOrDefault(emptyList())
+            val merged = mergeRecipientSuggestions(known, onDevice.await())
             if (generation != recipientSuggestionGeneration || !recipientSuggestionsCurrent(field, accountId)) return@launch
-            recipientSuggestions = result.map { parseContactSuggestResponse(it) }.getOrDefault(emptyList())
+            recipientSuggestions = merged
         }
+}
+
+private const val RECIPIENT_SUGGESTION_LIMIT = 6
+
+/** Places in a full list kept for the device's contacts. */
+private const val DEVICE_SUGGESTION_PLACES = 2
+
+/**
+ * Meron's own suggestions first, as it ranks them by the user's mail, then the
+ * [device] contacts it doesn't already list. Those keep a few places, or a
+ * short query that much of the mail matches would never show one.
+ */
+internal fun mergeRecipientSuggestions(
+    known: List<ContactSuggestion>,
+    device: List<ContactSuggestion>,
+): List<ContactSuggestion> {
+    val listed = known.map { it.addr.lowercase() }.toSet()
+    val added = device.filter { it.addr.lowercase() !in listed }.distinctBy { it.addr.lowercase() }
+    val kept = known.take(RECIPIENT_SUGGESTION_LIMIT - minOf(added.size, DEVICE_SUGGESTION_PLACES))
+    return kept + added.take(RECIPIENT_SUGGESTION_LIMIT - kept.size)
+}
+
+/** Turns device contacts in autocomplete on or off, asking for access first. */
+internal fun MeronMobileState.changeSuggestDeviceContacts(enabled: Boolean) {
+    fun save(value: Boolean) {
+        suggestDeviceContacts = value
+        deviceContactsRefused = false
+        saveAppBoolean(prefs, SUGGEST_DEVICE_CONTACTS_PREF, value)
+    }
+
+    val contacts = services.deviceContacts
+    when {
+        !enabled || contacts == null -> {
+            save(false)
+        }
+
+        contacts.allowed() -> {
+            save(true)
+        }
+
+        else -> {
+            contacts.requestAccess { allowed ->
+                save(allowed)
+                deviceContactsRefused = !allowed
+            }
+        }
+    }
 }
 
 /** Long enough to skip the lookups a burst of typing would start, as on desktop. */
@@ -339,7 +414,23 @@ internal fun MeronMobileState.acceptRecipientSuggestion(
     recipientSuggestions = emptyList()
 }
 
-internal fun MeronMobileState.sendMail(sendAt: Long? = null) {
+/** The recipients in these fields that have no @, so are no address at all. */
+internal fun incompleteRecipients(vararg fields: String): List<String> = fields.flatMap(::recipientEntries).filterNot { "@" in parseEmailRecipient(it).second }
+
+private suspend fun MeronMobileState.confirmIncompleteRecipients(recipients: List<String>): Boolean {
+    val answer = CompletableDeferred<Boolean>()
+    incompleteRecipientQuestion = recipients.joinToString() to answer
+    return try {
+        answer.await()
+    } finally {
+        if (incompleteRecipientQuestion?.second == answer) incompleteRecipientQuestion = null
+    }
+}
+
+internal fun MeronMobileState.sendMail(
+    sendAt: Long? = null,
+    addressesConfirmed: Boolean = false,
+) {
     if (composeSendInFlight) return
     if (composeSignaturePending || !appSignatureLoaded) {
         status = trs("mobile.status.waitingForSignatureSend")
@@ -353,22 +444,47 @@ internal fun MeronMobileState.sendMail(sendAt: Long? = null) {
     }
     val draft = currentComposeDraft()
     if (!draft.canSend) {
-        status = trs("mobile.status.completeBeforeSending")
+        status =
+            trs(
+                when {
+                    draft.to.isBlank() -> "composer.status.addRecipientBeforeSending"
+                    draft.subject.isBlank() -> "composer.status.addSubject"
+                    else -> "composer.status.addBody"
+                },
+            )
         return
     }
+    val incomplete = incompleteRecipients(draft.to, draft.cc, draft.bcc)
+    if (incomplete.isNotEmpty() && !addressesConfirmed) {
+        val generation = composeSessionGeneration
+        scope.launch {
+            if (confirmIncompleteRecipients(incomplete) && generation == composeSessionGeneration) sendMail(sendAt, addressesConfirmed = true)
+        }
+        return
+    }
+    val unsent = composeUnsent()
     val inReplyTo = composeInReplyTo
     val references = composeReferences
+    val forwards = composeForwards
     val encrypt = composeEncrypt
     // Encrypted mail is always signed; the switch speaks to the rest.
     val sign = composeSign.takeUnless { encrypt == true }
     composeSendInFlight = true
     pendingComposeSend = null
     pendingCertificateRetry = null
+    unsent?.let { unsentMail.busy += it.key }
     val generation = composeSessionGeneration
     val initialDraftOwners = composeDraftOwnerSnapshot()
     status = trs("composer.status.sending")
     scope.launch {
         composeSaveMutex.withLock {
+            // As sent: the last save may be older, and the app may be closed
+            // before the server answers.
+            unsent?.let {
+                // A save that was under way let go of it.
+                unsentMail.busy += it.key
+                keepUnsent(it)
+            }
             val draftOwners =
                 if (composeSessionGeneration == generation) {
                     composeDraftOwnerSnapshot()
@@ -382,21 +498,24 @@ internal fun MeronMobileState.sendMail(sendAt: Long? = null) {
                         draft.toSendMailParams(accountId = accountId, from = identity?.email.orEmpty()).copy(
                             inReplyTo = inReplyTo,
                             references = references,
+                            forwards = forwards,
                             encrypt = encrypt,
                             sign = sign,
                             messageId = allocateCoreMessageId(client = client, accountId = accountId, draft = false),
                         )
                     }
                 }.getOrElse {
+                    unsent?.let { mail -> unsentMail.busy -= mail.key }
                     failComposeSend(error = it)
                     return@withLock
                 }
             // Remembered so a send refused by a certificate we cannot validate
             // can be sent again as the same message — including its Message-ID —
             // once the user trusts the server.
-            val pending = PendingComposeSend(accountId, params, generation, draftOwners, sendAt)
+            val pending = PendingComposeSend(accountId, params, generation, draftOwners, sendAt, unsent?.key.orEmpty())
             pendingComposeSend = pending
             dispatchComposeSend(pending)
+            unsentMail.busy -= pending.unsentKey
         }
     }
 }
@@ -447,11 +566,14 @@ internal fun MeronMobileState.retryComposeSend() {
 internal fun MeronMobileState.retryComposeSend(pending: PendingComposeSend) {
     if (composeSendInFlight) return
     pendingComposeSend = pending
+    unsentMail.busy += pending.unsentKey
     composeSendInFlight = true
     status = trs("composer.status.sending")
     scope.launch {
         composeSaveMutex.withLock {
+            unsentMail.busy += pending.unsentKey
             dispatchComposeSend(pending)
+            unsentMail.busy -= pending.unsentKey
         }
     }
 }
@@ -470,9 +592,11 @@ private suspend fun MeronMobileState.finishComposeSend(
     // saved — and, in a thread, could hydrate the reply bar with the sent text.
     composeDraftCleanupOwners = composeDraftCleanupOwners - discardOutcome.failedOwners.toSet()
     discardOutcome.failedOwners.forEach { retrySentDraftDiscard(it) }
+    dropUnsent(pending.unsentKey)
     if (pendingComposeSend == pending) pendingComposeSend = null
     if (pendingCertificateRetry == PendingCertificateRetry.Compose(pending)) pendingCertificateRetry = null
     composeSendInFlight = false
+    if (pending.sendAt == null) pending.params.forwards?.let { showForwarded(it) }
     if (composeSessionGeneration == pending.composeSessionGeneration) {
         clearComposeDraftState()
         // A retry can land after the user has left the composer to read the banner;
@@ -576,6 +700,7 @@ internal fun MeronMobileState.saveComposeDraft() {
 }
 
 internal fun MeronMobileState.autoSaveComposeDraft() {
+    if (composeIncompleteMail != null && composeUnsent() == composeIncompleteMail) return
     val generation = composeSessionGeneration
     scope.launch(start = CoroutineStart.UNDISPATCHED) {
         saveComposeDraft(showStatus = false, generation = generation)
@@ -607,6 +732,7 @@ private suspend fun MeronMobileState.saveComposeDraft(
             // Everything the user wrote is gone. A copy already on the server has
             // to go with it, or closing and reopening would bring back the text
             // they deliberately erased.
+            dropUnsent(composeUnsentKey)
             val discarded = discardEmptiedComposeDraft(generation)
             // Same reason the save path rechecks below: a status line belongs to
             // whichever composer is open now.
@@ -614,14 +740,29 @@ private suspend fun MeronMobileState.saveComposeDraft(
             if (showStatus) status = trs(if (discarded) "mail.toast.draftDiscarded" else "mobile.status.nothingToSave")
             return@withLock false
         }
+        if (composeLostAccountId.isNotBlank()) {
+            composeUnsent()?.let { keepUnsent(it) }
+            status = trs("mobile.status.unsentAccountGone")
+            return@withLock false
+        }
         val draftId = composeDraftId.ifBlank { newDraftMessageId(accountId) }
         val cleanupOwners = composeDraftCleanupOwners
         val draftThreadId = composeDraftThreadId().ifBlank { null }
         val inReplyTo = composeInReplyTo
         val references = composeReferences
+        val forwards = composeForwards
         val encrypt = composeEncrypt
         val sign = composeSign
+        val unsent = composeUnsent()
         if (showStatus) status = trs("composer.status.savingDraft")
+        // On the device first: the server may not be reachable, and the app may
+        // be closed before it is. All the composer holds is read above, as
+        // another may be open by the time this is written.
+        val kept =
+            unsent?.let {
+                unsentMail.busy += it.key
+                keepUnsent(it)
+            } ?: false
         var resolvedDraftId = draftId
         var allocatedRemoteDraft = false
         val result =
@@ -643,6 +784,7 @@ private suspend fun MeronMobileState.saveComposeDraft(
                             ).copy(
                                 inReplyTo = inReplyTo,
                                 references = references,
+                                forwards = forwards,
                                 encrypt = encrypt,
                                 sign = sign,
                             )
@@ -650,6 +792,10 @@ private suspend fun MeronMobileState.saveComposeDraft(
                     resolvedDraftId
                 }
             }
+        unsent?.let {
+            unsentMail.busy -= it.key
+            if (result.isSuccess) dropUnsent(it.key, it)
+        }
         val sessionObsolete = generation != composeSessionGeneration
         val identityObsolete = identityGeneration != composeIdentityGeneration
         val obsolete = sessionObsolete || identityObsolete || composeSendInFlight
@@ -670,6 +816,7 @@ private suspend fun MeronMobileState.saveComposeDraft(
             onSuccess = { savedDraftId ->
                 composeDraftId = savedDraftId
                 composeDraftSaved = true
+                composeSavedMail = unsent?.copy(draftId = savedDraftId)
                 composeDraftAccountId = accountId
                 discardComposeDraftOwners(cleanupOwners)
                 selectedCoreThread?.let { markThreadDraftEverywhere(it.id) }
@@ -680,7 +827,9 @@ private suspend fun MeronMobileState.saveComposeDraft(
             },
             onFailure = {
                 status =
-                    if (showStatus) {
+                    if (kept && isUnreachable(it.message)) {
+                        trs("mobile.status.draftKeptOnDevice")
+                    } else if (showStatus) {
                         trsError("mobile.status.draftSaveFailed", it)
                     } else {
                         trsError("composer.status.draftAutosaveFailed", it)
@@ -709,7 +858,7 @@ internal fun MeronMobileState.canReplyAllToThread(
     messages: List<MessageBody> = this.messages,
 ): Boolean {
     if (thread == null || threadIdIsRss(thread.id)) return false
-    val parent = quickReplyParent(thread, messages) ?: return false
+    val parent = quickReplyAnswered(thread, messages) ?: return false
     return replyAllAddsRecipients(parent)
 }
 
@@ -883,6 +1032,8 @@ internal fun MeronMobileState.discardComposeDraft() {
     val identity = selectedComposeIdentity()
     val accountId = composeDraftAccountId.ifBlank { identity?.accountId ?: defaultSendAccountId() }
     val draftId = composeDraftId.takeIf { composeDraftSaved }
+    val unsentKey = composeUnsentKey
+    scope.launch { dropUnsent(unsentKey) }
     val draftOwners =
         buildList {
             if (!draftId.isNullOrBlank() && accountId.isNotBlank()) add(ComposeDraftOwner(accountId, draftId, composeDraftThreadId()))
@@ -1028,6 +1179,32 @@ private suspend fun MeronMobileState.readAttachmentData(
     return parseAttachmentDataResponse(response)
 }
 
+/** What a forward of this message says it forwards; null for one without a
+ *  Message-ID, which nothing could be marked by. */
+private fun MessageBody.asForwarded(): DraftForwards? {
+    val original = messageId.trim().trim('<', '>')
+    if (original.isBlank()) return null
+    // A message's id starts with its account's.
+    return DraftForwards(messageId = original, account = id.substringBefore('#'))
+}
+
+/** Mark the message a forward just sent carried, in the open conversation and
+ *  the ones read ahead beside it, as the core has: only the copies in the
+ *  account it was forwarded from. */
+private fun MeronMobileState.showForwarded(forwards: DraftForwards) {
+    val mark = { message: MessageBody ->
+        val original = message.asForwarded()
+        // The core matches Message-IDs whatever their case.
+        val isIt = original?.account == forwards.account && original.messageId.equals(forwards.messageId, ignoreCase = true)
+        if (isIt && !message.forwarded) message.copy(forwarded = true) else message
+    }
+    messages = messages.map(mark)
+    threadPreviews =
+        threadPreviews.mapValues { (_, preview) ->
+            preview.copy(page = preview.page.copy(messages = preview.page.messages.map(mark)))
+        }
+}
+
 internal fun MeronMobileState.openMessageCompose(
     message: MessageBody,
     forward: Boolean,
@@ -1098,6 +1275,7 @@ internal fun MeronMobileState.openMessageCompose(
                 }
             attachments = draft.attachments
             composeForwardHtml = draft.html
+            if (forward) composeForwards = message.asForwarded()
             composeForwardInlineAttachments = inlineAttachments
             composeFromAccountId = selectedCoreThread?.accountId ?: selectedCoreAccountId.takeUnless(::isMergedAccount).orEmpty()
             // A copy goes out as the identity that sent the original; a forward
@@ -1185,6 +1363,7 @@ internal fun MeronMobileState.openCompose() {
         composeReturnScreen = if (screen == Screen.Kanban) screen else Screen.Mail
         rememberComposeSeed()
         screen = Screen.Compose
+        restoreUnsentCompose()
     }
 }
 
@@ -1201,6 +1380,8 @@ private fun MeronMobileState.openSignatureCompose(open: MeronMobileState.() -> U
 }
 
 internal fun MeronMobileState.closeCompose() {
+    // A voice note under way is kept with the draft.
+    voiceNotes?.finish()
     val generation = composeSessionGeneration
     val returnScreen = composeReturnScreen
     showLocalDraftInOpenThread()
@@ -1240,6 +1421,7 @@ private fun MeronMobileState.showLocalDraftInOpenThread() {
             messageId = draftId,
             inReplyTo = composeInReplyTo,
             references = composeReferences,
+            draftForwards = composeForwards,
             outgoing = true,
             hasAttachments = attachments.isNotEmpty(),
         )
@@ -1367,7 +1549,6 @@ internal fun MeronMobileState.reconnectAccount(account: AccountSummary) {
     val isOAuth = account.authType == "oauth" || account.provider == "gmail" || account.provider == "outlook"
     when {
         accountSummaryIsRss(account) -> {
-            addSection = 1
             passwordServerSettingsOpen = false
         }
 
@@ -1375,11 +1556,14 @@ internal fun MeronMobileState.reconnectAccount(account: AccountSummary) {
             oauthEmail = account.email
             if (account.provider == "gmail" || account.provider == "outlook") oauthProvider = account.provider
             oauthAuthorizationCode = ""
-            addSection = 0
+            addSection = AddAccountSection.Mail
             passwordServerSettingsOpen = false
             errorBanner = null
             if (signInThroughServer(oauthProvider, reconnect = account.id)) return
-            if (oauthProvider == "gmail") connectGoogleDeviceAccount() else launchOAuthFlow()
+            // A Gmail account reconnects the way it signed in: a browser
+            // sign-in stays out of the device's Google accounts.
+            val deviceGmail = oauthProvider == "gmail" && (!mobileHost.supportsGoogleDeviceAuth || mobileHost.isManagedGoogleAccount(account.id))
+            if (deviceGmail) connectGoogleDeviceAccount() else launchOAuthFlow()
             return
         }
 
@@ -1417,11 +1601,10 @@ internal fun MeronMobileState.reconnectAccount(account: AccountSummary) {
                 }
             smtpSecurityTouched =
                 account.smtpPort > 0 && smtpSecurity != mailSecurityForPort(account.smtpPort)
-            addSection = 0
             passwordServerSettingsOpen = true
         }
     }
     errorBanner = null
     previousTopScreen = if (screen == Screen.Kanban) screen else Screen.Mail
-    screen = Screen.AddAccount
+    showAddAccount(if (accountSummaryIsRss(account)) AddAccountSection.Rss else AddAccountSection.Mail)
 }

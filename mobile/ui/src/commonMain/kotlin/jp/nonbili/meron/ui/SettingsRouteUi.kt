@@ -4,6 +4,10 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.ExperimentalComposeUiApi
 import jp.nonbili.meron.shared.nextPollIntervalMinutes
 import kotlin.io.encoding.ExperimentalEncodingApi
@@ -27,7 +31,16 @@ internal fun SettingsRouteContent(
 ) {
     with(state) {
         LaunchedEffect(Unit) { loadStorageUsage() }
+        var chatDialog by remember { mutableStateOf<ChatDialog?>(null) }
         SettingsScreen(
+            snackbarHost = { MeronSnackbarHost(snackbarHost) },
+            chats = chats,
+            onChatDialog = { chatDialog = it },
+            onChatSignIn = ::openChatSignIn,
+            onChatNavigationChange = ::setNavigationVisible,
+            onPickChatWallpaper = ::pickChatWallpaper,
+            initialChatAccounts = chatAccountsSettingsTarget,
+            onConsumeInitialChatAccounts = { chatAccountsSettingsTarget = false },
             deviceSync = deviceSync,
             syncPage = { modifier -> DeviceSyncPage(this@with, modifier) },
             encryptionRevision = syncedEncryptionRevision,
@@ -60,15 +73,13 @@ internal fun SettingsRouteContent(
             onCreateKanbanBoard = ::createKanbanBoard,
             onAddMailAccount = {
                 resetPasswordAccountForm()
-                addSection = 0
                 previousTopScreen = Screen.Settings
-                screen = Screen.AddAccount
+                showAddAccount(AddAccountSection.Mail)
             },
             onAddFeedAccount = {
                 resetPasswordAccountForm()
-                addSection = 1
                 previousTopScreen = Screen.Settings
-                screen = Screen.AddAccount
+                showAddAccount(AddAccountSection.Rss)
             },
             onSaveAccountSettings = {
                 account,
@@ -189,6 +200,11 @@ internal fun SettingsRouteContent(
                 swipeEndToStartAction = action
                 saveSwipeAction(prefs, SWIPE_END_TO_START_PREF, action)
             },
+            swipeMessageToReply = swipeMessageToReply,
+            onToggleSwipeMessageToReply = {
+                swipeMessageToReply = !swipeMessageToReply
+                saveAppBoolean(prefs, SWIPE_MESSAGE_TO_REPLY_PREF, swipeMessageToReply)
+            },
             conversationToolbar = conversationToolbar,
             onConversationToolbarChange = { actions ->
                 conversationToolbar = actions
@@ -220,10 +236,20 @@ internal fun SettingsRouteContent(
                 suggestContactsFrom = from
                 prefs.putString(SUGGEST_CONTACTS_FROM_PREF, from)
             },
+            // Off when the user took the access back, so turning it on asks again.
+            suggestDeviceContacts = services.deviceContacts?.let { suggestDeviceContacts && it.allowed() },
+            deviceContactsRefused = deviceContactsRefused,
+            onSuggestDeviceContactsChange = { changeSuggestDeviceContacts(it) },
             markAsReadAfter = markAsReadAfter,
             onMarkAsReadAfterChange = { seconds ->
                 markAsReadAfter = seconds
                 saveAppInt(prefs, MARK_AS_READ_AFTER_PREF, seconds)
+            },
+            // Only a choice where the build has both.
+            mailTranslationEngine = mailTranslationEngine.takeIf { services.mailTranslator != null && services.meronpanTranslator != null },
+            onMailTranslationEngineChange = { engine ->
+                mailTranslationEngine = engine
+                prefs.putString(MAIL_TRANSLATION_ENGINE_PREF, engine.storageValue)
             },
             conversationLayout = conversationLayout,
             onToggleConversationLayout = {
@@ -283,9 +309,7 @@ internal fun SettingsRouteContent(
             liveMailPushEnabled = liveMailPushEnabled,
             onToggleLiveMailPush = {
                 val next = !liveMailPushEnabled
-                liveMailPushEnabled = next
-                saveAppBoolean(prefs, LIVE_MAIL_PUSH_PREF, next)
-                mobileHost.syncLiveMailPush(next)
+                setLivePush(next)
                 status = trs(if (next) "mobile.status.liveMailPushEnabled" else "mobile.ios.liveMailPushDisabled")
             },
             notificationActions = notificationActions,
@@ -328,6 +352,7 @@ internal fun SettingsRouteContent(
             onRestoreBackup = pickBackupFile,
             backupBusy = backupBusy,
         )
+        ChatDialogs(state, chatDialog) { chatDialog = it }
         backupPassphraseMode?.let { mode ->
             BackupPassphraseDialog(
                 mode = mode,

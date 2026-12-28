@@ -16,6 +16,7 @@ import { ensureThreadData, retainThreadData, threadData$ } from '../../states/th
 import { ConversationViewContext, useConversationState, useConversationView } from './conversationView'
 import { Gallery } from './Gallery'
 import { ConversationDetailsPanel } from './ConversationDetailsPanel'
+import { DetailsPane } from './DetailsPane'
 import { EmptyState } from '../empty-state/EmptyState'
 import { QuickReplyComposer } from './QuickReplyComposer'
 import { ConversationActionBar } from './ActionBar'
@@ -40,7 +41,6 @@ import {
 } from './useConversationScroll'
 import { COMPOSER_OVERLAP_VAR } from './conversationScroll'
 import { ArrowRight } from 'lucide-react'
-import { PANE_ANIMATION_MS, usePresence } from '../../lib/usePresence'
 import { wallpaperCss } from '../../lib/wallpapers'
 import { clearMediaSession } from '../../lib/mediaSession'
 import { openCorrespondentMail } from '../../states/kanban'
@@ -230,9 +230,6 @@ function ConversationPane({
       void loadThread(activeThreadId)
   }, [active, activeThreadId])
   const detailsOpen = !!activeThread && active && mediaOpen
-  // Slides open and shut beside the conversation on a wide window (index.css,
-  // .details-slide), like the board's conversation pane.
-  const detailsPhase = usePresence(detailsOpen, PANE_ANIMATION_MS)
 
   const activeAccount = activeThread
     ? accounts.find((account) => account.id === activeThread.account_id)
@@ -308,6 +305,7 @@ function ConversationPane({
     host.style.setProperty(COMPOSER_OVERLAP_VAR, `${composer.offsetHeight}px`)
   }, [active, hasConversation, isRSS, composer])
   const conversationScroll = useConversationScroll(activeThreadId, displayMessages, conversationActiveTab, unreadKey)
+  const { releasePinForUserScroll } = conversationScroll
   const { scrollRef, setScrollTop } = conversationScroll
 
   const contextMenu = useValue(thread$.messageContextMenu)
@@ -351,42 +349,8 @@ function ConversationPane({
             // Ignore
           }
         })
-
-        container.querySelectorAll('iframe').forEach((iframe) => {
-          try {
-            const doc = iframe.contentDocument
-            const win = iframe.contentWindow
-            if (doc) {
-              doc.querySelectorAll<HTMLMediaElement>('video, audio').forEach((media) => {
-                try {
-                  media.pause()
-                  media.querySelectorAll('source').forEach((source) => source.remove())
-                  media.removeAttribute('src')
-                  media.load()
-                } catch {
-                  // Ignore
-                }
-              })
-              doc.querySelectorAll('iframe').forEach((nestedIframe) => {
-                try {
-                  nestedIframe.removeAttribute('src')
-                  nestedIframe.src = 'about:blank'
-                  nestedIframe.remove()
-                } catch {
-                  // Ignore
-                }
-              })
-            }
-            if (win) {
-              clearMediaSession(win)
-            }
-            iframe.removeAttribute('src')
-            iframe.src = 'about:blank'
-          } catch {
-            // Ignore
-          }
-        })
       }
+      // A mail's frame stops its own as it goes (mailFrame/agent.ts).
       clearMediaSession()
     }
   }, [activeThreadId])
@@ -413,8 +377,12 @@ function ConversationPane({
     if (!active || !activeSearchId) return
     const container = scrollRef.current
     const match = container?.querySelector<HTMLElement>(`[data-search-match-id="${CSS.escape(activeSearchId)}"]`)
-    match?.scrollIntoView({ block: 'center', behavior: 'smooth' })
-  }, [activeSearchId])
+    if (!match) return
+    // The reader asked to be there: a conversation still holding the place it
+    // opened at would go back to it, as the search bar resizes it.
+    releasePinForUserScroll()
+    match.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  }, [activeSearchId, releasePinForUserScroll])
 
   const conversationContent = activeThread ? (
     <>
@@ -498,17 +466,8 @@ function ConversationPane({
           </div>
         </section>
 
-        {activeThread && detailsPhase !== 'closed' && (
-          <div
-            data-pane-phase={detailsPhase}
-            className={`details-slide${
-              detailsPhase === 'entering'
-                ? ' animate-pane-open'
-                : detailsPhase === 'exiting'
-                  ? ' animate-pane-close'
-                  : ''
-            }`}
-          >
+        <DetailsPane open={detailsOpen} onClose={() => thread$.mediaOpen.set(false)}>
+          {activeThread && (
             <ConversationDetailsPanel
               media={mediaItems}
               files={fileItems}
@@ -530,10 +489,9 @@ function ConversationPane({
                 openCorrespondentMail(activeThread.account_id, activeThread.folder_id, person.email)
               }
               onClose={() => thread$.mediaOpen.set(false)}
-              closing={detailsPhase === 'exiting'}
             />
-          </div>
-        )}
+          )}
+        </DetailsPane>
       </div>
 
       {active && galleryIndex !== null && galleryItems[galleryIndex] && (

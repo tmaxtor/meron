@@ -61,6 +61,12 @@ function composeFromDraftMessage(message: Message): ComposeSeed {
     quote: body.quote && { rich: body.rich, ...body.quote },
     inReplyTo: '',
     references: message.references ?? '',
+    forwards: message.draft_forwards
+      ? {
+          messageId: message.draft_forwards.message_id,
+          accountId: message.draft_forwards.account || undefined,
+        }
+      : undefined,
     // Not an id already being expunged: that copy is going away, so this tab's
     // content belongs in a draft of its own.
     draftMessageId:
@@ -72,7 +78,7 @@ function composeFromDraftMessage(message: Message): ComposeSeed {
       messageId: message.id,
       folderId: message.folder_id,
     },
-    title: message.subject || 'New message',
+    title: message.subject || t('notify.newMessage'),
     noSignature: true,
     // An encrypted draft reopens encrypted, and its quote (if any) came from
     // an encrypted conversation, so it stays guarded the same way.
@@ -120,7 +126,7 @@ async function reopenAfterDraftSaves(draft: Message): Promise<boolean> {
   // An auxiliary editor released its ownership when that save closed the tab.
   // Route its later reopen through the main window's ownership checks.
   if (threadWindowSession) return activateOpenDraftCompose(draft)
-  saved?.reopen()
+  if (saved) saved.reopen()
   return !!saved || activateOpenDraftCompose(draft)
 }
 
@@ -298,6 +304,7 @@ export async function openDraftConversationOrCompose(thread: Message) {
       // quick reply by releasing before the messages land, or the hold that was
       // protecting it would suppress the very hydration that takes it over.
       release()
+      ui$.chatBeside.set(false)
       compose$.activeTab.set('')
       ui$.selectedThread.set(thread.thread_id)
       ui$.mobilePane.set('conversation')

@@ -99,6 +99,14 @@ fun isOAuthLoginFailure(message: String?): Boolean {
         "smtp auth" in normalized
 }
 
+/** Whether [message] is the core refusing a Gmail sign-in to another Google
+ *  account than the mailbox being reconnected, or to one Google did not name
+ *  (`mobile_oauth_account_email` in meron-core). */
+fun isWrongGoogleAccountFailure(message: String?): Boolean {
+    val text = message ?: return false
+    return text.startsWith("Signed in to Google as ") || text.startsWith("Google did not say which account signed in")
+}
+
 data class ThreadActionLocation(
     val threadId: String = "",
     val folder: String = "",
@@ -130,6 +138,14 @@ fun parseFolderUnreadChanges(responseJson: String): List<FolderUnreadChange> =
     decodeProtocolList<FolderCount>(responseJson, "folder_counts")
         .filter { it.accountId.isNotBlank() && it.folderId.isNotBlank() }
         .map { FolderUnreadChange(it.accountId, it.folderId, it.unread.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()) }
+
+/** The id of the account a core reply about one account (`{"account":…}`)
+ *  names, such as an OAuth sign-in's, or null when it names none. */
+fun parseAccountResponseId(responseJson: String): String? =
+    (protocolResponse(responseJson)?.get("account") as? JsonObject)
+        ?.decodeProtocol<Account>()
+        ?.id
+        ?.takeIf { it.isNotBlank() }
 
 fun parseAccountListResponse(responseJson: String): List<AccountSummary> =
     decodeProtocolList<Account>(responseJson, "accounts")
@@ -465,6 +481,7 @@ private fun ThreadCard.toSummary(): ThreadSummary =
         sendersTruncated = sendersTruncated,
         starred = starred,
         tags = tags,
+        muted = muted == true,
         hasStarredItems = hasStarredItems == true,
         hasDraft = hasDraft,
         hasAttachments = hasAttachments,
@@ -485,6 +502,8 @@ fun parseContactThreadsPage(responseJson: String): ThreadListPage = parseThreadL
 data class ThreadReadPage(
     val messages: List<MessageBody>,
     val nextCursor: String,
+    /** New mail in the conversation raises no notification. */
+    val muted: Boolean = false,
 )
 
 data class StarredItemsPage(
@@ -525,15 +544,13 @@ fun parseThreadReadPage(responseJson: String): ThreadReadPage {
     val response =
         protocolResponse(responseJson)
             ?: return ThreadReadPage(messages = emptyList(), nextCursor = "")
-    val messages =
-        response
-            .decodeItems<ThreadMessage>("messages")
-            .filter { it.id.isNotBlank() }
-            .map(ThreadMessage::toBody)
+    val read = response.decodeItems<ThreadMessage>("messages").filter { it.id.isNotBlank() }
+    val messages = read.map(ThreadMessage::toBody)
     return ThreadReadPage(
         // Message ids key the conversation LazyColumn items; duplicates crash.
         messages = messages.distinctBy { it.id },
         nextCursor = response.stringField("next_cursor").orEmpty(),
+        muted = read.any { it.muted == true },
     )
 }
 
@@ -550,6 +567,8 @@ private fun ThreadMessage.toBody(): MessageBody =
         body = body,
         bodyHtml = bodyHtml,
         draftSign = draftSign,
+        draftForwards = draftForwards,
+        forwarded = forwarded == true,
         crypto = crypto?.toMessageCrypto(),
         mediaMissing = (mediaMissing ?: 0L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
         bodyQuoteStart = bodyQuoteStart?.takeIf { it in 0..Int.MAX_VALUE }?.toInt(),
@@ -570,6 +589,9 @@ private fun ThreadMessage.toBody(): MessageBody =
         link = link.orEmpty(),
         reply = reply,
         invite = invite?.toMessageInvite(),
+        reactions = reactions,
+        canReact = canReact == true,
+        unreadMails = unreadMails,
         attachments =
             attachments.filter { it.filename.isNotBlank() }.map { attachment ->
                 MessageAttachment(

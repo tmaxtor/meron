@@ -1,6 +1,9 @@
 package jp.nonbili.meron.shared
 
+import jp.nonbili.meron.shared.protocol.DraftForwards
+import jp.nonbili.meron.shared.protocol.MessageReaction
 import jp.nonbili.meron.shared.protocol.MessageReply
+import jp.nonbili.meron.shared.protocol.UnreadMail
 import kotlin.random.Random
 
 data class AccountSummary(
@@ -145,6 +148,8 @@ data class ThreadSummary(
     val starred: Boolean = false,
     /** Tags on the thread's messages, sorted. */
     val tags: List<String> = emptyList(),
+    /** New mail in it raises no notification. */
+    val muted: Boolean = false,
     val hasStarredItems: Boolean = false,
     val hasDraft: Boolean = false,
     val hasAttachments: Boolean = false,
@@ -253,6 +258,8 @@ data class MessageBody(
     // provenance) — true even for aliases not configured in meron.
     val outgoing: Boolean = false,
     val starred: Boolean = false,
+    // The user forwarded it, here or in another mail client.
+    val forwarded: Boolean = false,
     val hasAttachments: Boolean = false,
     // The one-time code of a verification mail, found by the core; empty for
     // every other message.
@@ -277,9 +284,19 @@ data class MessageBody(
     // The calendar event when the message is an invitation (or an update,
     // cancellation or reply to one).
     val invite: MessageInvite? = null,
+    // Emoji reactions to this message; the mails that brought them are not in
+    // the conversation themselves.
+    val reactions: List<MessageReaction> = emptyList(),
+    // Whether the user may react to this message, decided by the core.
+    val canReact: Boolean = false,
+    // The unread mails behind an unread message with unread reactions, itself
+    // included when it is one; empty, it is the message alone.
+    val unreadMails: List<UnreadMail> = emptyList(),
     val crypto: MessageCrypto? = null,
     /** On a draft: the composer's sign switch as it was saved. */
     val draftSign: Boolean? = null,
+    /** On a draft that forwards a message: that message. */
+    val draftForwards: DraftForwards? = null,
 )
 
 data class MessageCrypto(
@@ -732,7 +749,7 @@ fun forwardedPlainBody(
     return "\n\n${headers.joinToString("\n")}\n\n${message.body}"
 }
 
-private fun escapeHtml(text: String): String =
+internal fun escapeHtml(text: String): String =
     text
         .replace("&", "&amp;")
         .replace("<", "&lt;")
@@ -843,6 +860,62 @@ fun replyQuoteAttribution(
             else -> "$name <$addr>"
         }
     return "On $dateLabel, $sender wrote:"
+}
+
+// The elements the core marks as a message's quoted tail (see quote.rs).
+private const val HTML_QUOTE_MARK = "data-meron-quote"
+private val HTML_TAG = Regex("""<(/?)([a-zA-Z][^\s/>]*)((?:[^>"']|"[^"]*"|'[^']*')*)>""")
+private val HTML_VOID_TAGS = setOf("area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr")
+private val HTML_VISIBLE = Regex("""(?i)<img\b|[^\s\u00a0]""")
+
+/** [html] without the elements the core marked as its quoted tail. The core
+ *  serializes what it marks, so every element is closed and every attribute
+ *  quoted. */
+private fun withoutMarkedQuote(html: String): String {
+    val kept = StringBuilder()
+    var from = 0
+    // The marked element being dropped, and how many of its name are open inside it.
+    var dropping = ""
+    var depth = 0
+    for (tag in HTML_TAG.findAll(html)) {
+        val name = tag.groupValues[2].lowercase()
+        val closing = tag.groupValues[1].isNotEmpty()
+        if (dropping.isNotEmpty()) {
+            if (name != dropping) continue
+            depth += if (closing) -1 else 1
+            if (depth == 0) {
+                dropping = ""
+                from = tag.range.last + 1
+            }
+        } else if (!closing && tag.groupValues[3].contains(" $HTML_QUOTE_MARK=")) {
+            kept.append(html, from, tag.range.first)
+            from = tag.range.last + 1
+            if (name !in HTML_VOID_TAGS) {
+                dropping = name
+                depth = 1
+            }
+        }
+    }
+    if (dropping.isEmpty()) kept.append(html, from, html.length)
+    return kept.toString()
+}
+
+/** The message as it is quoted in a reply to it alone: without the earlier mail
+ *  it quotes under its own text, so replies don't carry the thread along. Left
+ *  whole where nothing else would remain. */
+fun MessageBody.withoutQuotedTail(): MessageBody {
+    val ownBody = bodyQuoteStart?.takeIf { it in 1 until body.length }?.let { body.substring(0, it).trimEnd() }.orEmpty()
+    val ownHtml = if (bodyHtml.contains(HTML_QUOTE_MARK)) withoutMarkedQuote(bodyHtml) else bodyHtml
+    val htmlRemains =
+        (HTML_BODY.find(ownHtml)?.groupValues?.get(1) ?: ownHtml)
+            .replace("&nbsp;", " ")
+            .replace(HTML_TAG) { if (it.groupValues[2].equals("img", ignoreCase = true)) it.value else "" }
+            .contains(HTML_VISIBLE)
+    return copy(
+        body = ownBody.ifBlank { body },
+        bodyHtml = if (htmlRemains) ownHtml else bodyHtml,
+        bodyQuoteStart = if (ownBody.isBlank()) bodyQuoteStart else null,
+    )
 }
 
 // Whether a reply to this message has anything to quote.

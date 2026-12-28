@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -43,7 +44,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -61,6 +61,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -143,7 +144,7 @@ internal fun CalendarRouteContent(
                 // The canvas shows through between the cards.
                 containerColor = MaterialTheme.colorScheme.background,
                 // Deleting an event offers an Undo here.
-                snackbarHost = { SnackbarHost(snackbarHost) },
+                snackbarHost = { MeronSnackbarHost(snackbarHost) },
                 topBar = {
                     TopAppBar(
                         colors = canvasAppBarColors(scrolled),
@@ -428,7 +429,8 @@ private fun MonthGrid(
                                 .weight(1f)
                                 .height(50.dp)
                                 .clip(RoundedCornerShape(12.dp))
-                                .clickable { onSelect(day) },
+                                .selectable(selected = isSelected, role = Role.Button) { onSelect(day) }
+                                .semantics { contentDescription = formatDate(localMidnight(day) * 1000, DateStyle.WeekdayDate) },
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
                     ) {

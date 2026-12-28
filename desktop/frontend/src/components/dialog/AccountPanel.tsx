@@ -5,13 +5,14 @@ import { Upload, Download, Trash2, Camera, KeyRound, Server } from 'lucide-react
 import { importOpml, exportOpml } from '../../states/feeds'
 import { BackupPassphraseDialog } from './BackupPassphraseDialog'
 import { showToast, ui$, type SetupMode } from '../../states/ui'
-import { onServerProfile } from '../../lib/profileStorage'
+import { onMeronServer } from '../../lib/gateway'
 import {
   accountsLocked,
   deleteAccount,
   isLocalAccountId,
   LOCAL_ACCOUNT_ID,
   mailboxesAddable,
+  offersFeeds,
 } from '../../states/accounts'
 import { loadFolders } from '../../states/mailFolders'
 import type { Account } from '../../types'
@@ -100,12 +101,13 @@ export function AccountPanel({ account }: { account: Account }) {
   const { t } = useTranslation()
   const { isRSS, isLocal, displayName, subtitle } = accountMeta(account, t)
   const locked = useValue(accountsLocked)
-  // A mailbox on a server profile is reconnected and removed there, where
+  // A mailbox on a Meron server is reconnected and removed there, where
   // the server lets its users add them; its feeds and folders stay as kept,
   // and so does the mailbox its users sign in with (server/workers.go).
-  const serverSignIn = onServerProfile() && account.id === SERVER_SIGN_IN_ACCOUNT_ID
+  const serverSignIn = onMeronServer() && account.id === SERVER_SIGN_IN_ACCOUNT_ID
   const mailboxEditable = useValue(mailboxesAddable) && !isRSS && !isLocal && !serverSignIn
-  const removable = mailboxEditable || !locked
+  const feeds = useValue(offersFeeds)
+  const removable = mailboxEditable || !locked || (isRSS && feeds)
   const [avatarFile, setAvatarFile] = useState<File | null>(null)
   const { avatarBusy, persistAvatarFile, persistAvatarUrl } = useAccountAvatar(account.id)
 
@@ -200,6 +202,7 @@ export function AccountPanel({ account }: { account: Account }) {
       )}
 
       {isLocal && <LocalStorageGroup />}
+      {!isLocal && !isRSS && !onMeronServer() && <KeyFileNotice />}
 
       {account.needs_reconnect &&
         mailboxEditable &&
@@ -390,4 +393,22 @@ function LocalStorageGroup() {
       )}
     </SettingsGroup>
   )
+}
+
+/** Said where a password is kept with its key beside it, for want of a system keyring. */
+function KeyFileNotice() {
+  const { t } = useTranslation()
+  const [shown, setShown] = useState(false)
+  useEffect(() => {
+    let alive = true
+    void invoke<{ keyFile?: boolean }>('core.status')
+      .then((status) => {
+        if (alive) setShown(!!status?.keyFile)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [])
+  return shown ? <p className="px-1 text-xs text-secondary">{t('settings.sections.keyFileNotice')}</p> : null
 }

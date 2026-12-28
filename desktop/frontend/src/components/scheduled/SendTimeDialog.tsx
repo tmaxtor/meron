@@ -1,5 +1,6 @@
 import { useId, useState } from 'react'
 import { toDateInputValue } from '../../lib/date'
+import { onMeronServer } from '../../lib/gateway'
 import { useTranslation } from '../../lib/i18n'
 import { Dialog } from '../dialog/Dialog'
 import { TextInput } from '../field/Field'
@@ -34,12 +35,16 @@ function localMoment(date: string, time: string): Date | null {
   return moment
 }
 
+/** Asks for a time to send mail at or, with a `heading` of its own, for
+ *  something else. */
 export function SendTimeDialog({
   sendAt,
+  heading: purpose,
   onClose,
   onConfirm,
 }: {
   sendAt?: number
+  heading?: string
   onClose: () => void
   onConfirm: (time: number) => void
 }) {
@@ -54,7 +59,7 @@ export function SendTimeDialog({
   const [time, setTime] = useState(() => timeInputValue(initial))
   const [invalid, setInvalid] = useState(false)
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
-  const title = scheduled(sendAt === undefined ? 'sendLater' : 'reschedule')
+  const title = purpose ?? scheduled(sendAt === undefined ? 'sendLater' : 'reschedule')
 
   return (
     <Dialog aria-labelledby={heading} onClose={onClose} className="w-96 max-w-[calc(100%-2rem)] p-5">
@@ -103,7 +108,8 @@ export function SendTimeDialog({
             {scheduled('invalidTime')}
           </p>
         )}
-        <p className="text-sm text-secondary">{scheduled('timing')}</p>
+        {/* A Meron server sends it on time, with this app closed too. */}
+        {!purpose && !onMeronServer() && <p className="text-sm text-secondary">{scheduled('timing')}</p>}
         <div className="flex justify-end gap-2">
           <button type="button" className="rounded-lg px-3 py-2 text-sm hover:bg-hover" onClick={onClose}>
             {t('buttons.cancel')}

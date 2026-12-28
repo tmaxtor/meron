@@ -23,6 +23,8 @@ type nativeLabels struct {
 	trayCompose, trayShow, trayHide, trayHideTooltip, trayQuit string
 	newMessage, newMessageCount, noSubject, unknownSender      string
 	copyCode                                                   string
+	// By kind of attachment: what a chat message without words is.
+	chatKinds map[string]string
 }
 
 var (
@@ -49,6 +51,14 @@ func (a *App) setNativeLabels(payload map[string]any) (any, error) {
 	set := func(field *string, key string) {
 		if value, ok := payload[key].(string); ok && value != "" {
 			*field = value
+		}
+	}
+	if kinds, ok := payload["chatKinds"].(map[string]any); ok {
+		currentLabels.chatKinds = map[string]string{}
+		for kind, label := range kinds {
+			if label, ok := label.(string); ok {
+				currentLabels.chatKinds[kind] = label
+			}
 		}
 	}
 	set(&currentLabels.language, "language")
@@ -210,9 +220,12 @@ func (a *App) handleSidecarEvent(name string, detail any) {
 	switch name {
 	case "ready":
 		a.checkProtocolVersion(detail)
+		a.notePasswordStore(detail)
+		a.coreRestart.recovered(a)
 		return
 	case "core.fatal":
 		a.recordCoreError(detail)
+		a.coreRestart.gaveUp(a)
 		return
 	// Another Meron app is waiting for the accounts and the user asked there
 	// for this one to quit: quit for real, as the tray's Quit does.
@@ -236,6 +249,8 @@ func (a *App) handleSidecarEvent(name string, detail any) {
 				a.logf("sync.status error: %s", msg)
 			}
 		}
+	case "chat.arrived", "chat.settled":
+		a.handleChatEvent(localProfileID, name, detail)
 	case "sync.applied":
 		a.requestNotificationReconcile()
 	}
@@ -346,8 +361,8 @@ func (a *App) openThreadFromNotification(account, threadID string) {
 	}
 	a.logf("notification clicked: account=%s, threadID=%s", account, threadID)
 	a.showMainWindow()
-	// Reminder targets use the same native activation path to focus the app.
-	if account == reminderNotificationAccount {
+	// A reminder of no mail uses the same native activation path to focus the app.
+	if account == reminderNotificationAccount && !reminderOpensMail(threadID) {
 		return
 	}
 	if click, ok := clickForOpenProfile(detail); ok {
@@ -383,7 +398,8 @@ func clickForOpenProfile(detail map[string]string) (map[string]string, bool) {
 
 // consumePendingNotificationClicks hands the frontend the clicks that came
 // before it listened, once it does: later clicks reach it as events.
-// A reminder's click only shows the window, so it is not handed on.
+// The click of a reminder of no mail only shows the window, so it is not
+// handed on.
 func (a *App) consumePendingNotificationClicks() []map[string]string {
 	a.notificationClickMu.Lock()
 	a.notificationClickListened = true
@@ -392,7 +408,7 @@ func (a *App) consumePendingNotificationClicks() []map[string]string {
 	a.notificationClickMu.Unlock()
 	clicks := []map[string]string{}
 	for _, detail := range pending {
-		if click, ok := clickForOpenProfile(detail); ok && detail["account"] != reminderNotificationAccount {
+		if click, ok := clickForOpenProfile(detail); ok && (detail["account"] != reminderNotificationAccount || reminderOpensMail(detail["threadId"])) {
 			detail = click
 			clicks = append(clicks, detail)
 		}

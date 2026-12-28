@@ -1,6 +1,13 @@
-import type { Locator, Page } from '@playwright/test'
+import { test, type Locator, type Page } from '@playwright/test'
 
-/** Calls a backend command through the page's own Wails bridge (lib/bridge.ts). */
+/** The key the app's shortcuts take: Playwright's WebKit passes for Safari on a Mac,
+ *  and the other browsers tell where they run. */
+export const modKey = () => {
+  const onMac = process.platform === 'darwin' && !process.env.PW_TEST_CONNECT_WS_ENDPOINT
+  return onMac || test.info().project.name === 'webkit' ? 'Meta' : 'Control'
+}
+
+/** Calls a backend command through the page's own bridge (lib/bridge.ts). */
 export async function invoke<T = unknown>(page: Page, command: string, payload: Record<string, unknown> = {}) {
   await page.waitForFunction(() => typeof (window as any).go?.main?.App?.Invoke === 'function')
   return page.evaluate(

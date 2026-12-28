@@ -302,6 +302,7 @@ async fn seeded_engine_with(host: SeedHost) -> std::sync::Arc<meron_core::engine
                     to: to.into(),
                     message_id: format!("<m{uid}@example.com>"),
                     body: body.into(),
+                    mailing_list: Some(false),
                     // The layout the reply's card lists, too big to keep, so
                     // no read downloads the message again for it.
                     attachments: if uid == 11 {
@@ -331,6 +332,24 @@ async fn seeded_engine_with(host: SeedHost) -> std::sync::Arc<meron_core::engine
         seed_creds("ada@example.com", "fictional-password"),
     );
     engine
+}
+
+/// Who Linus's reply to Grace went to, which the other fixtures leave out: a
+/// reaction to it goes to him, copying Ada.
+#[allow(dead_code)] // Used by the reaction fixtures only.
+fn seed_recipients(engine: &meron_core::engine::Engine) {
+    engine
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            r#"UPDATE messages SET json = json_set(json, '$.to', json('[
+                 {"name":"Grace Sample","addr":"grace@example.org"},
+                 {"name":"Ada Example","addr":"ada@example.com"}]'))
+               WHERE account = 'grace@example.org' AND folder = 'INBOX' AND uid = 11"#,
+            [],
+        )
+        .unwrap();
 }
 
 /// Grace's mail and the feed items, each as `[seen, starred]` by
@@ -860,6 +879,13 @@ fn seed_contact_notes(engine: &meron_core::engine::Engine) {
     let db = engine.db.lock().unwrap();
     let note = serde_json::json!("Shares seedlings in spring");
     meron_core::store::setting_set(&db, "contact_note:ada@example.com", &note).unwrap();
+}
+
+/// The muted conversations.
+#[allow(dead_code)] // Used by the mute fixture only.
+fn mute_state(engine: &meron_core::engine::Engine) -> serde_json::Value {
+    let muted = meron_core::store::muted_threads(&engine.db.lock().unwrap()).unwrap();
+    serde_json::json!(muted.into_iter().collect::<std::collections::BTreeSet<_>>())
 }
 
 /// The contact notes and the theme: what a note command changed.

@@ -8,9 +8,11 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.util.Log
+import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
@@ -21,6 +23,7 @@ import androidx.lifecycle.lifecycleScope
 import jp.nonbili.meron.ui.AttachmentOpenResult
 import jp.nonbili.meron.ui.GoogleDeviceAccount
 import jp.nonbili.meron.ui.GoogleDeviceAccountResult
+import jp.nonbili.meron.ui.MailTranslator
 import jp.nonbili.meron.ui.ManagedTokenRefresh
 import jp.nonbili.meron.ui.MobileHost
 import jp.nonbili.meron.ui.OAuthRedirectListening
@@ -33,6 +36,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.util.UUID
 
 private const val PENDING_SAVE_STATE_KEY = "meron.pending-document-save"
 private const val PENDING_SAVE_PATH_KEY = "path"
@@ -42,6 +46,7 @@ class AndroidPlatformServices(
     private val activity: ComponentActivity,
 ) : PlatformServices {
     private var pendingPick: ((PickedFile?) -> Unit)? = null
+    private var pendingPicks: ((List<PickedFile>) -> Unit)? = null
     private val pendingSaveDir = File(activity.cacheDir, "pending-saves").apply { mkdirs() }.canonicalFile
     private var pendingSaveFile: File? =
         activity.savedStateRegistry
@@ -54,6 +59,7 @@ class AndroidPlatformServices(
     private var pendingSaveStarting = false
 
     init {
+        pruneAttachmentCache(File(activity.cacheDir, ATTACHMENT_CACHE_DIR), System.currentTimeMillis())
         pendingSaveDir.listFiles()?.forEach { file ->
             if (file.canonicalFile != pendingSaveFile) file.delete()
         }
@@ -69,6 +75,15 @@ class AndroidPlatformServices(
             val callback = pendingPick
             pendingPick = null
             callback?.invoke(uri?.toPickedFile())
+        }
+
+    private val openDocuments =
+        activity.registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            val callback = pendingPicks ?: return@registerForActivityResult
+            pendingPicks = null
+            activity.lifecycleScope.launch {
+                callback(withContext(Dispatchers.IO) { uris.mapNotNull { it.toPickedFile() } })
+            }
         }
 
     private val createDocument =
@@ -122,6 +137,13 @@ class AndroidPlatformServices(
             }
         }
 
+    override val deviceContacts = AndroidDeviceContacts(activity)
+
+    override val voiceRecorder =
+        if (activity.packageManager.hasSystemFeature(PackageManager.FEATURE_MICROPHONE)) AndroidVoiceRecorder(activity) else null
+
+    override val soundPlayer = AndroidSoundPlayer(activity.applicationContext)
+
     override fun openUrl(url: String) {
         if (!tryOpenUrl(url)) Toast.makeText(activity, R.string.mobile_android_link_open_failed, Toast.LENGTH_SHORT).show()
     }
@@ -134,6 +156,8 @@ class AndroidPlatformServices(
         }.isSuccess
 
     override val mailTranslator = createAndroidMailTranslator(activity)
+
+    override val meronpanTranslator: MailTranslator = MeronpanTranslator(activity)
 
     override fun openOAuthUrl(
         url: String,
@@ -170,7 +194,13 @@ class AndroidPlatformServices(
         mimeType: String,
         label: String,
     ) {
-        shareFile(bytes, "$label.${mimeType.substringAfter('/', "png")}", mimeType)
+        val extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "png"
+        val name = if (label.endsWith(".$extension", ignoreCase = true)) label else "$label.$extension"
+        // A path of its own: another file of that name must not take its place
+        // while it is on the clipboard.
+        val uri = writeBytesToAttachmentCache(activity, bytes, "${UUID.randomUUID()}-$name")
+        val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newUri(activity.contentResolver, label, uri))
     }
 
     override fun shareFile(
@@ -186,9 +216,10 @@ class AndroidPlatformServices(
         fileName: String,
         mimeType: String,
     ): AttachmentOpenResult {
-        if (!isSafeAttachmentToOpen(fileName, mimeType)) return AttachmentOpenResult.Blocked
+        val type = resolvedOpenMimeType(fileName, mimeType, MimeTypeMap.getSingleton()::getMimeTypeFromExtension)
+        if (!isSafeAttachmentToOpen(fileName, type)) return AttachmentOpenResult.Blocked
         val uri = writeBytesToAttachmentCache(activity, bytes, fileName)
-        val intent = openFileIntent(uri, mimeType)
+        val intent = openFileIntent(uri, type)
         return if (runCatching { activity.startActivity(intent) }.isSuccess) AttachmentOpenResult.Opened else AttachmentOpenResult.Unsupported
     }
 
@@ -245,6 +276,14 @@ class AndroidPlatformServices(
         openDocument.launch(mimeTypes.ifEmpty { listOf("*/*") }.toTypedArray())
     }
 
+    override fun pickFiles(
+        mimeTypes: List<String>,
+        onPicked: (List<PickedFile>) -> Unit,
+    ) {
+        pendingPicks = onPicked
+        openDocuments.launch(mimeTypes.ifEmpty { listOf("*/*") }.toTypedArray())
+    }
+
     override fun pickImage(onPicked: (PickedFile?) -> Unit) {
         pickFile(listOf("image/*"), onPicked)
     }
@@ -280,10 +319,33 @@ private fun writeBytesToAttachmentCache(
     bytes: ByteArray,
     fileName: String,
 ): Uri {
-    val dir = File(activity.cacheDir, "attachments").apply { mkdirs() }
-    val file = File(dir, fileName.ifBlank { "meron-file" })
+    val dir = File(activity.cacheDir, ATTACHMENT_CACHE_DIR).apply { mkdirs() }
+    val file = File(dir, attachmentCacheName(fileName))
     file.writeBytes(bytes)
     return FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
+}
+
+private const val ATTACHMENT_CACHE_DIR = "attachments"
+private const val ATTACHMENT_CACHE_MS = 24 * 60 * 60 * 1000L
+
+/** A name from a mail as one of a file in the cache: never a path out of it. */
+internal fun attachmentCacheName(fileName: String): String =
+    fileName
+        .replace('/', '_')
+        .replace('\\', '_')
+        .trim()
+        .takeUnless { it.isEmpty() || it == "." || it == ".." }
+        ?: "meron-file"
+
+/** Drops what was opened, shared or copied over a day ago. Not sooner: the app
+ *  it was given to may still read it, and a copied image is read when pasted. */
+internal fun pruneAttachmentCache(
+    dir: File,
+    now: Long,
+) {
+    dir.listFiles().orEmpty().forEach { file ->
+        if (now - file.lastModified() > ATTACHMENT_CACHE_MS) file.delete()
+    }
 }
 
 internal fun openFileIntent(
@@ -305,6 +367,19 @@ internal fun createDocumentIntent(
         .addCategory(Intent.CATEGORY_OPENABLE)
         .setType(mimeType)
         .putExtra(Intent.EXTRA_TITLE, fileName.ifBlank { "meron-file" })
+
+/** The type to open a file as. Some senders label every file as generic binary,
+ *  which no viewer claims, so then the extension decides. */
+internal fun resolvedOpenMimeType(
+    fileName: String,
+    mimeType: String,
+    typeForExtension: (String) -> String?,
+): String {
+    val mime = mimeType.substringBefore(';').trim().lowercase()
+    if (mime.isNotEmpty() && mime != "application/octet-stream") return mimeType
+    val extension = fileName.substringAfterLast('.', "").lowercase()
+    return typeForExtension(extension) ?: "application/octet-stream"
+}
 
 internal fun isSafeAttachmentToOpen(
     fileName: String,
@@ -347,8 +422,10 @@ internal fun describeCoreLoadFailure(context: Context): String {
 class AndroidMobileHost(
     private val activity: ComponentActivity,
     /** The open profile, whose mail the app's own events are. */
-    private val profileId: String = jp.nonbili.meron.ui.LOCAL_PROFILE_ID,
+    override val profileId: String = jp.nonbili.meron.ui.LOCAL_PROFILE_ID,
 ) : MobileHost {
+    override val deviceCore = if (profileId == jp.nonbili.meron.ui.LOCAL_PROFILE_ID) null else JniMeronCore()
+
     private companion object {
         const val GOOGLE_AUTH_LOG_TAG = "Meron.GoogleAuth"
 
@@ -535,5 +612,11 @@ class AndroidMobileHost(
         expiresAtEpochSeconds: Long,
     ) {
         GoogleAccountManagerAuth.recordExpiry(activity, accountId, expiresAtEpochSeconds)
+    }
+
+    override fun isManagedGoogleAccount(accountId: String): Boolean = GoogleAccountManagerAuth.managedAccountName(activity, accountId) != null
+
+    override fun forgetManagedGoogleAccount(accountId: String) {
+        GoogleAccountManagerAuth.unregister(activity, accountId)
     }
 }

@@ -112,36 +112,25 @@ it('pins a reading toggle and changes HTML and plain text bodies in either inter
     fireEvent.click(toggle)
     const moon = view.getByRole('button', { name: showDark })
     expect(moon.querySelector('svg.lucide-moon')).not.toBeNull()
+    expect(settings$.messageBodyAppearance.peek()).toBeNull()
 
-    const frame = view.container.querySelector('iframe')!
-    const doc = new DOMParser().parseFromString(frame.getAttribute('srcdoc')!, 'text/html')
-    // A styled HTML message needs the existing dark-body rendering path.
-    doc.body.style.backgroundColor = '#fff'
-    Object.defineProperty(doc, 'readyState', { value: 'interactive' })
-    Object.defineProperty(doc.documentElement, 'clientWidth', { value: 300 })
-    Object.defineProperty(frame, 'contentDocument', { get: () => doc })
-    fireEvent.load(frame)
-    await waitFor(() => expect(frame.style.visibility).toBe('visible'))
-    expect(doc.documentElement.hasAttribute(DARKENED_ATTR)).toBe(false)
-
+    // In v0.7+, HTML bodies render in an isolated frame configured via messageBodyAppearance.
     fireEvent.click(moon)
     const sun = view.getByRole('button', { name: showLight })
     expect(sun.querySelector('svg.lucide-sun')).not.toBeNull()
-    await waitFor(() => expect(doc.documentElement.hasAttribute(DARKENED_ATTR)).toBe(true))
+    expect(settings$.messageBodyAppearance.peek()).toBe('dark')
     expect(document.documentElement.classList.contains('dark')).toBe(false)
 
     act(() => settings$.themeId.set('dark'))
     fireEvent.click(sun)
     expect(view.getByRole('button', { name: showDark }).querySelector('svg.lucide-moon')).not.toBeNull()
-    await waitFor(() => expect(doc.documentElement.hasAttribute(DARKENED_ATTR)).toBe(false))
-    expect(doc.documentElement.style.getPropertyValue('color-scheme')).toBe('light')
+    expect(settings$.messageBodyAppearance.peek()).toBe('light')
     expect(document.documentElement.classList.contains('dark')).toBe(true)
 
-    doc.body.style.backgroundColor = '#111'
     fireEvent.click(view.getByRole('button', { name: showDark }))
-    expect(doc.documentElement.hasAttribute(DARKENED_ATTR)).toBe(false)
+    expect(settings$.messageBodyAppearance.peek()).toBe('dark')
     fireEvent.click(view.getByRole('button', { name: showLight }))
-    expect(doc.documentElement.hasAttribute(DARKENED_ATTR)).toBe(true)
+    expect(settings$.messageBodyAppearance.peek()).toBe('light')
 
     act(() => thread$.conversationModeOverrides.local.set('plain'))
     await waitFor(() => expect(view.container.querySelector('iframe')).toBeNull())

@@ -1,7 +1,16 @@
 import { useEffect, useRef, useState } from 'react'
 import type { MouseEvent } from 'react'
 import { useTranslation } from '../../lib/i18n'
-import { AlertCircle, ChevronDown, ExternalLink, Loader2, MoreHorizontal, Paperclip, Star } from 'lucide-react'
+import {
+  AlertCircle,
+  ChevronDown,
+  ExternalLink,
+  Loader2,
+  MoreHorizontal,
+  Paperclip,
+  SmilePlus,
+  Star,
+} from 'lucide-react'
 
 import { openDraftCompose, openMessageTab } from '../../states/compose'
 import { retrySend } from '../../states/quickReplySend'
@@ -10,6 +19,7 @@ import type { Message } from '../../types'
 import { targetWithin, useDismissOnOutside } from '../menu/useDismissOnOutside'
 import { Avatar } from '../avatar/Avatar'
 import { AddressRow } from './AddressList'
+import { ForwardedMark } from './ForwardedMark'
 import { RemoteContentButton } from './RemoteContentButton'
 import { CryptoBadge } from '../crypto/CryptoBadge'
 import { FrostedBand } from './FrostedBand'
@@ -118,10 +128,10 @@ export function MessageRow({
   const stamp = formatMessageStamp(message.date, view.showOriginalDate)
   const fullStamp = formatFullTimestamp(message.date)
 
-  const openActionsMenu = (event: MouseEvent<HTMLButtonElement>) => {
+  const openActionsMenu = (event: MouseEvent<HTMLButtonElement>, reactOnly = false) => {
     event.stopPropagation()
     const rect = event.currentTarget.getBoundingClientRect()
-    thread$.messageContextMenu.set({ x: rect.right, y: rect.bottom + 4, message })
+    thread$.messageContextMenu.set({ x: rect.right, y: rect.bottom + 4, message, reactOnly })
   }
   const openMessageOrDraftTab = (event: MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation()
@@ -210,6 +220,7 @@ export function MessageRow({
           {draftBadge}
           {message.has_attachments && <Paperclip size={12} />}
           {message.starred && <Star size={12} className="fill-amber-500 text-amber-500" />}
+          {message.forwarded && <ForwardedMark size={12} />}
           <CryptoBadge
             crypto={message.crypto}
             accountId={message.account_id}
@@ -344,6 +355,7 @@ export function MessageRow({
             {draftBadge}
             {message.has_attachments && <Paperclip size={12} />}
             {message.starred && <Star size={12} className="fill-amber-500 text-amber-500" />}
+            {message.forwarded && <ForwardedMark size={12} />}
             <CryptoBadge
               crypto={message.crypto}
               accountId={message.account_id}
@@ -361,6 +373,17 @@ export function MessageRow({
             />
             <span title={fullStamp}>{stamp}</span>
             {statusIcon}
+            {message.can_react && (
+              <button
+                type="button"
+                title={t('chat.actions.react')}
+                aria-label={t('chat.actions.react')}
+                onClick={(event) => openActionsMenu(event, true)}
+                className="flex h-5 w-5 items-center justify-center rounded text-secondary hover:bg-black/[0.05] hover:text-primary dark:hover:bg-white/[0.08] cursor-pointer transition-colors"
+              >
+                <SmilePlus size={12} />
+              </button>
+            )}
             <button
               type="button"
               title={isDraft ? t('chat.actions.openDraft') : t('threads.actions.openInNewTab')}
@@ -374,7 +397,7 @@ export function MessageRow({
               type="button"
               title={t('common.more')}
               aria-label={t('chat.moreMessageActions')}
-              onClick={openActionsMenu}
+              onClick={(event) => openActionsMenu(event)}
               className="flex h-5 w-5 items-center justify-center rounded text-secondary hover:bg-black/[0.05] hover:text-primary dark:hover:bg-white/[0.08] cursor-pointer transition-colors"
             >
               <MoreHorizontal size={13} />

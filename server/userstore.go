@@ -33,6 +33,8 @@ type User struct {
 	// of their sessions is around (background.go); unset, the server's
 	// setting (MERON_SERVER_BACKGROUND) decides.
 	Background *bool `json:"background,omitempty"`
+	// TimeZone is the user's, as their apps last said (timezone.go).
+	TimeZone string `json:"time_zone,omitempty"`
 }
 
 // backgroundAllowed reports whether the gateway may work for user in the
@@ -67,13 +69,16 @@ type Users struct {
 	keys *Keys
 	now  func() time.Time
 	mu   sync.Mutex
+	// maxMailboxes bounds each user's mailboxes, the one they sign in with
+	// among them (Config.MaxMailboxes).
+	maxMailboxes int
 	// iterations is vaultIterations and loginIterations unless set; fewer
 	// in tests.
 	iterations int
 }
 
 func newUsers(data string, keys *Keys) *Users {
-	return &Users{data: data, keys: keys, now: time.Now}
+	return &Users{data: data, keys: keys, now: time.Now, maxMailboxes: defaultMaxMailboxes}
 }
 
 var validUserID = regexp.MustCompile(`^[0-9a-f]{32}$`)

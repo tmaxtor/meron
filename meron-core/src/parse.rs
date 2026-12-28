@@ -65,6 +65,10 @@ pub struct Message {
     /// which reads as "unknown" and leaves the address match in charge.
     #[serde(default)]
     pub delivered: bool,
+    /// Whether the message came through a mailing list or bulk sender (see
+    /// [`from_mailing_list`]); `None` for rows cached before this was read.
+    #[serde(default)]
+    pub mailing_list: Option<bool>,
     /// Send time as Unix epoch seconds (0 when the `Date` header is absent or
     /// unparseable). The frontend formats it for display in local time.
     pub date: i64,
@@ -85,6 +89,10 @@ pub struct Message {
     /// an invitation (or an update, cancellation or reply to one).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invite: Option<crate::calendar::Invite>,
+    /// The emoji, when the message is a reaction to the one it answers (see
+    /// [`crate::reaction`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reaction: Option<String>,
     /// OpenPGP facts (encrypted, signed, problems), when there are any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crypto: Option<crate::openpgp::mime::CryptoStatus>,
@@ -93,6 +101,10 @@ pub struct Message {
     /// reopened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_sign: Option<bool>,
+    /// The message a saved draft forwards (`engine::DRAFT_FORWARDS_HEADER`);
+    /// only read when a draft is reopened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_forwards: Option<crate::engine::DraftForwards>,
     /// Keys this message announced or carried, for the store to record.
     /// Never persisted: the store keeps them in its own tables.
     #[serde(skip)]
@@ -110,6 +122,19 @@ impl FoundKeys {
     pub fn is_empty(&self) -> bool {
         self.announced.is_empty() && self.attached.is_empty()
     }
+}
+
+/// Whether these headers are a mailing list's or a bulk sender's: a reply to
+/// everyone on such a message may reach far more people than it names.
+pub(crate) fn from_mailing_list(headers: &[MailHeader]) -> bool {
+    ["List-Id", "List-Post", "List-Unsubscribe"]
+        .iter()
+        .any(|name| headers.get_first_value(name).is_some())
+        || headers.get_first_value("Precedence").is_some_and(|value| {
+            ["list", "bulk"]
+                .iter()
+                .any(|kind| value.trim().eq_ignore_ascii_case(kind))
+        })
 }
 
 impl Message {
@@ -229,6 +254,7 @@ pub(crate) fn parse_message_with(
     let delivered = ["Return-Path", "Delivered-To", "X-Original-To"]
         .iter()
         .any(|name| headers.get_first_value(name).is_some());
+    let mailing_list = Some(from_mailing_list(headers));
     let (sources, invite) = match content {
         Some(part) => (body_sources(part), calendar_invite(part)),
         None => (
@@ -238,6 +264,21 @@ pub(crate) fn parse_message_with(
             },
             None,
         ),
+    };
+
+    let reaction = content.and_then(crate::reaction::reaction_of);
+    // Without a text part beside it, the reaction's JSON would be the body.
+    let sources = match &reaction {
+        Some(emoji)
+            if sources.html.is_none()
+                && content.is_some_and(|part| find_text_part(part, "text/plain").is_none()) =>
+        {
+            BodySources {
+                plain: Some(emoji.clone()),
+                html: None,
+            }
+        }
+        _ => sources,
     };
 
     let mut attachments = Vec::new();
@@ -298,7 +339,7 @@ pub(crate) fn parse_message_with(
     };
     let preview = preview_of(&body);
 
-    Message {
+    let mut message = Message {
         subject,
         from_name,
         from_addr,
@@ -309,6 +350,7 @@ pub(crate) fn parse_message_with(
         message_id,
         references,
         delivered,
+        mailing_list,
         date,
         body,
         body_html,
@@ -316,17 +358,27 @@ pub(crate) fn parse_message_with(
         preview,
         attachments,
         invite,
+        reaction,
         crypto: opened.status,
         // An encrypted draft keeps it inside the encryption.
         draft_sign: inner_mail
             .as_ref()
             .and_then(|inner| crate::openpgp::outgoing::draft_sign(&inner.headers))
             .or_else(|| crate::openpgp::outgoing::draft_sign(headers)),
+        draft_forwards: inner_mail
+            .as_ref()
+            .and_then(|inner| crate::engine::draft_forwards(&inner.headers))
+            .or_else(|| crate::engine::draft_forwards(headers)),
         found_keys: FoundKeys {
             announced: opened.announced,
             attached: opened.attached,
         },
+    };
+    // Shown as an emoji on another message, its files would be out of reach.
+    if message.has_attachments() {
+        message.reaction = None;
     }
+    message
 }
 
 /// Decrypted attachments are readable by the user only.
@@ -532,6 +584,94 @@ fn collect_attachments(
         oversized,
         url: None,
     });
+}
+
+/// The files of a saved draft ([`draft_files`]).
+pub(crate) struct DraftFiles {
+    pub files: Vec<crate::smtp::AttachmentInput>,
+    /// Whether the draft was saved encrypted.
+    pub encrypted: bool,
+}
+
+/// The files attached to the draft `raw`, with their content, as the reader
+/// lists them. Images its HTML shows are part of that text, not files. Fails
+/// when the draft can't be opened, rather than report none.
+pub(crate) fn draft_files(
+    raw: &[u8],
+    ring: &crate::openpgp::keyring::Keyring,
+) -> anyhow::Result<DraftFiles> {
+    use crate::openpgp::mime::Content;
+    let mail = parse_mail(raw)?;
+    let (_, from_addr) = from_of(&mail.headers);
+    let opened = crate::openpgp::mime::open(&mail, &from_addr, ring);
+    let inner;
+    let content = match &opened.content {
+        Content::Outer => &mail,
+        Content::SignedPart => mail.subparts.first().unwrap_or(&mail),
+        Content::Inner {
+            bytes,
+            signed_inside,
+        } => {
+            inner = parse_mail(bytes)?;
+            match inner.subparts.first() {
+                Some(signed) if *signed_inside => signed,
+                _ => &inner,
+            }
+        }
+        Content::Nothing => anyhow::bail!("it is encrypted and can't be opened"),
+    };
+    let html = body_sources(content).html.unwrap_or_default();
+    let own_keys = crate::openpgp::mime::sender_key_files(content, &from_addr);
+    let mut files = Vec::new();
+    collect_draft_files(content, &html, &mut files)?;
+    files
+        .retain(|file| !(file.mime == "application/pgp-keys" && own_keys.contains(&file.filename)));
+    Ok(DraftFiles {
+        files,
+        encrypted: opened.status.is_some_and(|status| status.encrypted),
+    })
+}
+
+fn collect_draft_files(
+    part: &ParsedMail,
+    html: &str,
+    out: &mut Vec<crate::smtp::AttachmentInput>,
+) -> anyhow::Result<()> {
+    for sub in &part.subparts {
+        collect_draft_files(sub, html, out)?;
+    }
+    if !part.subparts.is_empty() {
+        return Ok(());
+    }
+    let mime = part.ctype.mimetype.to_ascii_lowercase();
+    let disposition = part.get_content_disposition();
+    let explicit = disposition.disposition == DispositionType::Attachment;
+    let filename = disposition
+        .params
+        .get("filename")
+        .or_else(|| part.ctype.params.get("name"));
+    if !is_attachment_part(&mime, explicit, filename.is_some()) {
+        return Ok(());
+    }
+    let shown = part
+        .headers
+        .get_first_value("Content-ID")
+        .is_some_and(|id| {
+            let id = id.trim().trim_matches(['<', '>']);
+            !id.is_empty() && html.contains(&format!("cid:{id}"))
+        });
+    if shown {
+        return Ok(());
+    }
+    out.push(crate::smtp::AttachmentInput {
+        filename: filename
+            .map(|name| decode_words(&format!(" {name}")))
+            .unwrap_or_else(|| "attachment".to_string()),
+        mime,
+        data: STANDARD.encode(part.get_body_raw()?),
+        ..Default::default()
+    });
+    Ok(())
 }
 
 #[cfg(test)]

@@ -14,17 +14,20 @@ import { CertificateTrustDialog } from './components/dialog/CertificateTrustDial
 import { configurationRefresh } from './lib/configurationRefresh'
 import { CONVERSATION_PAGE_SIZE } from './lib/pagination'
 import { TagDialog } from './components/dialog/TagDialog'
+import { ReminderTimeDialog } from './components/tasks/TaskOrReminderItems'
 import { invoke, invokeRetryingTimeout } from './lib/bridge'
-import i18n, { resolveI18nLanguageFromWebLocale, useTranslation } from './lib/i18n'
-import { isMac, type Chord } from './lib/shortcuts'
+import i18n, { useTranslation } from './lib/i18n'
+import { eventChord, isMac, setWindowShortcuts, type Chord } from './lib/shortcuts'
 import { closeTopEscapeLayer } from './lib/useEscapeKey'
 import { accounts$ } from './states/accounts'
 import { closeComposeTabKeepingDraft, closeMessageTab, jumpToMessage } from './states/compose'
 import { COMPOSE_TABS_KEY, TAB_VIEW_KEY, compose$ } from './states/composeState'
 import { getComposeSession, closeComposeSessionKeepingDraft } from './states/composeSessions'
 import { loadThread, mail$, normalizeMessageId } from './states/mail'
+import { settleReactions } from './states/reactions'
 import { ensureThreadData } from './states/threadData'
-import { hydrateSettings, SETTINGS_DB_KEYS, settings$, watchSystemAppearance } from './states/settings'
+import { loadSendLater } from './states/scheduled'
+import { appLanguage, hydrateSettings, SETTINGS_DB_KEYS, watchSystemAppearance } from './states/settings'
 import { openThreadSearch } from './states/thread'
 import { restoreThreadView, type ThreadViewSnapshot } from './states/threadView'
 import { modalOpen, ui$ } from './states/ui'
@@ -65,7 +68,7 @@ export function ThreadWindow({ session }: { session: string }) {
     setAttempt((value) => value + 1)
   }, [])
   const editorExists = useValue(() => !!editorTabId && compose$.tabs.get().some((tab) => tab.id === editorTabId))
-  const language = useValue(settings$.language)
+  const language = useValue(appLanguage)
   const tagThreadId = useValue(ui$.tagThreadId)
   const subject = useValue(() =>
     editorTabId
@@ -85,7 +88,7 @@ export function ThreadWindow({ session }: { session: string }) {
   }, [session, editorTabId, editorExists])
 
   useEffect(() => {
-    void i18n.changeLanguage(language || resolveI18nLanguageFromWebLocale(navigator.language) || 'en')
+    void i18n.changeLanguage(language)
   }, [language])
   useEffect(() => {
     void invoke('threadWindow.setReady', { session, ready, error: ready ? '' : error }).catch(console.error)
@@ -125,6 +128,7 @@ export function ThreadWindow({ session }: { session: string }) {
               thread_id: data.thread_id,
               limit: CONVERSATION_PAGE_SIZE,
             }),
+        loadSendLater(),
       ])
       hydrateSettings(prefs)
       accounts$.set(accounts.accounts)
@@ -192,6 +196,7 @@ export function ThreadWindow({ session }: { session: string }) {
                   thread.thread_id === id
                     ? {
                         ...thread,
+                        muted: messages.some((message) => message.muted),
                         starred:
                           messages.some((message) => message.starred) ||
                           (!!ensureThreadData(id).cursor.peek() && thread.starred),
@@ -393,6 +398,8 @@ export function ThreadWindow({ session }: { session: string }) {
           if (compose$.tabs.peek().some((item) => item.id === tab.id)) return
         }
         if (compose$.tabs.peek().some((tab) => tab.compose)) return
+        // One that failed says why here: the window stays for it to be read.
+        if (!(await settleReactions())) return
         await invoke('threadWindow.close', { session })
         closed = true
         localStorage.removeItem(COMPOSE_TABS_KEY)
@@ -433,17 +440,12 @@ export function ThreadWindow({ session }: { session: string }) {
         if (!modalOpen() && closeComposeSessionKeepingDraft(compose$.activeTab.peek())) event.preventDefault()
       }
     }
-    const keydown = (event: KeyboardEvent) =>
-      handleKey(event, {
-        key: event.key,
-        mod: isMac ? event.metaKey : event.ctrlKey,
-        alt: event.altKey,
-        shift: event.shiftKey,
-      })
+    const keydown = (event: KeyboardEvent) => handleKey(event, eventChord(event))
     const frameKeydown = (event: Event) => {
       const chord = (event as CustomEvent<Chord>).detail
       if (chord?.key) handleKey(event, chord)
     }
+    setWindowShortcuts([], ['tab.close', 'search.thread', 'search.global'])
     window.addEventListener('keydown', keydown)
     window.addEventListener('meron.frameKeyDown', frameKeydown)
     return () => {
@@ -489,6 +491,7 @@ export function ThreadWindow({ session }: { session: string }) {
       <KeyLookupDialog />
       <CertificateTrustDialog />
       {tagThreadId && <TagDialog threadId={tagThreadId} />}
+      <ReminderTimeDialog />
     </main>
   )
 }

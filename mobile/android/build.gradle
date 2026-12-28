@@ -13,8 +13,8 @@ def releaseProp = { String name, String envName = null, String fallback = "" ->
     return fallback
 }
 
-def releaseVersionCode = 61
-def releaseVersionName = "0.6.8"
+def releaseVersionCode = 63
+def releaseVersionName = "0.7.0"
 // Gmail uses native Android OAuth clients. An Android OAuth client is bound to
 // package + signing-cert SHA-1, so each signing key is a *separate* client with
 // its own id — and each client's redirect is the
@@ -88,6 +88,7 @@ android {
 
     buildFeatures {
         buildConfig true
+        aidl true
     }
 
     dependenciesInfo {
@@ -154,10 +155,11 @@ android {
                 "lib/x86/libandroidx.graphics.path.so",
                 "lib/x86_64/libandroidx.graphics.path.so",
             ]
-            // ML Kit must not make Play or the installer select an ABI without a Meron core.
+            // ML Kit and CameraX must not make Play or the installer select an ABI without a Meron core.
             ["x86": "i686-linux-android", "x86_64": "x86_64-linux-android"].each { abi, target ->
                 if (!rustTargets.contains(target) && !rustCoreLibrary(abi).isFile()) {
-                    excludes += ["lib/${abi}/libtranslate_jni.so", "lib/${abi}/liblanguage_id_l2c_jni.so"]
+                    excludes += ["lib/${abi}/libtranslate_jni.so", "lib/${abi}/liblanguage_id_l2c_jni.so",
+                                 "lib/${abi}/libimage_processing_util_jni.so", "lib/${abi}/libsurface_util_jni.so"]
                 }
             }
         }

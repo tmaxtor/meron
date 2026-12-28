@@ -564,6 +564,603 @@ type CertificateProbe struct {
 	Certificate CertInfo `json:"certificate"`
 }
 
+type Chat struct {
+	AccountID string `json:"account_id"`
+	ID        int64  `json:"id"`
+	// `direct`, `group` or `channel`.
+	Kind  string `json:"kind"`
+	Title string `json:"title"`
+	// Whether it is this account's chat with itself, which services have
+	// names of their own for.
+	ToSelf bool `json:"to_self"`
+	// Where its picture is, as with `ChatMedia::file`, or empty. That of the
+	// other person in a chat with one.
+	Avatar string `json:"avatar"`
+	Unread int64  `json:"unread"`
+	Muted  bool   `json:"muted"`
+	// Whether only mentions of this account are announced.
+	MentionsOnly bool `json:"mentions_only"`
+	// How many of the unread messages mention this account.
+	UnreadMentions int64 `json:"unread_mentions"`
+	// Whether this account was invited and hasn't answered: see
+	// `chat.answerInvitation`.
+	Invited bool `json:"invited"`
+	// Who invited it.
+	InvitedBy string `json:"invited_by"`
+	// Whether a stranger began it, whom the user hasn't answered: see
+	// `chat.answerInvitation`. Until then it can only be read.
+	Request  bool `json:"request"`
+	Pinned   bool `json:"pinned"`
+	Archived bool `json:"archived"`
+	// When its newest message was sent, in milliseconds.
+	LastDate    int64        `json:"last_date"`
+	LastMessage *ChatPreview `json:"last_message"`
+	// The beginning of what was written in it and not sent, or empty. Threads
+	// have drafts of their own: see `ChatPage::draft`.
+	Draft           string `json:"draft"`
+	CanSend         bool   `json:"can_send"`
+	CanSendFiles    bool   `json:"can_send_files"`
+	CanReply        bool   `json:"can_reply"`
+	CanReact        bool   `json:"can_react"`
+	CanEdit         bool   `json:"can_edit"`
+	CanDelete       bool   `json:"can_delete"`
+	CanDeleteOthers bool   `json:"can_delete_others"`
+	CanDeleteForMe  bool   `json:"can_delete_for_me"`
+	// Whether any message can begin a thread, for those who may write.
+	CanStartThreads bool `json:"can_start_threads"`
+	// Whether this account is in it, and not only was.
+	Joined bool `json:"joined"`
+}
+
+type ChatAccount struct {
+	ID string `json:"id"`
+	// `telegram`, `signal` or `matrix`.
+	Service string `json:"service"`
+	Name    string `json:"name"`
+	// Unread messages, leaving out muted and archived chats. Only the mentions
+	// where only those are announced; an invitation counts as one.
+	Unread int64 `json:"unread"`
+	// Why it isn't syncing, or empty.
+	Problem string `json:"problem"`
+	// Whether it needs signing in to again.
+	SignedOut bool `json:"signed_out"`
+	// Whether its messages come without notifications.
+	Muted bool `json:"muted"`
+	// Whether it is disconnected because the user wants that. Nothing can be
+	// done with it but reading.
+	Paused bool `json:"paused"`
+	// Whether Meron can get attachments from this service.
+	CanDownload bool `json:"can_download"`
+	// Whether `chat.join` works for it.
+	CanJoin bool `json:"can_join"`
+	// What `chat.set` can change.
+	CanMute    bool `json:"can_mute"`
+	CanPin     bool `json:"can_pin"`
+	CanArchive bool `json:"can_archive"`
+	// Whether `chat.leave` works for groups and channels, and for chats with
+	// one person.
+	CanLeave       bool `json:"can_leave"`
+	CanLeaveDirect bool `json:"can_leave_direct"`
+	// Whether messages can have links under other words, and quotes, in them.
+	CanQuote bool `json:"can_quote"`
+	// Whether others can know that this device is the account's: `verified`,
+	// `unverified`, `asked` while another device of the account asks to
+	// compare, or empty where there is no such thing. See `chat.verify`.
+	Trust string `json:"trust"`
+	// Whether older messages stay closed until `chat.verify` gets the
+	// account's recovery key.
+	Locked bool `json:"locked"`
+	// Where its picture is, as with `ChatMedia::file`, or empty.
+	Avatar string `json:"avatar"`
+	// The background of its chats, if one was picked.
+	Wallpaper *ChatWallpaper `json:"wallpaper"`
+}
+
+// The chat accounts, and the services another can be added on.
+type ChatAccounts struct {
+	// Empty where chat isn't available.
+	Services []string      `json:"services"`
+	Accounts []ChatAccount `json:"accounts"`
+}
+
+// `chat.answerInvitation`: join a chat this account was invited to, or don't.
+// Or take up the chat a stranger began, or delete it.
+type ChatAnswerParams struct {
+	AccountID string `json:"account_id"`
+	ChatID    int64  `json:"chat_id"`
+	Accept    bool   `json:"accept"`
+	// Whether to hear nothing from that stranger, or group, again.
+	Block *bool `json:"block,omitempty"`
+}
+
+// `chat.delete`: delete a message, here or for everyone in the chat.
+type ChatDeleteParams struct {
+	AccountID   string `json:"account_id"`
+	MessageID   int64  `json:"message_id"`
+	ForEveryone bool   `json:"for_everyone"`
+}
+
+// `chat.download`: fetch an attachment, unless it is here.
+type ChatDownloadParams struct {
+	AccountID string `json:"account_id"`
+	MessageID int64  `json:"message_id"`
+	// Which of the message's attachments, from 0.
+	Index int64 `json:"index"`
+	// The attachment's id: an edit can put another in its place.
+	ID string `json:"id"`
+}
+
+// What was written and not sent: see `chat.saveDraft`.
+type ChatDraft struct {
+	Text string `json:"text"`
+	// Who the names in the text are.
+	Mentions []ChatMention `json:"mentions"`
+	// The message it answers.
+	ReplyTo *ChatMessage `json:"reply_to"`
+}
+
+// `chat.edit`: change a message this account sent.
+type ChatEditParams struct {
+	AccountID string `json:"account_id"`
+	MessageID int64  `json:"message_id"`
+	Text      string `json:"text"`
+	// Whether the text is what the message's `source` was made into, and not
+	// its words alone.
+	Markup *bool `json:"markup,omitempty"`
+	// Who the names put in are.
+	Mentions []ChatMention `json:"mentions,omitempty"`
+}
+
+type ChatEmoji struct {
+	Symbol string `json:"symbol"`
+	// In English, the same in every app.
+	Name string `json:"name"`
+}
+
+// `chat.fetch`: get messages that aren't stored from the service.
+type ChatFetchParams struct {
+	AccountID string `json:"account_id"`
+	ChatID    int64  `json:"chat_id"`
+	// The message they come right before, or 0 for the newest.
+	Before *int64 `json:"before,omitempty"`
+	// A thread to get instead, as a message names it.
+	Thread *string `json:"thread,omitempty"`
+}
+
+// A file that is here.
+type ChatFile struct {
+	// See `ChatMedia::file`.
+	File string `json:"file"`
+}
+
+// A space or folder of one account.
+type ChatFolder struct {
+	AccountID string `json:"account_id"`
+	ID        int64  `json:"id"`
+	Title     string `json:"title"`
+	// The chats in it, some of which may not be in the list.
+	ChatIds []int64 `json:"chat_ids"`
+}
+
+// `chat.forward`: send a message on to another chat, of this account or of
+// another, once its attachments are here. Text and attachments go as new
+// messages where the service can't say whose they were.
+type ChatForwardParams struct {
+	AccountID   string `json:"account_id"`
+	MessageID   int64  `json:"message_id"`
+	ToAccountID string `json:"to_account_id"`
+	ToChatID    int64  `json:"to_chat_id"`
+}
+
+// A message found by its words.
+type ChatHit struct {
+	AccountID string `json:"account_id"`
+	ChatID    int64  `json:"chat_id"`
+	MessageID int64  `json:"message_id"`
+	ChatTitle string `json:"chat_title"`
+	// See `Chat::to_self`.
+	ToSelf     bool   `json:"to_self"`
+	SenderName string `json:"sender_name"`
+	Date       int64  `json:"date"`
+	Text       string `json:"text"`
+}
+
+type ChatHits struct {
+	Hits []ChatHit `json:"hits"`
+	// Whether there are older ones that were left out.
+	More bool `json:"more"`
+}
+
+// `chat.join`: join a chat by its address, or a link to it, or begin one with
+// somebody by theirs.
+type ChatJoinParams struct {
+	AccountID string `json:"account_id"`
+	Address   string `json:"address"`
+}
+
+// The chat an action led to.
+type ChatJoined struct {
+	// 0 if there is nothing to show, as for a space.
+	ChatID int64 `json:"chat_id"`
+}
+
+// `chat.leave`: leave a chat, which goes from the list.
+type ChatLeaveParams struct {
+	AccountID string `json:"account_id"`
+	ChatID    int64  `json:"chat_id"`
+}
+
+// What a link leads to. Any of the words can be empty.
+type ChatLinkPreview struct {
+	URL         string `json:"url"`
+	Site        string `json:"site"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	// `chat.download` has it after the message's attachments.
+	Picture *ChatMedia `json:"picture"`
+}
+
+type ChatList struct {
+	// Invitations first, then pinned, then by newest message.
+	Chats   []Chat       `json:"chats"`
+	Folders []ChatFolder `json:"folders"`
+}
+
+// `chat.list`: the chats of one account, or of all.
+type ChatListParams struct {
+	AccountID *string `json:"account_id,omitempty"`
+	Archived  *bool   `json:"archived,omitempty"`
+}
+
+type ChatMedia struct {
+	// Tells it from another that takes its place in an edit.
+	ID string `json:"id"`
+	// `photo`, `video`, `audio`, `voice`, `sticker`, `animation` or `file`.
+	Kind string `json:"kind"`
+	Name string `json:"name"`
+	Mime string `json:"mime"`
+	Size int64  `json:"size"`
+	// In pixels, or 0 when unknown.
+	Width      int32 `json:"width"`
+	Height     int32 `json:"height"`
+	DurationMs int64 `json:"duration_ms"`
+	// Whether the sender covered it, to be shown only on request.
+	Spoiler bool `json:"spoiler"`
+	// What to ask for under `/media/`, or empty when the file isn't here:
+	// see `chat.download`.
+	File string `json:"file"`
+}
+
+type ChatMember struct {
+	// As `mentions` takes it, or empty where the text is enough.
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// What tells them from others of that name, or empty.
+	Handle string `json:"handle"`
+	// What to put in the message.
+	Text string `json:"text"`
+	// As `chat.writeTo` takes it.
+	Actor  string `json:"actor"`
+	IsSelf bool   `json:"is_self"`
+	// As `ChatMessage::sender_avatar`, if it is here already.
+	Avatar string `json:"avatar"`
+}
+
+// Whom to mention.
+type ChatMembers struct {
+	Members []ChatMember `json:"members"`
+	// Whether that is everybody, as far as was asked for all.
+	Complete bool `json:"complete"`
+}
+
+// `chat.members`: whom to mention, for what was typed of a name. Or who is in
+// the chat.
+type ChatMembersParams struct {
+	AccountID string  `json:"account_id"`
+	ChatID    int64   `json:"chat_id"`
+	Typed     *string `json:"typed,omitempty"`
+	// Everybody whose name fits, this account as well, or as many as the
+	// service lists. Without it, the few likeliest to be mentioned.
+	All *bool `json:"all,omitempty"`
+}
+
+// Somebody named in a text.
+type ChatMention struct {
+	// As it is in the text, wherever it is.
+	Text string `json:"text"`
+	// As `chat.members` has it.
+	ID string `json:"id"`
+}
+
+type ChatMessage struct {
+	ID int64 `json:"id"`
+	// Tells senders apart; empty when unknown.
+	SenderID   string `json:"sender_id"`
+	SenderName string `json:"sender_name"`
+	// Where the sender's picture is, as with `ChatMedia::file`, or empty.
+	SenderAvatar string `json:"sender_avatar"`
+	Outgoing     bool   `json:"outgoing"`
+	// In milliseconds.
+	Date   int64 `json:"date"`
+	Edited bool  `json:"edited"`
+	// `ok`, `undecryptable`, or for this account's own: `pending`, `failed`
+	// or `uncertain`, when nobody can tell whether it was sent.
+	State string `json:"state"`
+	// Why sending failed, or empty.
+	Error string `json:"error"`
+	// Whether anybody else has read it, for this account's own.
+	Seen bool          `json:"seen"`
+	Runs []ChatTextRun `json:"runs"`
+	// What one would type for this text with its formatting, for this
+	// account's own. Empty where only the words themselves can be changed.
+	Source string      `json:"source"`
+	Media  []ChatMedia `json:"media"`
+	// What a link in it leads to.
+	Preview *ChatLinkPreview `json:"preview"`
+	Notice  *ChatNotice      `json:"notice"`
+	// A kind of message Meron can't show, or empty.
+	Unsupported string `json:"unsupported"`
+	// Whether it is from another chat.
+	Forwarded bool `json:"forwarded"`
+	// Who said it there first, or empty when that isn't known.
+	ForwardedFrom string `json:"forwarded_from"`
+	// Whether `chat.forward` takes it.
+	CanForward bool `json:"can_forward"`
+	// When the service stops taking edits of it, in milliseconds, or null when
+	// it never does. Whether it can be edited at all is up to
+	// `Chat::can_edit`.
+	EditUntil *int64 `json:"edit_until"`
+	// The same for deleting it for everyone, if it is this account's own: see
+	// `Chat::can_delete`.
+	DeleteUntil *int64         `json:"delete_until"`
+	ReplyTo     *ChatQuote     `json:"reply_to"`
+	Reactions   []ChatReaction `json:"reactions"`
+	// The thread it is in, or else the one it began or would begin: what to
+	// ask `chat.messages` for. Empty where there are none.
+	Thread string `json:"thread"`
+	// Whether it is an answer in that thread.
+	InThread bool `json:"in_thread"`
+	// How many answers the thread it began has.
+	Replies int64 `json:"replies"`
+	// Whether the service has messages right before this one that aren't
+	// here.
+	MissingBefore bool `json:"missing_before"`
+}
+
+// `chat.markRead` (everything up to a message), `chat.resend` and
+// `chat.discard` (one that failed).
+type ChatMessageParams struct {
+	AccountID string `json:"account_id"`
+	MessageID int64  `json:"message_id"`
+}
+
+// `chat.messages`: a page of a chat, from what is stored.
+type ChatMessagesParams struct {
+	AccountID string `json:"account_id"`
+	ChatID    int64  `json:"chat_id"`
+	// The last page's `next`, or empty for the newest messages.
+	Before *string `json:"before,omitempty"`
+	// Only a thread, as a message names it, or empty for everything.
+	Thread *string `json:"thread,omitempty"`
+	Limit  *uint32 `json:"limit,omitempty"`
+}
+
+// Something that happened in a chat.
+type ChatNotice struct {
+	Kind string `json:"kind"`
+	// Who it is about, besides the sender.
+	Names []string `json:"names"`
+	// Such as a new title.
+	Detail string `json:"detail"`
+}
+
+// A page of a chat's messages, newest first.
+type ChatPage struct {
+	// The chat itself, or null when it is gone.
+	Chat     *Chat         `json:"chat"`
+	Messages []ChatMessage `json:"messages"`
+	// Asks for the next, older page; empty when nothing older is stored.
+	Next string `json:"next"`
+	// Whether the service has newer messages than the newest one here.
+	MissingNewest bool `json:"missing_newest"`
+	// What was being written here, with the newest messages only.
+	Draft *ChatDraft `json:"draft"`
+}
+
+// A chat's newest message, in a line.
+type ChatPreview struct {
+	Text       string `json:"text"`
+	SenderName string `json:"sender_name"`
+	Outgoing   bool   `json:"outgoing"`
+	// See `ChatMessage::state`.
+	State string `json:"state"`
+	// What it is when it has no words: a kind of attachment, of notice, or
+	// of message Meron can't show. Empty for text.
+	Kind string `json:"kind"`
+}
+
+type ChatQuote struct {
+	// 0 when the message isn't here.
+	MessageID int64 `json:"message_id"`
+	// The chat it is in, which can be another one.
+	ChatID     int64  `json:"chat_id"`
+	SenderName string `json:"sender_name"`
+	Outgoing   bool   `json:"outgoing"`
+	Text       string `json:"text"`
+}
+
+// `chat.react`: add or take back a reaction.
+type ChatReactParams struct {
+	AccountID string `json:"account_id"`
+	MessageID int64  `json:"message_id"`
+	// The emoji.
+	Key   string `json:"key"`
+	Added bool   `json:"added"`
+}
+
+type ChatReaction struct {
+	Key   string `json:"key"`
+	Count int64  `json:"count"`
+	Mine  bool   `json:"mine"`
+}
+
+// `chat.saveDraft`: keep what is being written, for `chat.messages` to bring
+// back. It takes the place of the one before, and `chat.send` removes it.
+type ChatSaveDraftParams struct {
+	AccountID string `json:"account_id"`
+	ChatID    int64  `json:"chat_id"`
+	// The thread it is for, as a message names it, or empty.
+	Thread *string `json:"thread,omitempty"`
+	// Without text or a message it answers, there is no draft.
+	Text string `json:"text"`
+	// The message it answers, or 0.
+	ReplyTo *int64 `json:"reply_to,omitempty"`
+	// Who the names in the text are.
+	Mentions []ChatMention `json:"mentions,omitempty"`
+}
+
+// `chat.search`: messages with these words, in the chats of one account, or
+// of all, or in a single chat.
+type ChatSearchParams struct {
+	AccountID *string `json:"account_id,omitempty"`
+	// The only chat to look in, one of the account's, or 0.
+	ChatID *int64 `json:"chat_id,omitempty"`
+	Query  string `json:"query"`
+}
+
+// A file on this machine, which is copied.
+type ChatSendFile struct {
+	Path string `json:"path"`
+	Name string `json:"name"`
+	Mime string `json:"mime"`
+	// In pixels, for a picture, or 0 when unknown.
+	Width  *int32 `json:"width,omitempty"`
+	Height *int32 `json:"height,omitempty"`
+	// Whether it is a sound recorded to be sent as a voice message.
+	Voice *bool `json:"voice,omitempty"`
+	// How long a sound is, or 0 when unknown.
+	DurationMs *int64 `json:"duration_ms,omitempty"`
+}
+
+// `chat.send`: write in a chat.
+type ChatSendParams struct {
+	AccountID string `json:"account_id"`
+	ChatID    int64  `json:"chat_id"`
+	Text      string `json:"text"`
+	// The message it answers, or 0.
+	ReplyTo *int64 `json:"reply_to,omitempty"`
+	// The thread it goes to, as a message names it, or empty.
+	Thread *string `json:"thread,omitempty"`
+	// What to send with it, each file in a message of its own.
+	Files []ChatSendFile `json:"files,omitempty"`
+	// Whether marks in the text, as in `**bold**`, are formatting.
+	Markup *bool `json:"markup,omitempty"`
+	// Who the names in the text are.
+	Mentions []ChatMention `json:"mentions,omitempty"`
+}
+
+// `chat.setAccount`: change how Meron treats an account, on this computer only.
+// What is left out stays.
+type ChatSetAccountParams struct {
+	AccountID string `json:"account_id"`
+	// Whether to leave out notifications.
+	Muted *bool `json:"muted,omitempty"`
+	// Whether to stay disconnected: nothing comes in and nothing goes out.
+	Paused *bool `json:"paused,omitempty"`
+	// The background of its chats. The preset `plain` is the one without any.
+	Wallpaper *ChatWallpaper `json:"wallpaper,omitempty"`
+}
+
+// `chat.set`: change where a chat is listed and whether it is announced, on
+// all of the account's devices. What is left out stays.
+type ChatSetParams struct {
+	AccountID string `json:"account_id"`
+	ChatID    int64  `json:"chat_id"`
+	Muted     *bool  `json:"muted,omitempty"`
+	Pinned    *bool  `json:"pinned,omitempty"`
+	Archived  *bool  `json:"archived,omitempty"`
+}
+
+// `chat.signIn`: the next step in adding a chat account. Not printable: `value`
+// may be a password.
+type ChatSignInParams struct {
+	// `start`, `qr`, `poll`, `resend`, `cancel`, or the kind of step `value`
+	// answers.
+	Input string `json:"input"`
+	// What to sign in to, to start.
+	Service *string `json:"service,omitempty"`
+	// Which attempt, after that.
+	Attempt *string `json:"attempt,omitempty"`
+	Value   *string `json:"value,omitempty"`
+}
+
+// What signing in to a chat service asks for next.
+type ChatSignInStep struct {
+	// Names this attempt in the next request. The account's id once done.
+	Attempt string `json:"attempt"`
+	// `qr`, `phone`, `code`, `password`, `server`, `username`, `browser` or
+	// `done`.
+	Kind string `json:"kind"`
+	// What to show with it: the code to scan, where a login code was sent, a
+	// password's hint, or the page to open.
+	Detail string `json:"detail"`
+	// Whether signing in on a web page is another way, for a `username` or
+	// `password`.
+	Browser bool `json:"browser"`
+	// For a `code`: in how many seconds `resend` may ask for another. Null
+	// where it can't.
+	ResendAfter *uint32 `json:"resend_after"`
+}
+
+// `chat.signOut`: end a chat account's session and forget its messages.
+type ChatSignOutParams struct {
+	AccountID string `json:"account_id"`
+	// Forget them even if the service can't be told.
+	Anyway *bool `json:"anyway,omitempty"`
+}
+
+// A piece of a message's text with one look.
+type ChatTextRun struct {
+	Text string `json:"text"`
+	// `bold`, `italic`, `underline`, `strikethrough`, `spoiler`, `code`,
+	// `pre`, `quote`, `link` and `mention`.
+	Styles []string `json:"styles"`
+	// Where a link goes.
+	URL string `json:"url"`
+	// Whom a mention means, as `chat.writeTo` takes it.
+	Actor string `json:"actor"`
+}
+
+// `chat.typing`: tell the others in a chat that the user is writing, every few
+// seconds, or has stopped. Never fails for that alone.
+type ChatTypingParams struct {
+	AccountID string `json:"account_id"`
+	ChatID    int64  `json:"chat_id"`
+	Typing    bool   `json:"typing"`
+}
+
+// `chat.verify`: have this device trusted, a step at a time.
+type ChatVerifyParams struct {
+	AccountID string `json:"account_id"`
+	// `start` to compare emoji with another device of the account, or answer
+	// the one that asks; `poll`, `same`, `different` or `cancel` after that, or `cancel` alone to turn it down; or
+	// `key` with the account's recovery key.
+	Input string  `json:"input"`
+	Value *string `json:"value,omitempty"`
+}
+
+// How far having this device trusted has come.
+type ChatVerifyStep struct {
+	// `idle`, `waiting` for the other device, `compare`, `confirming` while
+	// the other device has yet to agree, `done`, `cancelled`, `wrong_key`, or
+	// `unlocked` where the key only opens older messages.
+	Kind string `json:"kind"`
+	// Why it was cancelled.
+	Detail string `json:"detail"`
+	// What the other device should show as well.
+	Emoji []ChatEmoji `json:"emoji"`
+}
+
 // An account's conversation background.
 type ChatWallpaper struct {
 	Kind     string  `json:"kind"`
@@ -575,6 +1172,14 @@ const (
 	ChatWallpaperPreset = "preset"
 	ChatWallpaperCustom = "custom"
 )
+
+// `chat.writeTo`: find the chat with somebody, or begin one. Fails for this
+// account itself.
+type ChatWriteToParams struct {
+	AccountID string `json:"account_id"`
+	// As a member or a mention has it, or a Telegram `@name`.
+	Actor string `json:"actor"`
+}
 
 // A correspondent surfaced for recipient autocomplete.
 type Contact struct {
@@ -666,6 +1271,14 @@ const (
 	DiscoverySignInGmail   DiscoverySignIn = "gmail"
 	DiscoverySignInOutlook DiscoverySignIn = "outlook"
 )
+
+// The message a saved draft forwards.
+type DraftForwards struct {
+	// Its Message-ID, bare.
+	MessageID string `json:"message_id"`
+	// The account it is in, empty when the draft doesn't say.
+	Account string `json:"account"`
+}
 
 // What the editor sends to create or change an event made here. Each field
 // reads leniently: a value of the wrong type is its empty one (or, for
@@ -992,6 +1605,19 @@ type MailParseRuleParams struct {
 	Source string `json:"source"`
 }
 
+// `mail.react`: react to a message with an emoji. It is mailed to everyone
+// on the message at once, and can't be taken back. A client that lets it be
+// undone first sends it with `prepare`, then again once it stands.
+type MailReactParams struct {
+	// The message, one whose `can_react` is set.
+	Message string `json:"message"`
+	// Exactly one emoji.
+	Emoji string `json:"emoji"`
+	// Only check the reaction and note the message, so it can still be sent
+	// after the message was moved or deleted.
+	Prepare *bool `json:"prepare,omitempty"`
+}
+
 // `mail.replaceTag`: rename a tag everywhere, or delete it.
 type MailReplaceTagParams struct {
 	Tag *string `json:"tag,omitempty"`
@@ -1033,7 +1659,13 @@ type MailSaveDraftParams struct {
 	HTML       *string `json:"html,omitempty"`
 	InReplyTo  *string `json:"in_reply_to,omitempty"`
 	References *string `json:"references,omitempty"`
-	ReplyTo    *string `json:"reply_to,omitempty"`
+	// The `Message-ID` of the message it forwards, which is marked
+	// as forwarded once this is sent. Recipients don't see it.
+	Forwards *string `json:"forwards,omitempty"`
+	// The account that message is in; any that holds it when left
+	// out.
+	ForwardsAccount *string `json:"forwards_account,omitempty"`
+	ReplyTo         *string `json:"reply_to,omitempty"`
 	// The address it goes from, an alias's or the account's.
 	From *string `json:"from,omitempty"`
 	// The draft, so a later save replaces it.
@@ -1049,6 +1681,10 @@ type MailSaveDraftParams struct {
 	// mail".
 	Sign        *bool                   `json:"sign,omitempty"`
 	Attachments *[]MailAttachmentParams `json:"attachments,omitempty"`
+	// Keep the files of the saved draft this replaces, before any in
+	// `attachments`: for a caller that doesn't hold them itself. Images
+	// shown in the replaced text go with it.
+	KeepAttachments *bool `json:"keep_attachments,omitempty"`
 }
 
 // `mail.send`: a message to send.
@@ -1062,7 +1698,13 @@ type MailSendParams struct {
 	HTML       *string `json:"html,omitempty"`
 	InReplyTo  *string `json:"in_reply_to,omitempty"`
 	References *string `json:"references,omitempty"`
-	ReplyTo    *string `json:"reply_to,omitempty"`
+	// The `Message-ID` of the message it forwards, which is marked
+	// as forwarded once this is sent. Recipients don't see it.
+	Forwards *string `json:"forwards,omitempty"`
+	// The account that message is in; any that holds it when left
+	// out.
+	ForwardsAccount *string `json:"forwards_account,omitempty"`
+	ReplyTo         *string `json:"reply_to,omitempty"`
 	// The address it goes from, an alias's or the account's.
 	From *string `json:"from,omitempty"`
 	// The `Message-ID` it goes out with, the composer's own.
@@ -1078,6 +1720,12 @@ type MailSendParams struct {
 	// mail".
 	Sign        *bool                   `json:"sign,omitempty"`
 	Attachments *[]MailAttachmentParams `json:"attachments,omitempty"`
+}
+
+// `mail.setMuted`: whether a conversation's new mail raises no notification.
+type MailSetMutedParams struct {
+	ThreadID *string `json:"thread_id,omitempty"`
+	Muted    bool    `json:"muted"`
 }
 
 // `mail.setRules`: every rule, replacing them.
@@ -1224,6 +1872,15 @@ type MessageInvite struct {
 	EventID string `json:"event_id"`
 	// Which occurrence this is about (Unix seconds); 0 for the event.
 	RecurrenceID int64 `json:"recurrence_id"`
+}
+
+// A reaction as the message it answers carries it.
+type MessageReaction struct {
+	Emoji    string `json:"emoji"`
+	FromName string `json:"from_name"`
+	FromAddr string `json:"from_addr"`
+	// Sent by this account.
+	Outgoing bool `json:"outgoing"`
 }
 
 // Both reply forms of one message, as the frontends receive them: `to`/`cc`
@@ -1456,7 +2113,13 @@ type ScheduledCreateParams struct {
 	HTML       *string `json:"html,omitempty"`
 	InReplyTo  *string `json:"in_reply_to,omitempty"`
 	References *string `json:"references,omitempty"`
-	ReplyTo    *string `json:"reply_to,omitempty"`
+	// The `Message-ID` of the message it forwards, which is marked
+	// as forwarded once this is sent. Recipients don't see it.
+	Forwards *string `json:"forwards,omitempty"`
+	// The account that message is in; any that holds it when left
+	// out.
+	ForwardsAccount *string `json:"forwards_account,omitempty"`
+	ReplyTo         *string `json:"reply_to,omitempty"`
 	// The address it goes from, an alias's or the account's.
 	From *string `json:"from,omitempty"`
 	// The `Message-ID` it goes out with, the composer's own.
@@ -1803,11 +2466,13 @@ type ThreadCard struct {
 	Unread      bool   `json:"unread"`
 	UnreadCount uint32 `json:"unread_count"`
 	// Every message in the thread, read or not.
-	MessageCount   *uint32  `json:"message_count,omitempty"`
-	Starred        bool     `json:"starred"`
-	Tags           []string `json:"tags"`
-	HasDraft       bool     `json:"has_draft"`
-	HasAttachments bool     `json:"has_attachments"`
+	MessageCount *uint32  `json:"message_count,omitempty"`
+	Starred      bool     `json:"starred"`
+	Tags         []string `json:"tags"`
+	// New mail in it raises no notification.
+	Muted          *bool `json:"muted,omitempty"`
+	HasDraft       bool  `json:"has_draft"`
+	HasAttachments bool  `json:"has_attachments"`
 	// The thread's attachments in thread order, for the chips under the row;
 	// only messages whose body is cached are known.
 	Files []CardFile `json:"files"`
@@ -1909,10 +2574,14 @@ type ThreadMessage struct {
 	// offer for copying. Looked for only when the user switched it on.
 	VerificationCode *string `json:"verification_code,omitempty"`
 	// Unix seconds.
-	Date           int64        `json:"date"`
-	Unread         bool         `json:"unread"`
-	Starred        bool         `json:"starred"`
-	Tags           []string     `json:"tags"`
+	Date    int64    `json:"date"`
+	Unread  bool     `json:"unread"`
+	Starred bool     `json:"starred"`
+	Tags    []string `json:"tags"`
+	// New mail in its conversation raises no notification.
+	Muted *bool `json:"muted,omitempty"`
+	// The user forwarded it, here or in another mail client.
+	Forwarded      *bool        `json:"forwarded,omitempty"`
 	HasAttachments bool         `json:"has_attachments"`
 	Attachments    []Attachment `json:"attachments"`
 	// Who a reply addresses and who it copies (see `crate::reply`). Mail
@@ -1921,8 +2590,20 @@ type ThreadMessage struct {
 	// The calendar event the message carries, when it is an invitation or an
 	// answer to one.
 	Invite *MessageInvite `json:"invite,omitempty"`
+	// Emoji reactions to this message, oldest first. The mails that brought
+	// them are left out of the page (see `crate::reaction`).
+	Reactions []MessageReaction `json:"reactions,omitempty"`
+	// Whether the user may react to this message (`mail.react`); clients offer
+	// it only then.
+	CanReact *bool `json:"can_react,omitempty"`
+	// The unread mails behind an `unread` message that has unread reactions:
+	// those, and the message itself when it is one. Reading the message marks
+	// these; absent, it is the message alone.
+	UnreadMails []UnreadMail `json:"unread_mails,omitempty"`
 	// On a draft: the composer's sign switch as it was saved.
 	DraftSign *bool `json:"draft_sign"`
+	// On a draft that forwards a message: that message.
+	DraftForwards *DraftForwards `json:"draft_forwards,omitempty"`
 	// End-to-end encryption status; null on ordinary mail.
 	Crypto *MessageCrypto `json:"crypto"`
 }
@@ -1954,4 +2635,11 @@ type UnreadCounts struct {
 	FolderUnreads map[string]map[string]uint32 `json:"folder_unreads"`
 	// The same counts as a list, in the order the folders were touched.
 	FolderCounts []FolderCount `json:"folder_counts"`
+}
+
+// One unread mail behind a message of a page.
+type UnreadMail struct {
+	// A message id, as `mail.markRead` takes it.
+	ID       string `json:"id"`
+	FolderID string `json:"folder_id"`
 }

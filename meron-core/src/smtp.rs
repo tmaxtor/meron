@@ -77,7 +77,7 @@ pub async fn check_certificate(creds: &Creds) -> Result<()> {
         return Ok(());
     }
     let proxy = creds.proxy.resolve();
-    let pin = creds.smtp_cert_pin.as_deref();
+    let pin = creds.smtp_pin();
     let outcome = async {
         let tcp = crate::imap::open_socket(host, port, proxy.as_ref()).await?;
         let tcp = if creds.smtp_starttls {
@@ -190,6 +190,16 @@ impl AttachmentInput {
         Ok(self)
     }
 
+    /// How large its content is, a few bytes over at most.
+    pub(crate) fn size(&self) -> Result<u64> {
+        if self.path.is_empty() {
+            return Ok(self.data.len() as u64 / 4 * 3);
+        }
+        let file = std::fs::metadata(&self.path)
+            .with_context(|| format!("read attachment {:?}", self.filename))?;
+        Ok(file.len())
+    }
+
     fn content(&self) -> Result<Vec<u8>> {
         if !self.path.is_empty() {
             return std::fs::read(&self.path)
@@ -294,26 +304,19 @@ fn is_bare_email(value: &str) -> bool {
 /// (display name "<Name >" with literal angle brackets). Splitting here keeps
 /// the display name in `name` where it belongs.
 fn split_name_addr(entry: &str) -> (String, String) {
-    let trimmed = entry.trim();
-    if let Some(start) = trimmed.find('<')
-        && let Some(end_rel) = trimmed[start + 1..].find('>')
-    {
-        let name = trimmed[..start].trim();
-        // Unwrap a quoted display name (`"Doe, Jane"`) and undo its escapes;
-        // mail-builder re-encodes the raw name itself.
-        let name = if name.len() >= 2 && name.starts_with('"') && name.ends_with('"') {
-            name[1..name.len() - 1]
-                .replace("\\\"", "\"")
-                .replace("\\\\", "\\")
-                .trim()
-                .to_string()
-        } else {
-            name.to_string()
-        };
-        let addr = trimmed[start + 1..start + 1 + end_rel].trim();
-        return (name, addr.to_string());
-    }
-    (String::new(), trimmed.to_string())
+    let (name, addr) = crate::reply::split_angle_addr(entry);
+    // Unwrap a quoted display name (`"Doe, Jane"`) and undo its escapes;
+    // mail-builder re-encodes the raw name itself.
+    let name = if name.len() >= 2 && name.starts_with('"') && name.ends_with('"') {
+        name[1..name.len() - 1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+            .trim()
+            .to_string()
+    } else {
+        name.to_string()
+    };
+    (name, addr.to_string())
 }
 
 pub fn build_message(
@@ -784,7 +787,7 @@ async fn open_submission_with(creds: &Creds, require_auth: bool) -> Result<Submi
         port,
         implicit_tls,
         creds.proxy.resolve().as_ref(),
-        creds.smtp_cert_pin.as_deref(),
+        creds.smtp_pin(),
     )
     .await
     .map_err(as_smtp_cert_error)?;
@@ -811,7 +814,7 @@ async fn open_submission_with(creds: &Creds, require_auth: bool) -> Result<Submi
                 ));
             }
         };
-        let tls = crate::imap::upgrade_to_tls(host, tcp, creds.smtp_cert_pin.as_deref())
+        let tls = crate::imap::upgrade_to_tls(host, tcp, creds.smtp_pin())
             .await
             .map_err(as_smtp_cert_error)?;
         let upgraded = crate::imap::Stream::tls(Box::new(tls));
@@ -967,21 +970,100 @@ pub fn build_invite_reply(
                 ),
             ],
         ));
-    let in_reply_to = bare_id(in_reply_to);
+    // The builder keeps what it is given by reference until it is written.
+    let (in_reply_to, refs) = thread_ids(in_reply_to, references);
     if !in_reply_to.is_empty() {
         builder = builder.in_reply_to(in_reply_to.as_str());
     }
-    let refs: Vec<String> = references
-        .split_whitespace()
-        .chain(std::iter::once(in_reply_to.as_str()))
-        .map(bare_id)
-        .filter(|tok| !tok.is_empty())
-        .collect();
     if !refs.is_empty() {
         let refs: Vec<&str> = refs.iter().map(String::as_str).collect();
         builder = builder.references(refs.as_slice());
     }
     builder.write_to_vec().context("build MIME message")
+}
+
+/// The bare `In-Reply-To` id and `References` chain of an answer to the
+/// message `in_reply_to`, whose own chain is `references`.
+fn thread_ids(in_reply_to: &str, references: &str) -> (String, Vec<String>) {
+    let in_reply_to = bare_id(in_reply_to);
+    let refs = references
+        .split_whitespace()
+        .chain(std::iter::once(in_reply_to.as_str()))
+        .map(bare_id)
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    (in_reply_to, refs)
+}
+
+/// An emoji reaction to send (see [`crate::reaction`]).
+pub struct ReactionMail {
+    pub to: String,
+    pub cc: String,
+    pub subject: String,
+    /// What clients that don't know reactions show.
+    pub body: String,
+    pub html: String,
+    /// The reaction part.
+    pub json: String,
+    /// The message it answers, and that message's own chain.
+    pub in_reply_to: String,
+    pub references: String,
+}
+
+/// Build a reaction: ordinary text with the reaction between its plain and
+/// HTML forms, where Gmail asks for it, since some clients show an
+/// alternative's first part and some its last.
+pub fn build_reaction(sender_name: &str, from: &str, mail: &ReactionMail) -> Result<Vec<u8>> {
+    use mail_builder::headers::content_type::ContentType;
+    use mail_builder::mime::MimePart;
+
+    let pairs = |list: &str| -> Vec<(String, String)> {
+        parse_addrs(list)
+            .iter()
+            .map(|entry| split_name_addr(entry))
+            .collect()
+    };
+    let domain = from.rsplit('@').next().unwrap_or("localhost");
+    let mut builder = MessageBuilder::new()
+        .from((sender_name, from))
+        .to(pairs(&mail.to))
+        .subject(mail.subject.as_str())
+        .message_id(format!("{}@{}", uuid::Uuid::new_v4(), domain))
+        .body(MimePart::new(
+            "multipart/alternative",
+            vec![
+                MimePart::new("text/plain", mail.body.as_str()),
+                MimePart::new(
+                    ContentType::new(crate::reaction::REACTION_MIME).attribute("charset", "utf-8"),
+                    mail.json.as_str(),
+                ),
+                MimePart::new("text/html", mail.html.as_str()),
+            ],
+        ));
+    let cc = pairs(&mail.cc);
+    if !cc.is_empty() {
+        builder = builder.cc(cc);
+    }
+    let (in_reply_to, refs) = thread_ids(&mail.in_reply_to, &mail.references);
+    let refs: Vec<&str> = refs.iter().map(String::as_str).collect();
+    builder
+        .in_reply_to(in_reply_to.as_str())
+        .references(refs.as_slice())
+        .write_to_vec()
+        .context("build MIME message")
+}
+
+/// Send [`build_reaction`]'s message. Returns it for the Sent copy.
+pub async fn send_reaction(
+    creds: &Creds,
+    from: &str,
+    sender_name: &str,
+    mail: &ReactionMail,
+) -> Result<Vec<u8>> {
+    let raw = build_reaction(sender_name, from, mail)?;
+    let (to, cc) = (parse_addrs(&mail.to), parse_addrs(&mail.cc));
+    submit(creds, from, &to, &cc, &[], &raw).await?;
+    Ok(raw)
 }
 
 /// Send [`build_invite_reply`]'s message. Returns it for the Sent copy.
@@ -1021,13 +1103,7 @@ fn envelope_recipients(to: &[String], cc: &[String], bcc: &[String]) -> Vec<Stri
 /// the input when it's already a bare address. SMTP `RCPT TO` rejects the
 /// display-name form, so all envelope addresses pass through this first.
 pub(crate) fn bare_addr(entry: &str) -> String {
-    let trimmed = entry.trim();
-    if let Some(start) = trimmed.find('<')
-        && let Some(end) = trimmed[start + 1..].find('>')
-    {
-        return trimmed[start + 1..start + 1 + end].trim().to_string();
-    }
-    trimmed.to_string()
+    crate::reply::split_angle_addr(entry).1.to_string()
 }
 
 /// Strip angle brackets and surrounding whitespace from a Message-ID token,
@@ -1229,7 +1305,8 @@ mod tests {
         let raw =
             build_rule_forward("", "fwd-test@example.com", "dan@example.org", &encrypted).unwrap();
         let text = String::from_utf8_lossy(&raw);
-        assert!(!text.contains("4711"), "{text}");
+        // Words, as random boundaries and ciphertext can hold any digits.
+        assert!(!text.contains("vault code"), "{text}");
         assert!(text.contains("-----BEGIN PGP MESSAGE-----"), "{text}");
     }
 
@@ -1500,6 +1577,27 @@ mod tests {
             split_name_addr("\"Ada \\\"Lovelace\\\"\" <a@x.com>"),
             ("Ada \"Lovelace\"".to_string(), "a@x.com".to_string())
         );
+    }
+
+    #[test]
+    fn an_address_inside_a_quoted_name_is_never_the_recipient() {
+        for (entry, name) in [
+            (
+                r#""Ada <eve@example.com>" <ada@example.com>"#,
+                "Ada <eve@example.com>",
+            ),
+            (
+                r#""Ada \" <eve@example.com>" <ada@example.com>"#,
+                "Ada \" <eve@example.com>",
+            ),
+        ] {
+            assert_eq!(bare_addr(entry), "ada@example.com");
+            assert_eq!(crate::reply::bare_addr(entry), "ada@example.com");
+            assert_eq!(
+                split_name_addr(entry),
+                (name.to_string(), "ada@example.com".to_string())
+            );
+        }
     }
 
     #[test]

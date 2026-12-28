@@ -1,6 +1,7 @@
 package jp.nonbili.meron.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
@@ -40,6 +41,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
@@ -73,13 +75,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -162,9 +168,13 @@ internal class ThreadScreenUi {
     // layout change. Cleared once the anchor is released.
     var anchorItem by mutableStateOf<ThreadListAnchor?>(null)
 
-    // Expand all / collapse all with the reader at the end of the thread: see
+    // Expand all / collapse all, or a new reaction, with the reader at the end: see
     // the effect it drives in ThreadScrollEffects.
     var endHoldRequest by mutableStateOf(0)
+
+    // The newest message and how many reactions it last showed, to tell when it
+    // gets another.
+    var newestReactions: Pair<String?, Int>? = null
 
     // Message the reader just expanded by tapping its summary. Expanding in
     // place leaves the body wherever the tap happened to be; bring its header
@@ -473,6 +483,10 @@ internal fun ThreadBarActions(
         if (ui.printing) CircularProgressIndicator(Modifier.padding(start = 12.dp).size(20.dp))
         // The actions pinned in Settings, in their order.
         pinnedActions.forEach { action ->
+            if (action == ConversationToolbarAction.Tasks) {
+                TasksBarButton(toolbar)
+                return@forEach
+            }
             IconButton(
                 onClick = { toolbar.run(action) },
                 enabled = action != ConversationToolbarAction.Print || (!ui.printing && thread != null),
@@ -497,8 +511,8 @@ internal fun ThreadBarActions(
                         Icon(action.icon, contentDescription = deleteLabel)
                     }
 
-                    ConversationToolbarAction.Tasks -> {
-                        TasksActionIcon(toolbar, tr(tasksActionLabelKey(toolbar)))
+                    ConversationToolbarAction.Mute -> {
+                        Icon(muteActionIcon(thread), contentDescription = tr(muteActionLabelKey(thread)))
                     }
 
                     else -> {
@@ -519,7 +533,7 @@ internal fun ThreadBarActions(
                     isRss = isRss,
                     deleteLabel = deleteLabel,
                     inMenu = ::inMenu,
-                    runToolbarAction = toolbar::run,
+                    runToolbarAction = toolbar::runFromMenu,
                     feed = feed,
                     filedIn = filedIn,
                     expandAllAction = expandAllAction,
@@ -598,6 +612,13 @@ private fun ThreadOverflowMenuItems(
             text = { Text(tr(tasksActionLabelKey(toolbar))) },
             leadingIcon = { TasksActionIcon(toolbar, null) },
             onClick = { menuAction(ConversationToolbarAction.Tasks) },
+        )
+    }
+    if (inMenu(ConversationToolbarAction.Mute)) {
+        DropdownMenuItem(
+            text = { Text(tr(muteActionLabelKey(thread))) },
+            leadingIcon = { Icon(muteActionIcon(thread), contentDescription = null) },
+            onClick = { menuAction(ConversationToolbarAction.Mute) },
         )
     }
     if (inMenu(ConversationToolbarAction.Archive)) {
@@ -768,6 +789,7 @@ internal fun ThreadScrollEffects(
             }
         }
     }
+    HoldEndOnReaction(ui, listState, messages.lastOrNull(), replyOverlayPx)
     LaunchedEffect(messages.lastOrNull()?.id) {
         if (!ui.followNextLocalSend || messages.lastOrNull()?.id?.startsWith("local-send-") != true) return@LaunchedEffect
         ui.followNextLocalSend = false
@@ -893,6 +915,38 @@ internal fun ThreadScrollEffects(
         if (messageIndex >= 0) {
             listState.animateScrollToItem(messageIndex + threadHeaderItemCount(canLoadOlder || loadingOlder))
         }
+    }
+}
+
+/** A reaction makes the newest message taller, and the list, holding its top,
+ *  would grow it down behind the reply card. A reader at the end stays there. */
+@Composable
+private fun HoldEndOnReaction(
+    ui: ThreadScreenUi,
+    listState: LazyListState,
+    newest: MessageBody?,
+    replyOverlayPx: Int,
+) {
+    val newestId = newest?.id
+    val newestReactions = newest?.let { shownReactions(it, LocalOwnReactions.current).size } ?: 0
+    val endSlackPx = with(LocalDensity.current) { 24.dp.roundToPx() }
+    // Read while composing, when the layout is still the one without the reaction.
+    val atEndBeforeReaction =
+        remember(newestId, newestReactions) {
+            Snapshot.withoutReadObservation {
+                val info = listState.layoutInfo
+                listViewedToBottom(
+                    visible = info.visibleItemsInfo.map { ListItemGeometry(it.index, it.offset, it.size) },
+                    totalItemCount = info.totalItemsCount,
+                    viewportEndOffset = info.viewportEndOffset - replyOverlayPx,
+                    bottomSlackPx = endSlackPx,
+                )
+            }
+        }
+    LaunchedEffect(newestId, newestReactions) {
+        val before = ui.newestReactions
+        ui.newestReactions = newestId to newestReactions
+        if (atEndBeforeReaction && before?.first == newestId && newestReactions > (before?.second ?: 0)) ui.endHoldRequest += 1
     }
 }
 
@@ -1130,6 +1184,11 @@ internal fun BoxScope.ThreadMessageList(
     val chat = LocalChatColors.current
     val services = LocalPlatformServices.current
     val traditional = conversationLayout == ConversationLayout.Traditional
+    val gutters =
+        remember(messages, accountEmail, traditional, isRss) {
+            // A feed's items all come from the feed.
+            if (traditional || isRss) emptyMap() else senderGutters(messages, accountEmail)
+        }
     val sidePadding = if (traditional) 8.dp else 12.dp
     val edgePadding = if (traditional) 8.dp else 16.dp
     // The last message scrolls clear of the reply card,
@@ -1176,77 +1235,81 @@ internal fun BoxScope.ThreadMessageList(
         }
         items(messages, key = { it.id }) { message ->
             val outgoing = isOutgoing(message, accountEmail)
-            if (traditional) {
-                val expanded = isMessageExpanded(message)
-                MessageRow(
-                    message = message,
-                    outgoing = outgoing,
-                    preferHtml = preferHtml,
-                    searchQuery = normalizedSearch,
-                    activeSearchMatch = message.id == activeSearchId,
-                    expanded = expanded,
-                    onToggleExpanded = { onToggleExpanded(message, expanded) },
-                    actionsEnabled = !isRss,
-                    itemActionsEnabled = true,
-                    showSubject = isRss,
-                    isRss = isRss,
-                    remoteContent = actions.remoteContentFor(message),
-                    onForward = actions.onForward,
-                    onReplyAllToMessage = actions.onReplyAllToMessage,
-                    canReplyAllToMessage = actions.canReplyAllToMessage,
-                    onEditAsNew = actions.onEditAsNew,
-                    onOpenDraft = actions.onOpenDraft,
-                    onToggleRead = actions.onToggleRead,
-                    onToggleStarred = actions.onToggleStarred,
-                    onDelete = actions.onDelete,
-                    onOpenAttachment = actions.onOpenAttachment,
-                    onSaveAttachment = actions.onSaveAttachment,
-                    loadImageAttachment = actions.loadImageAttachment,
-                    onOpenImageAttachment = actions.onOpenImageAttachment,
-                    onOpenHtmlImage = { actions.onOpenHtmlImage(it, message) },
-                    onCopyMessageText = actions.onCopyMessageText,
-                    onComposeTo = actions.onComposeTo,
-                    onOpenUrl = services::openUrl,
-                    onRetryLoad = actions.onRetryLoad,
-                    onRespondToInvite = actions.onRespondToInvite,
-                    onRemoveInviteEvent = actions.onRemoveInviteEvent,
-                    onAddInviteToCalendar = actions.onAddInviteToCalendar,
-                )
-            } else {
-                MessageBubble(
-                    message = message,
-                    outgoing = outgoing,
-                    chat = chat,
-                    preferHtml = preferHtml,
-                    searchQuery = normalizedSearch,
-                    activeSearchMatch = message.id == activeSearchId,
-                    actionsEnabled = !isRss,
-                    itemActionsEnabled = true,
-                    showSubject = isRss,
-                    isRss = isRss,
-                    remoteContent = actions.remoteContentFor(message),
-                    onForward = actions.onForward,
-                    onReplyAllToMessage = actions.onReplyAllToMessage,
-                    canReplyAllToMessage = actions.canReplyAllToMessage,
-                    onEditAsNew = actions.onEditAsNew,
-                    onOpenDraft = actions.onOpenDraft,
-                    onToggleRead = actions.onToggleRead,
-                    onToggleStarred = actions.onToggleStarred,
-                    onDelete = actions.onDelete,
-                    onOpenAttachment = actions.onOpenAttachment,
-                    onSaveAttachment = actions.onSaveAttachment,
-                    loadImageAttachment = actions.loadImageAttachment,
-                    onOpenImageAttachment = actions.onOpenImageAttachment,
-                    onOpenHtmlImage = { actions.onOpenHtmlImage(it, message) },
-                    onCopyMessageText = actions.onCopyMessageText,
-                    onComposeTo = actions.onComposeTo,
-                    onOpenMessage = { ui.readerMessage = it },
-                    onOpenUrl = services::openUrl,
-                    onRetryLoad = actions.onRetryLoad,
-                    onRespondToInvite = actions.onRespondToInvite,
-                    onRemoveInviteEvent = actions.onRemoveInviteEvent,
-                    onAddInviteToCalendar = actions.onAddInviteToCalendar,
-                )
+            val replyFromBar = LocalReplyFromBar.current?.takeIf { LocalSwipeMessageToReply.current && canReplyFromBar(message) }
+            SwipeToReply(onReply = replyFromBar?.let { reply -> { reply(message) } }) {
+                if (traditional) {
+                    val expanded = isMessageExpanded(message)
+                    MessageRow(
+                        message = message,
+                        outgoing = outgoing,
+                        preferHtml = preferHtml,
+                        searchQuery = normalizedSearch,
+                        activeSearchMatch = message.id == activeSearchId,
+                        expanded = expanded,
+                        onToggleExpanded = { onToggleExpanded(message, expanded) },
+                        actionsEnabled = !isRss,
+                        itemActionsEnabled = true,
+                        showSubject = isRss,
+                        isRss = isRss,
+                        remoteContent = actions.remoteContentFor(message),
+                        onForward = actions.onForward,
+                        onReplyAllToMessage = actions.onReplyAllToMessage,
+                        canReplyAllToMessage = actions.canReplyAllToMessage,
+                        onEditAsNew = actions.onEditAsNew,
+                        onOpenDraft = actions.onOpenDraft,
+                        onToggleRead = actions.onToggleRead,
+                        onToggleStarred = actions.onToggleStarred,
+                        onDelete = actions.onDelete,
+                        onOpenAttachment = actions.onOpenAttachment,
+                        onSaveAttachment = actions.onSaveAttachment,
+                        loadImageAttachment = actions.loadImageAttachment,
+                        onOpenImageAttachment = actions.onOpenImageAttachment,
+                        onOpenHtmlImage = { actions.onOpenHtmlImage(it, message) },
+                        onCopyMessageText = actions.onCopyMessageText,
+                        onComposeTo = actions.onComposeTo,
+                        onOpenUrl = services::openUrl,
+                        onRetryLoad = actions.onRetryLoad,
+                        onRespondToInvite = actions.onRespondToInvite,
+                        onRemoveInviteEvent = actions.onRemoveInviteEvent,
+                        onAddInviteToCalendar = actions.onAddInviteToCalendar,
+                    )
+                } else {
+                    MessageBubble(
+                        message = message,
+                        outgoing = outgoing,
+                        senderGutter = gutters[message.id],
+                        chat = chat,
+                        preferHtml = preferHtml,
+                        searchQuery = normalizedSearch,
+                        activeSearchMatch = message.id == activeSearchId,
+                        actionsEnabled = !isRss,
+                        itemActionsEnabled = true,
+                        showSubject = isRss,
+                        isRss = isRss,
+                        remoteContent = actions.remoteContentFor(message),
+                        onForward = actions.onForward,
+                        onReplyAllToMessage = actions.onReplyAllToMessage,
+                        canReplyAllToMessage = actions.canReplyAllToMessage,
+                        onEditAsNew = actions.onEditAsNew,
+                        onOpenDraft = actions.onOpenDraft,
+                        onToggleRead = actions.onToggleRead,
+                        onToggleStarred = actions.onToggleStarred,
+                        onDelete = actions.onDelete,
+                        onOpenAttachment = actions.onOpenAttachment,
+                        onSaveAttachment = actions.onSaveAttachment,
+                        loadImageAttachment = actions.loadImageAttachment,
+                        onOpenImageAttachment = actions.onOpenImageAttachment,
+                        onOpenHtmlImage = { actions.onOpenHtmlImage(it, message) },
+                        onCopyMessageText = actions.onCopyMessageText,
+                        onComposeTo = actions.onComposeTo,
+                        onOpenMessage = { ui.readerMessage = it },
+                        onOpenUrl = services::openUrl,
+                        onRetryLoad = actions.onRetryLoad,
+                        onRespondToInvite = actions.onRespondToInvite,
+                        onRemoveInviteEvent = actions.onRemoveInviteEvent,
+                        onAddInviteToCalendar = actions.onAddInviteToCalendar,
+                    )
+                }
             }
         }
         item(key = "conversation-end") {
@@ -1281,6 +1344,7 @@ internal fun BoxScope.ThreadMessageList(
         fadeAtBottomPx = if (pinnedHeaderHeightPx > 0) 0f else fadePx,
         // A little heavier: the status bar's icons sit on it.
         tintAlpha = 0.4f,
+        statusBarPx = statusBarHeightPx(),
         modifier = Modifier.align(Alignment.TopCenter),
     )
     FrostedBand(
@@ -1465,8 +1529,11 @@ internal fun BoxScope.ThreadFooter(
                 onChange = quickReply.onChange,
                 attachments = quickReply.attachments,
                 failureMessage = quickReply.failure,
+                replyingTo = quickReply.replyingTo,
                 sendShortcutMode = quickReply.sendShortcutMode,
+                signature = quickReply.signature,
                 onAttach = quickReply.onAttach,
+                voiceNote = quickReply.voiceNote,
                 onRemoveAttachment = quickReply.onRemoveAttachment,
                 onOpenFullEditor = quickReply.onOpenFullEditor,
                 onFocusChange = { focused ->
@@ -1491,6 +1558,7 @@ internal fun BoxScope.ThreadFooter(
                     ui.followNextLocalSend = true
                     quickReply.onSend()
                 },
+                onSchedule = quickReply.onSchedule,
                 onRetry = quickReply.onRetry,
                 hasContent = quickReply.hasContent,
                 sending = quickReply.sending,
@@ -1875,10 +1943,35 @@ private fun FeedMenuItems(
     )
 }
 
+private fun muteActionLabelKey(thread: ThreadSummary?): String = if (thread?.muted == true) "chats.unmute" else "chats.mute"
+
+private fun muteActionIcon(thread: ThreadSummary?): ImageVector = if (thread?.muted == true) Icons.Filled.Notifications else ConversationToolbarAction.Mute.icon
+
 /** The tick's green, as on desktop. */
 private val TASK_DONE_TINT = Color(0xFF10B981)
 
-/** Tasks completes the conversation's open task, else adds it. */
+/** Tasks in the bar: a tap adds the conversation or completes its task, and a
+ *  long press, which an IconButton doesn't take, asks for a list or reminder. */
+@Composable
+private fun TasksBarButton(toolbar: ThreadToolbar) {
+    Box(
+        Modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .combinedClickable(
+                role = Role.Button,
+                onLongClickLabel = tr("tasks.addOrRemind"),
+                onLongClick = toolbar::openTasksMenu,
+                onClick = { toolbar.run(ConversationToolbarAction.Tasks) },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        TasksActionIcon(toolbar, tr(if (toolbar.taskOpen) "tasks.completeThreadTask" else "tasks.addFromMessage"))
+    }
+}
+
+/** Tasks in the ⋯ menu completes the conversation's open task, else asks how
+ *  to add it. */
 private fun tasksActionLabelKey(toolbar: ThreadToolbar): String = if (toolbar.taskOpen) "tasks.completeThreadTask" else ConversationToolbarAction.Tasks.labelKey
 
 /** Tasks' icon: lit while the conversation has an open task, as Star is while

@@ -110,6 +110,8 @@ struct Meron: App {
                         accountId: target.accountId,
                         folder: target.folder,
                         threadKey: target.threadKey,
+                        chatId: 0,
+                        move: false,
                         nonce: Int64(Date().timeIntervalSince1970 * 1000)
                     ))
                 }
@@ -138,6 +140,8 @@ struct Meron: App {
         if let target = iosWidgetThreadTarget(url) {
             incomingThreadEvents.offer(target: NotificationThreadTarget(
                 accountId: target.accountId, folder: target.folder, threadKey: target.threadKey,
+                chatId: 0,
+                move: false,
                 nonce: Int64(Date().timeIntervalSince1970 * 1000)
             ))
             return

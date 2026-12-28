@@ -1,5 +1,18 @@
 import { useState } from 'react'
-import { Archive, Download, ExternalLink, ListPlus, Moon, Printer, ShieldAlert, Star, Sun, Trash2 } from 'lucide-react'
+import {
+  Archive,
+  Bell,
+  BellOff,
+  Download,
+  ExternalLink,
+  ListPlus,
+  Moon,
+  Printer,
+  ShieldAlert,
+  Star,
+  Sun,
+  Trash2,
+} from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { useValue } from '@legendapp/state/react'
 import { printThread } from '../../lib/printMail'
@@ -10,6 +23,7 @@ import { useTranslation } from '../../lib/i18n'
 import { accounts$, isLocalAccountId } from '../../states/accounts'
 import { exportThreadsAsEml } from '../../states/emlExport'
 import { starThread } from '../../states/mailFlags'
+import { setThreadMuted, threadMuted } from '../../states/mailMute'
 import { deletesForever, isDraftFolder } from '../../states/mailFolders'
 import { archiveThread, deleteThread, moveThreadToFolder } from '../../states/mailMoves'
 import { mail$ } from '../../states/mail'
@@ -30,6 +44,7 @@ export const CONVERSATION_ACTION_META: Record<ConversationToolbarAction, { icon:
   saveEml: { icon: Download, labelKey: 'chat.actions.saveAsEml' },
   openInNewWindow: { icon: ExternalLink, labelKey: 'threads.actions.openInNewWindow' },
   messageBodyAppearance: { icon: Moon, labelKey: 'settings.appearance.messageBodyAppearance' },
+  mute: { icon: BellOff, labelKey: 'chats.mute' },
 }
 
 export type ConversationAction = {
@@ -48,8 +63,8 @@ export type ConversationAction = {
 /**
  * The open conversation's thread actions, defined once for every place that
  * offers them: the toolbar's pinned buttons and the ⋯ / right-click menu. Add
- * to tasks has no menu entry; the toolbar renders it as AddToTasksButton, which
- * picks a list, so its `run` is never called.
+ * to tasks needs a list picked, so its `run` is never called: the toolbar
+ * renders it as AddToTasksButton and the menu as AddMailToTasksMenu.
  */
 export function useConversationActions(
   thread: Message,
@@ -62,6 +77,7 @@ export function useConversationActions(
   const tasksEnabled = useValue(settings$.tasksEnabled)
   const bodyTheme = useMessageBodyTheme()
   const darkBody = bodyTheme?.appearance === 'dark'
+  const muted = useValue(() => threadMuted(thread.thread_id))
   const [printing, setPrinting] = useState(false)
 
   // The same wording, and the same permanence in Trash, as the thread list's menu.
@@ -144,6 +160,13 @@ export function useConversationActions(
       label: t(darkBody ? 'chat.useLightMessageBackground' : 'chat.useDarkMessageBackground'),
       available: true,
       run: () => settings$.messageBodyAppearance.set(darkBody ? 'light' : 'dark'),
+    },
+    mute: {
+      icon: muted ? Bell : BellOff,
+      label: t(muted ? 'chats.unmute' : 'chats.mute'),
+      // Local folders get no new mail, and a feed is muted with its account.
+      available: !isRSS && !isLocal,
+      run: () => void setThreadMuted(thread.thread_id, !muted),
     },
   }
   return { actions, printing }

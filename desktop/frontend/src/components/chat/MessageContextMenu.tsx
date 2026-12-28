@@ -20,6 +20,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import { useValue } from '@legendapp/state/react'
+import { useState } from 'react'
 import { mailHtmlToText } from '../../lib/html'
 import {
   canShowTranslateAction,
@@ -40,11 +41,13 @@ import {
 } from '../../states/compose'
 import { mayQuoteSelection } from '../../states/composeQuote'
 import { messageCanReplyAll } from '../../states/composeReply'
+import { canChooseReplyTarget, chooseReplyTarget } from '../../states/quickReply'
 import { printMail } from '../../lib/printMail'
 import { copyAttachmentImage, downloadAttachment, saveMessageAsEml, showMessageSource } from '../../states/mail'
 import { markMessageReadState, starMessage } from '../../states/mailFlags'
 import { isDraftFolder } from '../../states/mailFolders'
 import { isLocalSendId } from '../../states/pendingSends'
+import { reactToMessage, shownReactions } from '../../states/reactions'
 import { deleteMessage } from '../../states/mailMoves'
 import { copyText, openExternal } from '../../lib/native'
 import { FloatingContextMenu } from '../menu/FloatingContextMenu'
@@ -52,6 +55,8 @@ import { MenuItem } from '../menu/MenuItem'
 import { MenuSection, MenuSections } from '../menu/MenuSections'
 import type { MessageContextMenuState } from '../../states/thread'
 import type { Message } from '../../types'
+import { EmojiPicker } from './EmojiPicker'
+import { ReactionPicker } from './ReactionPicker'
 import { useConversationMode } from './useMessageView'
 
 // Right-click menu for a message (or a link inside it). Clamps itself inside the
@@ -90,6 +95,10 @@ export function MessageContextMenu({
   htmlView?: boolean
 }) {
   const { t } = useTranslation()
+  // Here rather than in the picker: the menu is placed again as it renders, so
+  // the larger picker stays on screen.
+  const [allEmoji, setAllEmoji] = useState(false)
+  const reacted = useValue(() => shownReactions(state.message).flatMap((r) => (r.outgoing ? [r.emoji] : [])))
   const conversationMode = useConversationMode(state.message.account_id)
   const showsHtml = htmlView ?? conversationMode === 'html'
   const isDraft = isDraftFolder(state.message.folder_id, state.message.account_id)
@@ -133,7 +142,15 @@ export function MessageContextMenu({
       // Scrolls rather than running off a short window.
       className="fixed z-[61] max-h-[calc(100vh-1rem)] min-w-[180px] overflow-y-auto bg-header shadow-xl"
     >
-      {state.selection ? (
+      {allEmoji ? (
+        <EmojiPicker
+          label={t('chat.actions.react')}
+          taken={reacted}
+          note={t('chat.reactNote')}
+          onClose={onClose}
+          onPick={(emoji) => reactToMessage(state.message, emoji)}
+        />
+      ) : state.selection ? (
         <MenuSections>
           {/* On macOS right-clicking a link also selects its text: offer both. */}
           <MenuSection>{linkItems}</MenuSection>
@@ -191,8 +208,15 @@ export function MessageContextMenu({
             )}
           </MenuSection>
         </MenuSections>
+      ) : state.reactOnly ? (
+        <ReactionPicker message={state.message} onClose={onClose} onMore={() => setAllEmoji(true)} />
       ) : (
         <MenuSections>
+          <MenuSection>
+            {state.message.can_react && (
+              <ReactionPicker message={state.message} onClose={onClose} onMore={() => setAllEmoji(true)} />
+            )}
+          </MenuSection>
           <MenuSection>
             {(isDraft || !state.hideOpenInNewTab) && (
               <MenuItem
@@ -285,6 +309,17 @@ export function MessageContextMenu({
                 onClick={() => {
                   onClose()
                   onReply()
+                }}
+              />
+            )}
+            {!onReply && !isRSS && !headerOnly && canChooseReplyTarget(state.message) && (
+              <MenuItem
+                icon={<Reply size={13} className="text-accent" />}
+                label={t('chat.actions.reply')}
+                onClick={() => {
+                  const message = state.message
+                  onClose()
+                  chooseReplyTarget(message)
                 }}
               />
             )}

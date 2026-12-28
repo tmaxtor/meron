@@ -1,5 +1,6 @@
 package jp.nonbili.meron.shared
 
+import jp.nonbili.meron.shared.protocol.DraftForwards
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -8,6 +9,28 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class MobileResponseParsersTest {
+    @Test
+    fun recognizesTheCoreRefusingAnotherGoogleAccount() {
+        assertTrue(
+            isWrongGoogleAccountFailure(
+                "Signed in to Google as other.user@example.com, not me@example.com: sign in with me@example.com to reconnect it.",
+            ),
+        )
+        assertTrue(isWrongGoogleAccountFailure("Google did not say which account signed in: sign in with me@example.com again."))
+        assertFalse(isWrongGoogleAccountFailure("oauth response missing refresh_token"))
+        assertFalse(isWrongGoogleAccountFailure(null))
+    }
+
+    @Test
+    fun readsTheSignedInAccountIdFromAnOAuthReply() {
+        assertEquals(
+            "bob@example.com",
+            parseAccountResponseId("""{"id":1,"result":{"account":{"id":"bob@example.com","email":"bob@example.com"}}}"""),
+        )
+        assertNull(parseAccountResponseId("""{"id":1,"result":{}}"""))
+        assertNull(parseAccountResponseId("not json"))
+    }
+
     @Test
     fun parsesAScheduledMessageForTheReader() {
         val content =
@@ -756,7 +779,7 @@ class MobileResponseParsersTest {
     fun parsesThreadReadEnvelope() {
         val messages =
             parseThreadReadResponse(
-                """{"id":3,"result":{"messages":[{"id":"acc#INBOX#t#9","from_name":"Ada","from_addr":"ada@example.com","to":"Me <me@example.com>","cc":"Copy <copy@example.com>","bcc":"Hidden <hidden@example.com>","subject":"Cached subject","body":"Hello from cache","body_html":"<p>Hello from cache</p>","media_missing":2,"date":300,"unread":true,"starred":true,"reply_to":"Team <team@example.com>","message_id":"m1@example.com","in_reply_to":"parent@example.com","references":"<root@example.com>","outgoing":true,"has_attachments":true,"attachments":[{"filename":"note.txt","mime":"text/plain","size":2,"key":"acc/INBOX/9/1.txt"},{"filename":"remote.jpg","mime":"image/jpeg","size":0,"url":"https://example.com/remote.jpg"}]}]}}""",
+                """{"id":3,"result":{"messages":[{"id":"acc#INBOX#t#9","from_name":"Ada","from_addr":"ada@example.com","to":"Me <me@example.com>","cc":"Copy <copy@example.com>","bcc":"Hidden <hidden@example.com>","subject":"Cached subject","body":"Hello from cache","body_html":"<p>Hello from cache</p>","media_missing":2,"reactions":[{"emoji":"👍","from_name":"Bob","from_addr":"bob@example.com","outgoing":false}],"can_react":true,"forwarded":true,"draft_forwards":{"message_id":"original@example.com","account":"acc"},"date":300,"unread":true,"starred":true,"reply_to":"Team <team@example.com>","message_id":"m1@example.com","in_reply_to":"parent@example.com","references":"<root@example.com>","outgoing":true,"has_attachments":true,"attachments":[{"filename":"note.txt","mime":"text/plain","size":2,"key":"acc/INBOX/9/1.txt"},{"filename":"remote.jpg","mime":"image/jpeg","size":0,"url":"https://example.com/remote.jpg"}]}]}}""",
             )
 
         assertEquals(1, messages.size)
@@ -769,6 +792,11 @@ class MobileResponseParsersTest {
         assertEquals("Hello from cache", messages[0].body)
         assertEquals("<p>Hello from cache</p>", messages[0].bodyHtml)
         assertEquals(2, messages[0].mediaMissing)
+        assertEquals("👍", messages[0].reactions.single().emoji)
+        assertTrue(messages[0].canReact)
+        assertTrue(messages[0].forwarded)
+        assertEquals(DraftForwards("original@example.com", "acc"), messages[0].draftForwards)
+        assertEquals("Bob", messages[0].reactions.single().fromName)
         assertEquals(300, messages[0].dateEpochSeconds)
         assertEquals("ada@example.com", messages[0].fromAddr)
         assertEquals("Team <team@example.com>", messages[0].replyTo)

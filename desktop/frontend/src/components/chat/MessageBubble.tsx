@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { useValue } from '@legendapp/state/react'
 import type { MouseEvent } from 'react'
 import { useTranslation } from '../../lib/i18n'
-import { AlertCircle, Check, ChevronDown, ExternalLink, Loader2, MoreHorizontal, Star } from 'lucide-react'
+import { AlertCircle, Check, ChevronDown, ExternalLink, Loader2, MoreHorizontal, SmilePlus, Star } from 'lucide-react'
 
 import { openDraftCompose, openMessageTab } from '../../states/compose'
 import { retrySend } from '../../states/quickReplySend'
@@ -12,9 +12,12 @@ import type { Message } from '../../types'
 import { targetWithin, useDismissOnOutside } from '../menu/useDismissOnOutside'
 import { formatFullTimestamp, formatMessageStamp } from './messageHelpers'
 import { AddressRow } from './AddressList'
+import { Avatar } from '../avatar/Avatar'
+import { ForwardedMark } from './ForwardedMark'
 import { RemoteContentButton } from './RemoteContentButton'
 import { CryptoBadge } from '../crypto/CryptoBadge'
 import { MessageContent } from './MessageContent'
+import type { SenderGutter } from './senderGutters'
 import { useMessageView } from './useMessageView'
 
 // The bubble's horizontal chrome: p-3.5 on both sides is rem-based, so it scales with
@@ -29,9 +32,11 @@ interface MessageBubbleProps {
   message: Message
   // Index of this bubble's first image within the thread-wide gallery list.
   galleryOffset: number
+  /** Set on incoming messages where several people wrote (see senderGutters). */
+  senderGutter?: SenderGutter
 }
 
-export function MessageBubble({ message, galleryOffset }: MessageBubbleProps) {
+export function MessageBubble({ message, galleryOffset, senderGutter }: MessageBubbleProps) {
   const { t } = useTranslation()
   const [metaOpen, setMetaOpen] = useState(false)
   // The overlay below is stacked with the list, so it lies under the composer
@@ -76,9 +81,9 @@ export function MessageBubble({ message, galleryOffset }: MessageBubbleProps) {
     return () => window.clearTimeout(timer)
   }, [widthPending])
 
-  const openActionsMenu = (event: MouseEvent<HTMLButtonElement>) => {
+  const openActionsMenu = (event: MouseEvent<HTMLButtonElement>, reactOnly = false) => {
     const rect = event.currentTarget.getBoundingClientRect()
-    thread$.messageContextMenu.set({ x: rect.right, y: rect.bottom + 4, message })
+    thread$.messageContextMenu.set({ x: rect.right, y: rect.bottom + 4, message, reactOnly })
   }
   const openMessageOrDraftTab = () => {
     if (isDraft) {
@@ -89,7 +94,14 @@ export function MessageBubble({ message, galleryOffset }: MessageBubbleProps) {
   }
 
   return (
-    <div className={`flex w-full animate-slide-up ${outgoing ? 'justify-end' : 'justify-start'}`}>
+    <div
+      className={`flex w-full animate-slide-up ${outgoing ? 'justify-end' : 'justify-start'} ${senderGutter ? 'relative pl-9' : ''}`}
+    >
+      {senderGutter === 'avatar' && (
+        <span aria-hidden="true" data-sender-avatar className="absolute top-0 left-0">
+          <Avatar name={view.avatarName} email={view.avatarEmail} src={view.avatarSrc} size={28} />
+        </span>
+      )}
       <div
         style={
           hugsText && naturalWidth
@@ -107,6 +119,17 @@ export function MessageBubble({ message, galleryOffset }: MessageBubbleProps) {
         }`}
       >
         <div className="absolute right-2 -top-3.5 z-20 flex items-center gap-1 rounded-full border border-border/40 bg-header/95 p-0.5 text-secondary opacity-0 shadow-sm transition-opacity group-hover/message-bubble:opacity-100 focus-within:opacity-100">
+          {message.can_react && (
+            <button
+              type="button"
+              title={t('chat.actions.react')}
+              aria-label={t('chat.actions.react')}
+              onClick={(event) => openActionsMenu(event, true)}
+              className="flex h-6 w-6 items-center justify-center rounded-full hover:bg-hover hover:text-primary cursor-pointer transition-colors"
+            >
+              <SmilePlus size={13} />
+            </button>
+          )}
           <button
             type="button"
             title={isDraft ? t('chat.actions.openDraft') : t('threads.actions.openInNewTab')}
@@ -120,7 +143,7 @@ export function MessageBubble({ message, galleryOffset }: MessageBubbleProps) {
             type="button"
             title={t('common.more')}
             aria-label={t('chat.moreMessageActions')}
-            onClick={openActionsMenu}
+            onClick={(event) => openActionsMenu(event)}
             className="flex h-6 w-6 items-center justify-center rounded-full hover:bg-hover hover:text-primary cursor-pointer transition-colors"
           >
             <MoreHorizontal size={14} />
@@ -176,6 +199,7 @@ export function MessageBubble({ message, galleryOffset }: MessageBubbleProps) {
               </span>
             )}
             {message.starred && <Star size={11} className="fill-amber-500 text-amber-500" />}
+            {message.forwarded && <ForwardedMark size={11} />}
             <CryptoBadge
               crypto={message.crypto}
               accountId={message.account_id}

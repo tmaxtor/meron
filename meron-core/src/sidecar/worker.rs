@@ -22,7 +22,9 @@
 //! `gmail_oauth` or `outlook_oauth`, whose secrets are `access_token` and
 //! `refresh_token`, with the access token's `token_expires_at`), removes
 //! stored ones the list leaves out,
-//! and refuses to add or remove any itself. Names are set when an account is
+//! and refuses to add or remove any itself. Feed accounts, which hold no
+//! credentials, are the store's alone: the user adds and removes them in the
+//! worker, and their feeds are fetched as the guard allows. Names are set when an account is
 //! created; after that they are the user's.
 //! With a `guard`, the worker connects to servers other than the `trusted`
 //! ones (the administrator's own) on public addresses only. With `any_host`,
@@ -36,9 +38,18 @@
 //! worker. The server runs an OAuth sign-in through the worker (`oauth.mailbox`,
 //! `oauth.authorizeUrl`, `oauth.exchangeCode`, which reach the provider's own
 //! endpoints only), and asks it for an OAuth mailbox's current access token
-//! (`worker.accessToken`); it forwards none of these from a client. Nothing
-//! runs in the background: no IDLE, body prefetch, polls, device sync or
-//! scheduled sending. On closing stdin the worker finishes the requests it was
+//! (`worker.accessToken`); it forwards none of these from a client. While a rule
+//! forwards a message, which must not be cut short, the worker says so
+//! (`worker.forwarding`, `{"active":true}` and then `false`). Nothing
+//! runs in the background: no IDLE, body prefetch, polls or device sync, and mail
+//! kept to send later goes when the server's own scheduler has a worker send it
+//! (`worker.outboxRun`; `worker.outboxNext` says when, and it forwards neither
+//! from a client). Reminders of tasks and events likewise: `worker.reminders`
+//! claims those due, for the server to show, and says when the next is;
+//! `worker.remindersStill` says which of some claimed still stand. And feeds:
+//! `worker.feedsRun` fetches those due and says when the next are; the server
+//! may start a worker for it without any secrets. The
+//! user's days and hours are those of the zone in `TZ`. On closing stdin the worker finishes the requests it was
 //! given, and the work they started, then exits.
 
 use std::collections::HashMap;
@@ -46,7 +57,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use meron_core::engine::{Engine, EngineHost};
+use meron_core::engine::{Engine, EngineHost, scheduled};
 use meron_core::protocol::{Request, ready_event};
 use meron_core::secrets::Secrets;
 use meron_core::{imap, store};
@@ -72,27 +83,24 @@ pub(crate) fn enabled() -> bool {
 /// Why a worker refuses `req`, if it does: what the server manages itself
 /// (adding, reconnecting and removing accounts, whose credentials it holds,
 /// and where they connect) or doesn't offer (local folders, backups, IDLE
-/// watches, device sync, the outbox, which needs a scheduler).
+/// watches, device sync). Feed accounts are the worker's own.
 pub(crate) fn refusal(req: &Request) -> Option<&'static str> {
     if !enabled() {
         return None;
     }
     let method = req.method.as_str();
     let refused = crate::sidecar::local::handles(req)
-        // A worker runs no scheduler: send-later mail would never go. Nor
-        // does it reach the calendar, contact and task servers a user names.
+        // A worker doesn't reach the calendar, contact and task servers a
+        // user names.
         || [
             "sync.",
             "watch.",
             "backup.",
             "store.",
-            "scheduled.",
             "caldav.",
             "carddav.",
             "googleTasks.",
-            // Feeds and OpenPGP key lookups reach hosts of the user's
-            // choosing; a worker reaches only the servers the gateway names.
-            "rss.",
+            // Keyrings and key lookups the server doesn't offer.
             "pgp.",
         ]
             .iter()
@@ -103,8 +111,6 @@ pub(crate) fn refusal(req: &Request) -> Option<&'static str> {
         || matches!(
             method,
             "account.connect"
-                | "account.addRss"
-                | "account.remove"
                 // Where an account connects the server keeps with the account;
                 // a user-set proxy or alias server would reach hosts of the
                 // user's choosing from inside the server's network.
@@ -139,6 +145,8 @@ pub(crate) fn refusal(req: &Request) -> Option<&'static str> {
                 | "save_draft"
                 | "discard_draft"
         )
+        // Only a feed account is the worker's to remove.
+        || (method == "account.remove" && !names_a_feed_account(&req.params))
         // A server's certificate, where mailboxes may be on servers of the
         // user's choosing, reached as the guard allows: through no proxy of
         // the request's (the app-wide one a worker can't set).
@@ -164,6 +172,16 @@ pub(crate) fn refusal(req: &Request) -> Option<&'static str> {
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(guarded_setting));
     refused.then_some("not available in a worker")
+}
+
+/// Whether an `account.remove` names a feed account, whose ids alone start
+/// with `rss-`: by the param the command reads first (`account`, then `id`).
+fn names_a_feed_account(params: &Value) -> bool {
+    params
+        .get("account")
+        .and_then(Value::as_str)
+        .or_else(|| params.get("id").and_then(Value::as_str))
+        .is_some_and(|id| id.starts_with("rss-"))
 }
 
 /// `worker.accessToken {account}`: an OAuth mailbox's access token, renewed
@@ -544,6 +562,21 @@ pub(crate) async fn run(out: Writer) {
         }
         return fatal(&out, &format!("worker mode needs {name}")).await;
     }
+    // Before the first connection: the sandbox lets the worker make none.
+    #[cfg(target_os = "linux")]
+    if let Some(fd) = super::sandbox::broker_fd() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // SAFETY: F_GETFD on a descriptor number; one that isn't open fails.
+        if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+            return fatal(&out, "MERON_WORKER_NET: no such descriptor").await;
+        }
+        // SAFETY: open, and started with for this alone: nothing else in the
+        // process has it.
+        let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+        if let Err(e) = meron_core::net_broker::install(socket) {
+            return fatal(&out, &format!("MERON_WORKER_NET: {e}")).await;
+        }
+    }
     let bootstrap = match lines.next_line().await {
         Ok(Some(line)) => match serde_json::from_str::<BootstrapLine>(&line) {
             Ok(line) => line.bootstrap,
@@ -578,6 +611,11 @@ pub(crate) async fn run(out: Writer) {
         });
     }
     let _ = ANY_HOST.set(bootstrap.any_host);
+
+    if super::chat_worker::enabled() {
+        super::chat_worker::run(out, lines, bootstrap.db_key).await;
+        return;
+    }
 
     // Decrypted attachments last as long as the worker: the server runs one
     // worker per profile at a time, so none other shows them.
@@ -644,6 +682,19 @@ pub(crate) async fn run(out: Writer) {
             let detail = json!({ "account": account, "folder": folder });
             tokio::spawn(async move { emit(&writer, "mail.synced", detail).await });
         }));
+        let writer = out.clone();
+        let _ = engine.rule_forwarding.set(Arc::new(move |active| {
+            let writer = writer.clone();
+            Box::pin(async move {
+                emit(&writer, "worker.forwarding", json!({ "active": active })).await
+            })
+        }));
+    }
+
+    // One worker at a time has the store, so whatever is still being sent in
+    // it was cut short with the last.
+    if let Err(e) = scheduled::recover_interrupted(&engine) {
+        meron_core::elog!("scheduled mail recovery: {e:#}");
     }
 
     emit(&out, "ready", ready_event()).await;
@@ -676,7 +727,7 @@ fn clear_decrypted_attachments() {
     }
 }
 
-async fn fatal(out: &Writer, message: &str) {
+pub(super) async fn fatal(out: &Writer, message: &str) {
     meron_core::elog!("meron-core: {message}");
     emit(out, "core.fatal", json!({ "message": message })).await;
 }

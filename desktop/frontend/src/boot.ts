@@ -8,6 +8,7 @@ import { CALENDAR_SESSION_KEYS, restoreCalendarSession } from './states/calendar
 import { accounts$ } from './states/accounts'
 import { CONTACTS_PREF_KEYS, restoreContacts } from './states/contacts'
 import { openMailtoCompose, openThreadTabById, restoreTabSession, restoreThreadWindowDrafts } from './states/compose'
+import { openNotifiedChat } from './states/chats'
 import { sweepComposerFiles } from './lib/composerMedia'
 
 // App bootstrap: load the system check, accounts, and persisted settings in
@@ -16,7 +17,8 @@ import { sweepComposerFiles } from './lib/composerMedia'
 // Accounts and prefs retry on a timeout: the core answers them from the store,
 // which a first start after an upgrade may hold for a while (migrations), and a
 // window booted without them stays empty until restarted.
-export async function boot() {
+// Answers whether the settings could be read.
+export async function boot(): Promise<boolean> {
   const [systemResult, accountResult, prefsResult, trayStyle, appIcon] = await Promise.all([
     invoke<SystemCheck>('system.check'),
     invokeRetryingTimeout<{ accounts: Account[] }>('account.list'),
@@ -32,11 +34,11 @@ export async function boot() {
       // Reading our prefs is also how this window claims write ordering from
       // whatever session ran before it (see `activate_pref_session` in core).
       session: WRITE_SESSION,
-    }).catch(() => ({ prefs: {} })),
+    }).catch(() => null),
     invoke<{ monochrome: boolean }>('tray.getStyle').catch(() => null),
     invoke<{ custom: boolean; colour: string; supported: boolean; platform: string }>('appIcon.get').catch(() => null),
   ])
-  const prefs: Record<string, unknown> = prefsResult.prefs || {}
+  const prefs: Record<string, unknown> = prefsResult?.prefs || {}
   hydrateSettings(prefs)
   hydrateTrayStyle(trayStyle?.monochrome ?? systemResult.tray_monochrome ?? systemResult.platform !== 'windows')
   hydrateAppIcon(appIcon)
@@ -70,7 +72,8 @@ export async function boot() {
     for (const detail of pendingClicks as { threadId?: string; threadKey?: string }[]) {
       const threadId = detail?.threadId || detail?.threadKey
       // In click order, so the last one clicked ends up selected.
-      if (threadId) await openThreadTabById(threadId).catch(() => {})
+      if (threadId && !openNotifiedChat(threadId)) await openThreadTabById(threadId).catch(() => {})
     }
   }
+  return prefsResult !== null
 }

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -168,10 +169,31 @@ internal fun usesHtmlBody(
     searchQuery: String,
 ): Boolean = preferHtml && message.bodyHtml.isNotBlank() && searchQuery.isBlank()
 
+/** The room beside an incoming bubble where several people wrote. */
+@Composable
+private fun SenderGutterSlot(
+    message: MessageBody,
+    gutter: SenderGutter?,
+) {
+    if (gutter == null) return
+    Box(Modifier.width(36.dp)) {
+        if (gutter == SenderGutter.Avatar) {
+            SenderAvatar(
+                label = message.from.ifBlank { message.fromAddr },
+                enabled = LocalShowSenderImages.current,
+                size = 28.dp,
+                email = message.fromAddr,
+            )
+        }
+    }
+}
+
 @Composable
 internal fun MessageBubble(
     message: MessageBody,
     outgoing: Boolean,
+    // Set on incoming messages where several people wrote (see [senderGutters]).
+    senderGutter: SenderGutter?,
     chat: ChatColors,
     preferHtml: Boolean,
     searchQuery: String,
@@ -264,6 +286,7 @@ internal fun MessageBubble(
         Modifier.fillMaxWidth(),
         horizontalArrangement = if (outgoing) Arrangement.End else Arrangement.Start,
     ) {
+        SenderGutterSlot(message, senderGutter)
         Column(
             Modifier
                 // Bubble width tracks the screen: ~85% of available width so it
@@ -388,6 +411,7 @@ internal fun MessageBubble(
                     preferHtml = preferHtml && !translated,
                     searchQuery = searchQuery,
                 )
+                if (message.forwarded) ForwardedMark(tint = textColor.copy(alpha = 0.55f))
                 Text(
                     formatInboxTimestamp(message.dateEpochSeconds),
                     fontSize = 10.5.sp,
@@ -581,7 +605,7 @@ internal fun ColumnScope.MessageBodyContent(
     // Whether the long body and its quote are open stays with the bubble when
     // the server's copy of a sent reply takes its place under a new id.
     val foldKey = SentCopyKeys.keyFor(message.id)
-    MessageCryptoStatus(message)
+    MessageCryptoStatus(message, surface)
     if (showSubject && message.subject.isNotBlank()) {
         Text(
             text = highlightedMessageText(message.subject, searchQuery, activeSearchMatch),
@@ -629,6 +653,7 @@ internal fun ColumnScope.MessageBodyContent(
                 html = message.bodyHtml,
                 mediaMissing = message.mediaMissing,
                 quoteKey = foldKey,
+                ownSignature = ownSignatureOf(message),
                 allowRemote = remoteContent.allowRemote,
                 isRss = isRss,
                 maxHeight = bodyMaxHeight,
@@ -665,10 +690,9 @@ internal fun ColumnScope.MessageBodyContent(
         // message text, matching the desktop chat reader.
         // The quoted tail folds behind a toggle (see QuoteFold), and opens on its
         // own while the in-thread search matches inside it.
-        val quoted =
-            remember(message.body, message.bodyQuoteStart, message.bodyLinks) {
-                splitQuotedBody(message.body, message.bodyQuoteStart, plainBodyLinks(message.body, message.bodyLinks))
-            }
+        // So does our own signature.
+        val folded = rememberFoldedBody(message, ownSignatureOf(message), translated = translatedBody != null)
+        val quoted = folded.body
         var quoteOpen by remember(foldKey) { mutableStateOf(QuoteFoldMemory.isOpen(foldKey)) }
         val showQuote = quoteOpen || quoteMatchesSearch(quoted.quote, searchQuery)
         val bodyStyle =
@@ -711,6 +735,7 @@ internal fun ColumnScope.MessageBodyContent(
                             quoteOpen = !showQuote
                             QuoteFoldMemory.setOpen(foldKey, quoteOpen)
                         },
+                        signatureOnly = folded.signatureOnly,
                     )
                     if (showQuote) {
                         SelectableMessageText(
@@ -775,6 +800,7 @@ internal fun ColumnScope.MessageBodyContent(
             }
         }
     }
+    MessageReactions(message, textColor, Modifier.padding(horizontal = chromeInset).padding(top = 6.dp))
     // Send lifecycle for an optimistically inserted reply: shown until the
     // canonical sent message replaces it on re-fetch (which clears the
     // status). On failure the bubble stays visible so the reply isn't lost.

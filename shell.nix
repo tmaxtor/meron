@@ -7,16 +7,17 @@ let
   # keeps nix out of the compiler's way — this shell is only here for the tools
   # below, above all rustup, which the universal Mac App Store build needs for
   # the second Rust target. Linux does want a compiler, for cgo and webkit.
-  mkShell = if pkgs.stdenv.isDarwin then pkgs.mkShellNoCC else pkgs.mkShell;
+  mkShell = if pkgs.stdenv.hostPlatform.isDarwin then pkgs.mkShellNoCC else pkgs.mkShell;
 in
 mkShell {
   packages = with pkgs; [
     bun
     coreutils
     go
+    protobuf
     rustup
     sqlite
-  ] ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
+  ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
     dbus
     gcc
     gtk4
@@ -25,13 +26,13 @@ mkShell {
   ];
 
   shellHook = ''
-    ${pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+    ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
       export GIO_MODULE_DIR="${pkgs.glib-networking}/lib/gio/modules"
       export XDG_DATA_DIRS="${pkgs.gtk4}/share:${pkgs.gsettings-desktop-schemas}/share:''${XDG_DATA_DIRS:-}"
     ''}
     # Where `go install` puts the Wails CLI, so `bun run dev` finds it.
     export PATH="$(go env GOPATH)/bin:$PATH"
-    echo "Meron dev shell: bun, Go, Rust, and sqlite are available."
+    echo "Meron dev shell: bun, Go, Rust, protoc, and sqlite are available."
     echo "Install the Wails CLI with: go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0"
   '';
 }

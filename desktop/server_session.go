@@ -343,16 +343,36 @@ func profileDisplayName(p serverProfile) string {
 	return p.URL
 }
 
-// runEvents relays the server's event stream to the page, and its new mail
-// to the desktop's notifications, reconnecting until the session ends.
+// runEvents relays the server's event stream to the page, and its new mail,
+// chat messages and reminders to the desktop's notifications, reconnecting
+// until the session ends.
 func (s *serverSession) runEvents() {
 	if s.wait(s.ctx) != nil {
 		return
 	}
+	// Its mail and reminders are notified here, with no account of this
+	// computer's own to have asked for it.
+	requestNotificationPermission()
 	backoff := time.Second
 	for s.ctx.Err() == nil {
 		started := time.Now()
-		err := s.client.events(s.ctx, s.onEvent)
+		ctx, cancel := context.WithCancel(s.ctx)
+		reminds := remindersShown()
+		go func() {
+			// Notifications allowed or refused since: the stream says so anew.
+			ticker := time.NewTicker(time.Minute)
+			defer ticker.Stop()
+			for remindersShown() == reminds {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+			cancel()
+		}()
+		err := s.client.events(ctx, reminds, s.onEvent)
+		cancel()
 		if s.ctx.Err() != nil {
 			return
 		}
@@ -373,14 +393,37 @@ func (s *serverSession) runEvents() {
 	}
 }
 
+// remindersShown says whether this computer shows reminders: the server keeps
+// those due for an app that does.
+func remindersShown() bool {
+	switch notificationPermission() {
+	case "granted", "unsupported":
+		remindersWereShown.Store(true)
+	case "denied":
+		remindersWereShown.Store(false)
+	}
+	// Undetermined, it is not asked yet, or didn't say in time: as before.
+	return remindersWereShown.Load()
+}
+
+// remindersWereShown is what remindersShown last learnt.
+var remindersWereShown atomic.Bool
+
 func (s *serverSession) onEvent(name string, detail any) {
 	if currentServerSession() != s || s.app.ctx == nil {
 		return
 	}
 	wailsRuntime.EventsEmit(s.app.ctx, name, detail)
-	if name == "mail.newMessages" {
+	switch name {
+	case "mail.newMessages":
 		// Not withdrawn once read: that asks this computer's store.
 		s.app.deliverNewMail(detail, s.profile.TokenKey)
+	case "reminder.due":
+		s.app.deliverServerReminder(detail, s.profile.TokenKey)
+	case "chat.arrived", "chat.settled":
+		s.app.handleChatEvent(s.profile.TokenKey, name, detail)
+	case "gateway.streamOpened":
+		s.withdrawSettledChats()
 	}
 }
 
@@ -401,7 +444,7 @@ var localOnServer = map[string]bool{
 	"mailto.consumePending":   true, "notification.consumePendingClicks": true,
 	"store.askOtherToQuit": true, "store.openNewer": true,
 	"app.notificationPermission": true, "app.requestNotificationPermission": true,
-	"app.openNotificationSettings": true, "app.quit": true, "app.exit": true,
+	"app.openNotificationSettings": true, "app.quit": true, "app.holdQuit": true, "app.exit": true,
 	"changelog.fetch": true, "system.openURL": true, "system.appearance": true,
 	// This computer's core, which keeps the profile's token: a store
 	// another Meron has open, or a newer one, is the page's to answer.
@@ -426,9 +469,10 @@ func isLocalOnServer(command string) bool {
 }
 
 // offOnServer answer what a server doesn't offer, as the web page on it has
-// them (lib/gateway.ts): no device sync, send later, OpenPGP or MCP, and no
-// local store to migrate. A board's folder needs no watch here: the server
-// keeps its mailboxes synced.
+// them (lib/gateway.ts): no device sync or OpenPGP, no local store to
+// migrate, and no send later, MCP or chat on a server from before it had them,
+// or whose administrator doesn't offer chat. A board's folder needs no watch
+// here: the server keeps its mailboxes synced.
 var offOnServer = map[string]any{
 	"watch.start": map[string]any{"ok": true},
 	"watch.stop":  map[string]any{"ok": true},
@@ -437,6 +481,8 @@ var offOnServer = map[string]any{
 		"webdav_username": nil, "error_kind": nil, "group_id": nil,
 	},
 	"scheduled.list":         map[string]any{"items": []any{}},
+	"chat.accounts":          map[string]any{"services": []any{}, "accounts": []any{}},
+	"chat.list":              map[string]any{"chats": []any{}, "folders": []any{}},
 	"pgp.keys.forRecipients": map[string]any{"enabled": false, "own_key_unusable": false, "missing": []any{}},
 	"mcp.pending":            []any{},
 }
@@ -515,6 +561,14 @@ func (a *App) invokeOnServer(ctx context.Context, s *serverSession, command stri
 		return nil, fmt.Errorf("the server can't be reached: %w", err)
 	}
 	if takes {
+		call := func(method string, params map[string]any) (any, error) { return s.call(s.ctx, method, params) }
+		switch command {
+		// The server's feeds, a file of this computer's.
+		case "rss.exportOpml":
+			return a.exportOpml(ctx, payload, call)
+		case "rss.importOpml":
+			return a.importOpml(ctx, payload, call)
+		}
 		return s.call(s.ctx, command, payload)
 	}
 	if answer, ok := offOnServer[command]; ok {
@@ -553,6 +607,17 @@ func (a *App) systemCheckOnServer(ctx context.Context, s *serverSession) (any, e
 		return ok
 	}
 	merged["mailboxes_addable"] = takes("account.addPassword")
+	merged["feeds"] = takes("account.addRSS")
+	merged["send_later"] = takes("scheduled.create")
+	if m, ok := remote.(map[string]any); ok && m["send_later"] == false {
+		// Off for this user alone.
+		merged["send_later"] = false
+	}
+	if m, ok := remote.(map[string]any); ok {
+		// A server from before says nothing: the app asks for feeds itself.
+		merged["feeds_scheduled"] = m["feeds_scheduled"] == true
+	}
+	merged["mcp"] = takes("mcp.status")
 	merged["gmail_oauth_configured"] = takes("oauth.gmailBegin")
 	merged["outlook_oauth_configured"] = takes("oauth.outlookBegin")
 	// Where mailboxes are on the server's own mail servers only, it adds

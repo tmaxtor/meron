@@ -129,7 +129,11 @@ func TestSidecarAwaitsAnswerOnlyForSends(t *testing.T) {
 	for method, want := range map[string]bool{
 		"send":           true,
 		"mail.send":      true,
+		"mail.react":     true,
 		"invite.respond": true,
+		"chat.send":      true,
+		"chat.download":  true,
+		"chat.forward":   true,
 		"save_draft":     false,
 		"messages.move":  false,
 		"account.list":   false,

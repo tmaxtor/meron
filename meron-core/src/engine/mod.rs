@@ -14,6 +14,7 @@ mod append;
 mod background_sync;
 mod flag_writes;
 mod folders;
+mod older;
 mod outgoing;
 mod prefetch;
 #[cfg(test)]
@@ -28,8 +29,10 @@ mod transfers;
 pub use append::*;
 pub use background_sync::{BackgroundSyncCancelled, BackgroundSyncTimedOut, retry_background_sync};
 pub use folders::*;
+pub use older::{OlderMail, fetch_older};
 pub use outgoing::{
-    CredsCheck, SendTransport, SentMessage, discard_draft, draft_message, save_draft, send_message,
+    CredsCheck, DRAFT_FORWARDS_HEADER, DraftForwards, SendTransport, SentMessage, discard_draft,
+    draft_forwards, draft_message, save_draft, save_draft_keeping_attachments, send_message,
     send_message_checked, set_alias_smtp, transport_creds,
 };
 pub use prefetch::*;
@@ -99,6 +102,12 @@ pub fn default_oauth_client(provider: &str) -> crate::oauth::Client {
     }
 }
 
+/// Tells a host of a rule's forward, awaited so that it knows in time
+/// ([`Engine::rule_forwarding`]).
+pub type RuleForwarding = Arc<
+    dyn Fn(bool) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
 /// Engine state: per-account credentials plus the on-disk store.
 /// Reads serve from SQLite; syncs reconnect to IMAP and refresh stored rows.
 pub struct Engine {
@@ -148,6 +157,13 @@ pub struct Engine {
     /// download itself failed, so readers stop waiting on it until then.
     /// Cleared for a message once its files are on disk.
     pub media_recovery_hold: std::sync::Mutex<HashMap<String, Option<std::time::Instant>>>,
+    /// The reactions sent this run, by account and the Message-ID they answer:
+    /// the store learns of one only when its Sent copy is read.
+    pub sent_reactions: std::sync::Mutex<HashMap<(String, String), HashSet<String>>>,
+    /// Messages reactions are about to be sent to, by id, and when each was
+    /// read (see [`crate::reaction::prepare`]).
+    pub reaction_targets:
+        std::sync::Mutex<HashMap<String, (std::time::Instant, Arc<crate::reaction::Target>)>>,
     /// Messages ([`message_key`]) the prefetcher leaves to the on-demand
     /// reader for the rest of this run: each failed to download, then failed
     /// again straight after other mail had come down on the same connection.
@@ -175,12 +191,18 @@ pub struct Engine {
     /// Hears the account and folder when rules changed mail with no sync around
     /// to say so. Set once by the host, which knows how to tell its clients.
     pub rule_progress: std::sync::OnceLock<Arc<dyn Fn(&str, &str) + Send + Sync>>,
+    /// Hears a rule's forward begin (true), before anything of it is sent, and
+    /// end (false), once it is struck off the queue and filed: stopped between
+    /// the two, it could go out again. Set once by a host that stops cores.
+    pub rule_forwarding: std::sync::OnceLock<RuleForwarding>,
     /// Whether syncs warm message bodies in the background. A multi-user
     /// server's worker keeps headers only and fetches a body when it is opened.
     pub prefetch_bodies: std::sync::atomic::AtomicBool,
     /// Receives sync.applied once the local caches have been refreshed.
     pub sync_applied: std::sync::OnceLock<crate::sync::AppliedCallback>,
     pub sync_service: std::sync::OnceLock<crate::sync::SyncService>,
+    /// The chat accounts, on hosts that run them.
+    pub chats: std::sync::OnceLock<Arc<crate::chat::service::Chats>>,
     /// Keep an archive destination in place through the server half of a move.
     pub archive_transfers: ArchiveTransfers,
     /// Pulsed when an account is paused so live IDLE watchers wake and re-check
@@ -216,6 +238,9 @@ pub struct Engine {
     /// Flag changes made here, so a sync that read the server before one of
     /// them landed keeps it (see [`flag_writes`]).
     pub local_flag_writes: flag_writes::LocalFlagWrites,
+    /// The mail each folder has on the server and not here, by account and
+    /// folder.
+    pub older_mail: std::sync::Mutex<HashMap<(String, String), OlderMail>>,
     pub(crate) carddav_operation: std::sync::Mutex<()>,
     pub(crate) carddav_secrets: std::sync::Mutex<HashMap<String, secrets::Secrets>>,
     pub(crate) google_tasks_operation: std::sync::Mutex<()>,
@@ -558,6 +583,8 @@ impl Engine {
             body_fetch_failures: std::sync::Mutex::new(HashMap::new()),
             body_fetch_done: Notify::new(),
             media_recovery_hold: std::sync::Mutex::new(HashMap::new()),
+            sent_reactions: std::sync::Mutex::new(HashMap::new()),
+            reaction_targets: std::sync::Mutex::new(HashMap::new()),
             prefetch_skipped: std::sync::Mutex::new(HashSet::new()),
             refused_tags: std::sync::Mutex::new(HashSet::new()),
             tag_pushes: std::sync::Mutex::new(HashMap::new()),
@@ -565,9 +592,11 @@ impl Engine {
             rule_timers: std::sync::Mutex::new(HashMap::new()),
             rule_forwards: std::sync::Mutex::new(HashMap::new()),
             rule_progress: std::sync::OnceLock::new(),
+            rule_forwarding: std::sync::OnceLock::new(),
             prefetch_bodies: std::sync::atomic::AtomicBool::new(true),
             sync_applied: std::sync::OnceLock::new(),
             sync_service: std::sync::OnceLock::new(),
+            chats: std::sync::OnceLock::new(),
             archive_transfers: ArchiveTransfers::default(),
             pause_signal: Notify::new(),
             resume_signal: Notify::new(),
@@ -577,6 +606,7 @@ impl Engine {
             dav_credentials: std::sync::Mutex::new(HashMap::new()),
             dav_syncing: std::sync::Mutex::new(HashSet::new()),
             local_flag_writes: Default::default(),
+            older_mail: Default::default(),
             carddav_operation: std::sync::Mutex::new(()),
             carddav_secrets: std::sync::Mutex::new(HashMap::new()),
             google_grants: std::sync::Mutex::new(HashMap::new()),

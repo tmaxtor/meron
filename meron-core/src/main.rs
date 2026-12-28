@@ -141,8 +141,14 @@ fn main() {
     if sidecar::worker::enabled() {
         runtime.worker_threads(2);
         // Before the runtime starts a thread: each inherits it.
+        sidecar::limits::apply();
         if sidecar::sandbox::wanted() {
             sidecar::sandbox::restrict_worker();
+        }
+        // The gateway only asks, as it starts, whether a worker could.
+        if std::env::var_os("MERON_WORKER_CHECK").is_some() {
+            println!("sandboxed");
+            return;
         }
     }
     match runtime.enable_all().build() {
@@ -281,10 +287,15 @@ async fn run() {
         out.clone(),
     ));
 
+    tokio::spawn(sidecar::dispatch::chat::start(engine.clone(), out.clone()));
+
     if let Err(err) = scheduled::recover_interrupted(&engine) {
         meron_core::elog!("scheduled mail recovery: {err:#}");
     }
-    emit(&out, "ready", ready_event()).await;
+    let mut ready = ready_event();
+    // Known by now: the store's key was read from the keyring in use.
+    ready["localKeyring"] = json!(meron_core::secrets::fell_back_to_file());
+    emit(&out, "ready", ready).await;
     sidecar::dispatch::sync::start(&engine, &out);
     tokio::spawn(sidecar::dispatch::scheduled::run(
         engine.clone(),

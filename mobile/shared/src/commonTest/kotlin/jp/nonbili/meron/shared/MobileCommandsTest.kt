@@ -793,6 +793,10 @@ class MobileCommandsTest {
         assertEquals(MobileCommand.ThreadList, core.lastCommand)
         assertEquals("""{"account_id":"acc1","folder_id":"inbox","query":"","filter":"all","attachments":false,"refresh":false}""", core.lastPayloadJson)
 
+        runSuspend { client.react("acc1#INBOX#7", "👍") }
+        assertEquals(MobileCommand.React, core.lastCommand)
+        assertEquals("""{"message":"acc1#INBOX#7","emoji":"👍"}""", core.lastPayloadJson)
+
         runSuspend { client.listStarredItems() }
         assertEquals(MobileCommand.StarredItems, core.lastCommand)
         assertEquals("""{"query":"","filter":"all","attachments":false,"limit":50}""", core.lastPayloadJson)
@@ -1479,6 +1483,24 @@ class MobileCommandsTest {
         )
         // An image whose bytes could not be read never points at this device.
         assertTrue(!replyQuotedHtmlBody(message, "Mon").contains("/media/"))
+    }
+
+    @Test
+    fun withoutQuotedTailKeepsOnlyWhatTheSenderWrote() {
+        val body = "Lunch?\n\nOn Mon, Ann wrote:\n> First"
+        val html =
+            """<html><head><style>p{}</style></head><body><div><p title="a > b">Lunch?</p><br data-meron-quote="">""" +
+                """<div class="gmail_quote" data-meron-quote="">On Mon<div>First</div></div></div><p>PS</p></body></html>"""
+        val message = MessageBody(id = "m", from = "Jane", to = "", subject = "Hi", body = body, bodyHtml = html, bodyQuoteStart = 8)
+
+        val own = message.withoutQuotedTail()
+        assertEquals("Lunch?", own.body)
+        assertEquals("""<html><head><style>p{}</style></head><body><div><p title="a > b">Lunch?</p></div><p>PS</p></body></html>""", own.bodyHtml)
+        assertEquals(own, own.withoutQuotedTail())
+
+        // Nothing but a quote is quoted whole.
+        val quoteOnly = message.copy(bodyQuoteStart = 0, bodyHtml = """<body><div data-meron-quote="">First</div>&nbsp;</body>""")
+        assertEquals(quoteOnly, quoteOnly.withoutQuotedTail())
     }
 
     @Test
