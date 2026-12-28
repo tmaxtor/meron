@@ -419,7 +419,7 @@ test('lists chats on a board and in a smart folder', async ({ page }) => {
   await expect(list).toBeVisible()
   await shot('smart-folder')
   // A mail opened from the list takes the chat's place.
-  await list.locator('button').filter({ hasNotText: 'Bird watchers' }).last().click()
+  await list.locator('button[data-thread-row]').filter({ hasNotText: 'Bird watchers' }).last().click()
   await expect(said(page, 'And a heron.')).toHaveCount(0)
 })
 
