@@ -26,11 +26,21 @@ func (a *App) calendarInvoke(command string, payload map[string]any) (any, error
 
 // connectGoogleCalendar keeps the calendar grant out of the webview.
 func (a *App) connectGoogleCalendar(ctx context.Context, payload map[string]any) (any, error) {
-	return a.connectGoogleService(ctx, payload, "google_calendar", "caldav.addGoogle")
+	return a.connectOAuthService(ctx, payload, "google_calendar", "caldav.addGoogle", "Google")
+}
+
+// connectMicrosoftCalendar keeps the Microsoft calendar grant out of the webview.
+func (a *App) connectMicrosoftCalendar(ctx context.Context, payload map[string]any) (any, error) {
+	return a.connectOAuthService(ctx, payload, "microsoft_calendar", "caldav.addMicrosoft", "Microsoft")
 }
 
 // connectGoogleService keeps Google service credentials out of the webview.
 func (a *App) connectGoogleService(ctx context.Context, payload map[string]any, provider, method string) (any, error) {
+	return a.connectOAuthService(ctx, payload, provider, method, "Google")
+}
+
+// connectOAuthService keeps OAuth service credentials out of the webview.
+func (a *App) connectOAuthService(ctx context.Context, payload map[string]any, provider, method, label string) (any, error) {
 	accountID, _ := payload["account_id"].(string)
 	loginHint, _ := payload["login_hint"].(string)
 	// A Google grant this account already holds may cover the service:
@@ -70,7 +80,7 @@ func (a *App) connectGoogleService(ctx context.Context, payload map[string]any, 
 	}
 	profile := answer.profile
 	if email := strings.TrimSpace(loginHint); email != "" && !strings.EqualFold(email, strings.TrimSpace(profile.Email)) {
-		return nil, errors.New("Sign in with the Google account shown in Meron")
+		return nil, fmt.Errorf("Sign in with the %s account shown in Meron", label)
 	}
 	return a.calendarInvoke(method, map[string]any{
 		"account_id":    accountID,

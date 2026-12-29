@@ -262,6 +262,7 @@ pub(crate) fn exchange_mobile_oauth_code(data_dir: &str, params: &Value) -> Resu
         provider: provider.clone(),
         client_id: mobile_client_id(&provider, params)?,
         client_secret: opt_str(params, "client_secret"),
+        authorize_url: String::new(),
         token_url: opt_str(params, "token_url"),
         userinfo_url: opt_str(params, "userinfo_url"),
         photo_url: opt_str(params, "photo_url"),

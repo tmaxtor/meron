@@ -78,11 +78,32 @@ pub fn default_oauth_client(provider: &str) -> crate::oauth::Client {
         value => value.to_string(),
     };
     match provider {
-        "outlook" => crate::oauth::Client {
-            provider: "outlook".to_string(),
-            client_id: crate::app::oauth_clients::microsoft_client_id(),
-            ..Default::default()
-        },
+        provider @ ("outlook" | crate::oauth::MICROSOFT_CALENDAR_PROVIDER) => {
+            let tenant = std::env::var("MERON_MICROSOFT_TENANT")
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let (authorize_url, token_url) = if tenant.is_empty() {
+                (String::new(), String::new())
+            } else {
+                (
+                    format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize"),
+                    format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"),
+                )
+            };
+            let client_id = std::env::var("MERON_MICROSOFT_CLIENT_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(crate::app::oauth_clients::microsoft_client_id);
+            crate::oauth::Client {
+                provider: provider.to_string(),
+                client_id,
+                authorize_url,
+                token_url,
+                ..Default::default()
+            }
+        }
         _ => crate::oauth::Client {
             provider: if matches!(
                 provider,
@@ -248,6 +269,10 @@ pub struct Engine {
     pub(crate) google_grants: std::sync::Mutex<crate::google_grant::Grants>,
     /// Google connects in flight, by grant: their grant is not released.
     pub(crate) google_connecting: std::sync::Mutex<HashMap<String, Vec<&'static str>>>,
+    /// Microsoft Graph grants shared by Microsoft services, cached for this run.
+    pub(crate) microsoft_grants: std::sync::Mutex<crate::microsoft_grant::Grants>,
+    /// Microsoft connects in flight, by grant: their grant is not released.
+    pub(crate) microsoft_connecting: std::sync::Mutex<HashMap<String, Vec<&'static str>>>,
 }
 
 /// Platform hooks the [`Engine`] needs but that differ between the desktop
@@ -612,6 +637,8 @@ impl Engine {
             google_grants: std::sync::Mutex::new(HashMap::new()),
             google_tasks_operation: std::sync::Mutex::new(()),
             google_connecting: std::sync::Mutex::new(HashMap::new()),
+            microsoft_grants: std::sync::Mutex::new(HashMap::new()),
+            microsoft_connecting: std::sync::Mutex::new(HashMap::new()),
         }
     }
 

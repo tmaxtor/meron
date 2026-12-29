@@ -58,7 +58,7 @@ export function CalendarPickerDialog({ accountId, onClose }: { accountId: string
         <p className="mt-4 text-sm text-secondary">{t('settings.calendars.noEventCalendars')}</p>
       )}
       <div className="mt-5 flex flex-wrap justify-end gap-2">
-        {account?.google && (
+        {(account?.google || account?.microsoft) && (
           <Button
             variant="secondary"
             disabled={busy}

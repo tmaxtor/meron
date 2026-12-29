@@ -20,6 +20,7 @@ pub mod ffi;
 mod ffi_chat;
 mod google_grant;
 pub mod google_tasks;
+mod microsoft_grant;
 pub mod imap;
 pub mod linkify;
 pub mod log;

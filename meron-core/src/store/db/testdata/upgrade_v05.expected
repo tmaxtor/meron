@@ -83,6 +83,8 @@
 
 [meta] key, value
 
+[microsoft_grants] email, id, scopes
+
 [observed_mail_identities] account, identity, first_seen_at
 "acc" | "gmail:18c0ffee" | <now>
 "acc" | "message-id:<r1@example.org>" | <now>

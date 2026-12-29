@@ -12,6 +12,7 @@
 
 pub(crate) mod discovery;
 pub mod ics;
+pub(crate) mod microsoft;
 pub mod service;
 pub mod store;
 pub mod sync;

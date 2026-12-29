@@ -54,6 +54,8 @@ var accountChangingCommands = map[string]bool{
 	"caldav.add":              true,
 	"caldav.addGoogle":        true,
 	"caldav.connectGoogle":    true,
+	"caldav.addMicrosoft":     true,
+	"caldav.connectMicrosoft": true,
 	"caldav.setPassword":      true,
 	"caldav.remove":           true,
 	"carddav.discoverServer":  true,

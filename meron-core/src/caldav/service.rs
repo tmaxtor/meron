@@ -51,6 +51,42 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value> 
                 },
             )
         }
+        "caldav.addMicrosoft" => {
+            let email = required("email")?.trim().to_ascii_lowercase();
+            let pending =
+                crate::microsoft_grant::pending(engine, &email, oauth::MICROSOFT_CALENDAR_SCOPE);
+            let (added, scopes) = match crate::microsoft_grant::connect(
+                engine,
+                &email,
+                oauth::MICROSOFT_CALENDAR_SCOPE,
+                params,
+            ) {
+                Ok(crate::microsoft_grant::Connected::Token(access)) => {
+                    match add_microsoft(engine, &email, &access, text("account_id")) {
+                        Err(err) => match crate::microsoft_grant::sign_in_after(
+                            engine,
+                            &email,
+                            oauth::MICROSOFT_CALENDAR_SCOPE,
+                            params,
+                            &err,
+                        )? {
+                            Some(scopes) => (Err(err), Some(scopes)),
+                            None => (Err(err), None),
+                        },
+                        added => (added, None),
+                    }
+                }
+                Ok(crate::microsoft_grant::Connected::SignIn(scopes)) => {
+                    (Err(anyhow!("needs sign-in")), Some(scopes))
+                }
+                Err(err) => (Err(err), None),
+            };
+            crate::microsoft_grant::abandon(pending)?;
+            match scopes {
+                Some(scopes) => Ok(json!({ "needs_sign_in": true, "scopes": scopes })),
+                None => added,
+            }
+        }
         "caldav.addGoogle" => {
             let email = required("email")?.trim().to_ascii_lowercase();
             if !email.contains('@') {
@@ -124,9 +160,9 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value> 
             let mut account = store::account(&conn, id)?
                 .ok_or_else(|| anyhow!("no such CalDAV account: {id}"))?;
             // An empty name goes back to the server's host, as on adding;
-            // a Google account's back to its mailbox's name.
+            // a Google or Microsoft account's back to its mailbox's name.
             account.display_name = match text("display_name").trim() {
-                "" if account.google => String::new(),
+                "" if account.google || account.microsoft => String::new(),
                 "" => super::parse_server_url(&account.server_url)?
                     .host_str()
                     .unwrap_or(&account.username)
@@ -226,6 +262,7 @@ pub fn add_account(engine: &Engine, new: &NewAccount<'_>) -> Result<Value> {
     let same_account = |conn: &rusqlite::Connection| -> Result<Option<DavAccount>> {
         Ok(store::accounts(conn)?.into_iter().find(|a| {
             !a.google
+                && !a.microsoft
                 && a.username == username
                 && super::parse_server_url(&a.server_url).is_ok_and(|known| known == server)
         }))
@@ -279,6 +316,62 @@ pub fn add_account(engine: &Engine, new: &NewAccount<'_>) -> Result<Value> {
     };
     remember_password(engine, &id, new.password);
     Ok(json!({ "account_id": id, "accounts": accounts_payload(&*lock(engine)?)? }))
+}
+
+/// Connect the signed-in user's Microsoft calendars, authorized by the
+/// account's Microsoft Graph grant. An existing account keeps its calendar IDs,
+/// local settings, and sync state when reauthorized.
+fn add_microsoft(
+    engine: &Engine,
+    email: &str,
+    access_token: &str,
+    reconnect_id: &str,
+) -> Result<Value> {
+    if !email.contains('@') {
+        bail!("Microsoft sign-in did not return an email address");
+    }
+    let client = super::microsoft::MicrosoftClient::new(access_token)?;
+    let (calendars, default_url) = client.calendars()?;
+    let conn = lock(engine)?;
+    let existing = store::accounts(&conn)?
+        .into_iter()
+        .find(|account| account.microsoft && account.username.eq_ignore_ascii_case(email));
+    if !reconnect_id.is_empty()
+        && existing
+            .as_ref()
+            .is_none_or(|account| account.id != reconnect_id)
+    {
+        bail!("Sign in with the Microsoft account you are reconnecting");
+    }
+    let id = if let Some(account) = existing {
+        store::save_account(
+            &conn,
+            &DavAccount {
+                home: default_url.unwrap_or_else(|| account.home.clone()),
+                ..account.clone()
+            },
+        )?;
+        account.id
+    } else {
+        let id = crate::tasks::new_id("dav");
+        let transaction = conn.unchecked_transaction()?;
+        store::save_account(
+            &transaction,
+            &DavAccount {
+                id: id.clone(),
+                server_url: super::microsoft::GRAPH_CALENDARS_ROOT.to_string(),
+                username: email.to_string(),
+                display_name: String::new(),
+                home: default_url.unwrap_or_default(),
+                microsoft: true,
+                ..Default::default()
+            },
+        )?;
+        store::reconcile_calendars(&transaction, &id, &calendars)?;
+        transaction.commit()?;
+        id
+    };
+    Ok(json!({ "account_id": id, "accounts": accounts_payload(&conn)? }))
 }
 
 /// Connect the signed-in user's calendars, authorized by the account's
@@ -372,6 +465,9 @@ pub fn set_password(engine: &Engine, account_id: &str, password: &str) -> Result
     if account.google {
         bail!("Reconnect with Google to update this calendar account");
     }
+    if account.microsoft {
+        bail!("Reconnect with Microsoft to update this calendar account");
+    }
     let client = client(&account.server_url, &account.username, password)?;
     match account.home.as_str() {
         "" => client.discover().map(drop)?,
@@ -424,7 +520,10 @@ pub fn remove_account(engine: &Engine, account_id: &str, discard_unsent: bool) -
         drop(conn);
         crate::secrets::delete(account_id)?;
         let conn = lock(engine)?;
-        if account.as_ref().is_some_and(|account| !account.google) {
+        if account
+            .as_ref()
+            .is_some_and(|account| !account.google && !account.microsoft)
+        {
             crate::sync::mark_secret_change(&conn, account_id, true)?;
         }
         conn
@@ -435,8 +534,11 @@ pub fn remove_account(engine: &Engine, account_id: &str, discard_unsent: bool) -
     if let Ok(mut credentials) = engine.dav_credentials.lock() {
         credentials.remove(account_id);
     }
-    if let Some(account) = account.filter(|account| account.google) {
+    if let Some(account) = account.as_ref().filter(|account| account.google) {
         crate::google_grant::release(engine, &conn, &account.username)?;
+    }
+    if let Some(account) = account.as_ref().filter(|account| account.microsoft) {
+        crate::microsoft_grant::release(engine, &conn, &account.username)?;
     }
     Ok(json!({ "accounts": accounts_payload(&conn)? }))
 }
@@ -586,6 +688,34 @@ pub fn create_calendar(
     if account.google {
         bail!("create calendars in Google Calendar");
     }
+    if account.microsoft {
+        let access = crate::microsoft_grant::access_token(
+            engine,
+            &account.username,
+            oauth::MICROSOFT_CALENDAR_SCOPE,
+        )?
+        .ok_or_else(|| anyhow!("Reconnect Microsoft Calendar to create calendars"))?;
+        let client = super::microsoft::MicrosoftClient::new(&access)?;
+        let _sync = SyncGuard::claim_within(engine, account_id, MUTATION_WAIT)
+            .ok_or_else(|| anyhow!("a sync of this account is still running; try again"))?;
+        let url = client.make_calendar(name, color.trim())?;
+        let created = store::add_calendar(
+            &*lock(engine)?,
+            account_id,
+            &super::Calendar {
+                url: url.clone(),
+                name: name.to_string(),
+                color: color.trim().to_string(),
+                components: vec!["VEVENT".into()],
+                ..Default::default()
+            },
+        )?
+        .into_iter()
+        .find(|c| c.url == url)
+        .map(|c| c.id)
+        .unwrap_or_default();
+        return Ok(json!({ "calendar_id": created, "accounts": accounts_payload(&*lock(engine)?)? }));
+    }
     let client = account_client(engine, &account)?;
     // No sync of the account in between: one that listed the calendars
     // before this one was made would drop it here when it applied.
@@ -657,6 +787,19 @@ pub fn update_calendar(
         .ok_or_else(|| anyhow!("a sync of this account is still running; try again"))?;
     let refused = if account.google || calendar.read_only {
         true
+    } else if account.microsoft {
+        let access = crate::microsoft_grant::access_token(
+            engine,
+            &account.username,
+            oauth::MICROSOFT_CALENDAR_SCOPE,
+        )?
+        .ok_or_else(|| anyhow!("Reconnect Microsoft Calendar to update calendars"))?;
+        let client = super::microsoft::MicrosoftClient::new(&access)?;
+        match client.update_calendar(&calendar.url, name, color) {
+            Ok(()) => false,
+            Err(err) if err.is::<super::PropertyRefused>() => true,
+            Err(err) => return Err(err),
+        }
     } else {
         match account_client(engine, &account)?.update_calendar(&calendar.url, name, color) {
             Ok(()) => false,
@@ -700,12 +843,29 @@ pub fn delete_calendar(engine: &Engine, calendar_id: &str) -> Result<Value> {
     // fails here rather than after the calendar is already gone.
     let _sync = SyncGuard::claim_within(engine, &account.id, MUTATION_WAIT)
         .ok_or_else(|| anyhow!("a sync of this account is still running; try again"))?;
-    match account_client(engine, &account)?.delete_calendar(&calendar.url) {
-        Ok(()) => {}
-        Err(err) if err.is::<super::PropertyRefused>() => {
-            bail!("this calendar's server does not let it be deleted")
+    if account.microsoft {
+        let access = crate::microsoft_grant::access_token(
+            engine,
+            &account.username,
+            oauth::MICROSOFT_CALENDAR_SCOPE,
+        )?
+        .ok_or_else(|| anyhow!("Reconnect Microsoft Calendar to delete calendars"))?;
+        let client = super::microsoft::MicrosoftClient::new(&access)?;
+        match client.delete_calendar(&calendar.url) {
+            Ok(()) => {}
+            Err(err) if err.is::<super::PropertyRefused>() => {
+                bail!("this calendar's server does not let it be deleted")
+            }
+            Err(err) => return Err(err),
         }
-        Err(err) => return Err(err),
+    } else {
+        match account_client(engine, &account)?.delete_calendar(&calendar.url) {
+            Ok(()) => {}
+            Err(err) if err.is::<super::PropertyRefused>() => {
+                bail!("this calendar's server does not let it be deleted")
+            }
+            Err(err) => return Err(err),
+        }
     }
     let conn = lock(engine)?;
     store::delete_calendar(&conn, calendar_id)?;
@@ -741,6 +901,42 @@ pub fn sync(engine: &Engine, account_id: Option<&str>, automatic: bool) -> Resul
                     Report {
                         error,
                         ..Default::default()
+                    }
+                } else if account.microsoft {
+                    match crate::microsoft_grant::access_token(
+                        engine,
+                        &account.username,
+                        oauth::MICROSOFT_CALENDAR_SCOPE,
+                    ) {
+                        Ok(Some(access)) => match super::microsoft::MicrosoftClient::new(&access) {
+                            Ok(client) => {
+                                sync::sync_microsoft_account(&*engine.db, &client, &account.id)
+                            }
+                            Err(err) => {
+                                let error = format!("{err:#}");
+                                let _ = store::record_sync(&*lock(engine)?, &account.id, &error);
+                                Report {
+                                    error,
+                                    ..Default::default()
+                                }
+                            }
+                        },
+                        Ok(None) => {
+                            let error = "Reconnect Microsoft Calendar to resume syncing".to_string();
+                            let _ = store::record_sync(&*lock(engine)?, &account.id, &error);
+                            Report {
+                                error,
+                                ..Default::default()
+                            }
+                        }
+                        Err(err) => {
+                            let error = format!("{err:#}");
+                            let _ = store::record_sync(&*lock(engine)?, &account.id, &error);
+                            Report {
+                                error,
+                                ..Default::default()
+                            }
+                        }
                     }
                 } else {
                     match account_client(engine, &account) {
@@ -782,7 +978,7 @@ pub(crate) fn account_identity(
     account: &DavAccount,
 ) -> AccountIdentity {
     let saved = account.display_name.trim();
-    if !account.google {
+    if !account.google && !account.microsoft {
         let name = if saved.is_empty() {
             account.server_url.as_str()
         } else {
@@ -827,7 +1023,8 @@ fn calendar_name(
 
 /// The calendar Google keeps at the account's own collection.
 fn is_primary(account: &DavAccount, calendar: &DavCalendar) -> bool {
-    account.google && super::same_google_collection_str(&calendar.url, &account.server_url)
+    (account.google && super::same_google_collection_str(&calendar.url, &account.server_url))
+        || (account.microsoft && !account.home.is_empty() && calendar.url == account.home)
 }
 
 /// Every account with its calendars, for settings.
@@ -856,6 +1053,7 @@ pub fn accounts_payload(conn: &rusqlite::Connection) -> Result<Value> {
             "server_url": account.server_url,
             "username": account.username,
             "google": account.google,
+            "microsoft": account.microsoft,
             "display_name": account.display_name,
             "name": identity.name,
             "avatar_url": identity.avatar_url,
@@ -898,6 +1096,7 @@ pub fn calendars_payload(conn: &rusqlite::Connection) -> Result<Value> {
                 "account_name": account.map(|(_, i)| i.name.as_str()).unwrap_or_default(),
                 "account_avatar_url": account.map(|(_, i)| i.avatar_url.as_str()).unwrap_or_default(),
                 "account_google": account.is_some_and(|(a, _)| a.google),
+                "account_microsoft": account.is_some_and(|(a, _)| a.microsoft),
             })
         })
         .collect();

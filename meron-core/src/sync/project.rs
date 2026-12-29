@@ -208,7 +208,7 @@ fn dav_rows(conn: &Connection, carddav: bool) -> Result<Vec<(String, Value)>> {
             "dav_accounts",
             "id",
             DAV_ACCOUNT,
-            "COALESCE(json_extract(json,'$.google'),0)=0",
+            "COALESCE(json_extract(json,'$.google'),0)=0 AND COALESCE(json_extract(json,'$.microsoft'),0)=0",
         )
     }
 }

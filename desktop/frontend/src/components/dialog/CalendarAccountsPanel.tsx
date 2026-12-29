@@ -4,12 +4,14 @@ import { useTranslation } from '../../lib/i18n'
 import { formatThreadDate } from '../../lib/date'
 import { errorMessage } from '../../lib/errors'
 import { isGoogleMailbox } from '../../lib/googleMailbox'
+import { isMicrosoftMailbox } from '../../lib/microsoftMailbox'
 import { accounts$, accountsLocked } from '../../states/accounts'
 import { settings$ } from '../../states/settings'
 import {
   SYNC_INTERVALS,
   addCalendarAccount,
   connectGoogleCalendar,
+  connectMicrosoftCalendar,
   createCalendar,
   deleteCalendar,
   discoverCalendarServer,
@@ -55,13 +57,16 @@ export function CalendarAccountsPanel() {
   const [mailboxId, setMailboxId] = useState('')
   const [discovering, setDiscovering] = useState(false)
   const [connectingGoogle, setConnectingGoogle] = useState(false)
+  const [connectingMicrosoft, setConnectingMicrosoft] = useState(false)
   // The address typed to add a Google account with no mailbox here; null
   // while that form is closed.
   const [googleEmail, setGoogleEmail] = useState<string | null>(null)
   // Bumped to abandon a Google sign-in left in the browser: its late answer
   // still lists the account but no longer holds the panel.
   const googleAttempt = useRef(0)
+  const microsoftAttempt = useRef(0)
   const googleConfigured = !!useValue(ui$.system)?.gmail_oauth_configured
+  const outlookConfigured = !!useValue(ui$.system)?.outlook_oauth_configured
   const locked = useValue(accountsLocked)
   const activeMailboxId = useValue(ui$.selectedAccount)
   const mailboxes = useValue(accounts$).filter(
@@ -69,7 +74,8 @@ export function CalendarAccountsPanel() {
       account.email &&
       account.auth_type !== 'rss' &&
       account.auth_type !== 'local' &&
-      (!isGoogleMailbox(account) || googleConfigured),
+      (!isGoogleMailbox(account) || googleConfigured) &&
+      (!isMicrosoftMailbox(account) || outlookConfigured),
   )
   const mailbox = mailboxes.find((account) => account.id === (mailboxId || activeMailboxId)) ?? mailboxes[0]
   const googleAccount =
@@ -78,7 +84,13 @@ export function CalendarAccountsPanel() {
           (account) => account.google && account.username.toLowerCase() === mailbox.email.trim().toLowerCase(),
         )
       : undefined
-  const busy = discovering || connectingGoogle
+  const microsoftAccount =
+    mailbox && isMicrosoftMailbox(mailbox)
+      ? accounts.find(
+          (account) => account.microsoft && account.username.toLowerCase() === mailbox.email.trim().toLowerCase(),
+        )
+      : undefined
+  const busy = discovering || connectingGoogle || connectingMicrosoft
   const googleTasks = useGoogleTasks()
   const tasksEnabled = useValue(settings$.tasksEnabled)
 
@@ -113,14 +125,44 @@ export function CalendarAccountsPanel() {
     setConnectingGoogle(false)
   }
 
+  const connectMicrosoft = async (options: Parameters<typeof connectMicrosoftCalendar>[0]) => {
+    const attempt = ++microsoftAttempt.current
+    const live = () => microsoftAttempt.current === attempt
+    setConnectingMicrosoft(true)
+    try {
+      const id = await connectMicrosoftCalendar(options)
+      if (live() && id && !options.accountId) {
+        setNewAccountId(id)
+        setPickingAccountId(id)
+      }
+    } catch (err) {
+      if (live()) showToast(errorMessage(err, t('settings.calendars.addFailed')), 'error')
+    } finally {
+      if (live()) setConnectingMicrosoft(false)
+    }
+  }
+
+  const cancelMicrosoft = () => {
+    microsoftAttempt.current++
+    setConnectingMicrosoft(false)
+  }
+
   const findCalendar = async () => {
     if (!mailbox || busy) return
     if (googleAccount) {
       setPickingAccountId(googleAccount.id)
       return
     }
+    if (microsoftAccount) {
+      setPickingAccountId(microsoftAccount.id)
+      return
+    }
     if (isGoogleMailbox(mailbox)) {
       await connectGoogle({ email: mailbox.email })
+      return
+    }
+    if (isMicrosoftMailbox(mailbox)) {
+      await connectMicrosoft({ email: mailbox.email })
       return
     }
     setDiscovering(true)
@@ -154,6 +196,11 @@ export function CalendarAccountsPanel() {
             {googleConfigured && (
               <Button size="sm" variant="secondary" disabled={busy} onClick={() => setGoogleEmail('')}>
                 {t('accounts.oauth.signInWith', { provider: 'Google' })}
+              </Button>
+            )}
+            {outlookConfigured && (
+              <Button size="sm" variant="secondary" disabled={busy} onClick={() => void connectMicrosoft({})}>
+                {t('accounts.oauth.signInWith', { provider: 'Microsoft' })}
               </Button>
             )}
             <Button size="sm" leftIcon={Plus} disabled={busy} onClick={() => setAdding({})}>
@@ -206,6 +253,16 @@ export function CalendarAccountsPanel() {
           </Button>
         </div>
       )}
+      {connectingMicrosoft && (
+        <div className="flex items-center gap-3 rounded-2xl border border-border/60 bg-raised/80 px-3.5 py-2.5">
+          <p role="status" className="min-w-0 flex-1 text-xs text-secondary">
+            {t('accounts.oauth.waitingForSignIn', { provider: 'Microsoft' })}
+          </p>
+          <Button variant="secondary" size="sm" onClick={cancelMicrosoft}>
+            {t('buttons.cancel')}
+          </Button>
+        </div>
+      )}
       {mailbox && !adding && !locked && (
         <SettingsGroup title={t('settings.calendars.findForMailbox')}>
           <Form
@@ -231,9 +288,10 @@ export function CalendarAccountsPanel() {
             <Button type="submit" size="sm" disabled={busy}>
               {discovering
                 ? t('common.loading')
-                : connectingGoogle && isGoogleMailbox(mailbox)
+                : (connectingGoogle && isGoogleMailbox(mailbox)) ||
+                    (connectingMicrosoft && isMicrosoftMailbox(mailbox))
                   ? t('settings.calendars.connecting')
-                  : t(googleAccount ? 'settings.calendars.choose' : 'settings.calendars.find')}
+                  : t(googleAccount || microsoftAccount ? 'settings.calendars.choose' : 'settings.calendars.find')}
             </Button>
           </Form>
         </SettingsGroup>
@@ -267,9 +325,13 @@ export function CalendarAccountsPanel() {
               account={account}
               newlyAdded={account.id === newAccountId}
               onReconnect={
-                googleConfigured
-                  ? () => void connectGoogle({ accountId: account.id, email: account.username })
-                  : undefined
+                account.microsoft
+                  ? outlookConfigured
+                    ? () => void connectMicrosoft({ accountId: account.id, email: account.username })
+                    : undefined
+                  : googleConfigured
+                    ? () => void connectGoogle({ accountId: account.id, email: account.username })
+                    : undefined
               }
               connectingGoogle={busy}
               googleTasks={googleTasks}
@@ -506,7 +568,7 @@ function AccountCard({
           setExpanded(!expanded)
         }}
       >
-        {account.google && (
+        {(account.google || account.microsoft) && (
           <span aria-hidden className="shrink-0">
             <Avatar name={name} src={account.avatar_url} size={32} />
           </span>
@@ -625,7 +687,7 @@ function AccountCard({
           <Button variant="secondary" size="sm" leftIcon={RefreshCw} disabled={syncing} onClick={() => void sync()}>
             {t('settings.calendars.syncNow')}
           </Button>
-          {locked ? null : account.google ? (
+          {locked ? null : account.google || account.microsoft ? (
             onReconnect && (
               <Button variant="ghost" size="sm" leftIcon={KeyRound} disabled={connectingGoogle} onClick={onReconnect}>
                 {t('accounts.actions.reconnectAccount')}

@@ -27,6 +27,7 @@ pub struct DavAccount {
     pub display_name: String,
     pub home: String,
     pub google: bool,
+    pub microsoft: bool,
     pub google_calendar_list_disabled: bool,
     pub last_sync_at: i64,
     pub last_error: String,
@@ -121,7 +122,8 @@ pub struct DavObject {
 const ACCOUNT_COLUMNS: &str = "id, server_url, username, display_name, home, last_sync_at,
     last_error, json_extract(json, '$.sync_interval'), json_extract(json, '$.google'),
     json_extract(json, '$.retry_at'), json_extract(json, '$.throttle_count'),
-    json_extract(json, '$.google_calendar_list_disabled')";
+    json_extract(json, '$.google_calendar_list_disabled'),
+    json_extract(json, '$.microsoft')";
 
 fn read_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<DavAccount> {
     Ok(DavAccount {
@@ -131,6 +133,7 @@ fn read_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<DavAccount> {
         display_name: row.get(3)?,
         home: row.get(4)?,
         google: row.get::<_, Option<bool>>(8)?.unwrap_or(false),
+        microsoft: row.get::<_, Option<bool>>(12)?.unwrap_or(false),
         google_calendar_list_disabled: row.get::<_, Option<bool>>(11)?.unwrap_or(false),
         last_sync_at: row.get(5)?,
         last_error: row.get(6)?,
@@ -162,8 +165,9 @@ pub fn own_addresses(
     conn: &Connection,
 ) -> Result<std::collections::HashMap<String, std::collections::HashSet<String>>> {
     let mut stmt = conn.prepare(
-        "SELECT c.id, c.url, a.username,
+        "SELECT c.id, c.url, a.username, a.home,
                 COALESCE(json_extract(a.json, '$.google'), 0),
+                COALESCE(json_extract(a.json, '$.microsoft'), 0),
                 (SELECT m.id FROM accounts m WHERE lower(trim(m.email)) = lower(trim(a.username)))
            FROM dav_calendars c JOIN dav_accounts a ON a.id = c.account",
     )?;
@@ -172,13 +176,15 @@ pub fn own_addresses(
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
-            row.get::<_, bool>(3)?,
-            row.get::<_, Option<String>>(4)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, bool>(4)?,
+            row.get::<_, bool>(5)?,
+            row.get::<_, Option<String>>(6)?,
         ))
     })?;
     let mut out = std::collections::HashMap::new();
     for row in rows {
-        let (calendar, url, username, google, mail) = row?;
+        let (calendar, url, username, home, google, microsoft, mail) = row?;
         // ASCII-lowercased, as `calendar::is_mine` matches attendees.
         let login = username.trim().to_ascii_lowercase();
         // The primary is the login's own collection; a send-as alias's
@@ -186,6 +192,10 @@ pub fn own_addresses(
         if google
             && !super::google_calendar_id(&url).is_some_and(|id| id.to_ascii_lowercase() == login)
         {
+            continue;
+        }
+        // On Microsoft, only the default calendar (stored in `home`) is the user's own.
+        if microsoft && !home.is_empty() && url != home {
             continue;
         }
         let mut mine = std::collections::HashSet::from([login]);
@@ -206,11 +216,11 @@ pub fn save_account(conn: &Connection, account: &DavAccount) -> Result<()> {
     let now = now_unix();
     conn.execute(
         "INSERT INTO dav_accounts (id, server_url, username, display_name, home, created_at, updated_at, json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, json_object('google', ?7))
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, json_object('google', ?7, 'microsoft', ?8))
          ON CONFLICT(id) DO UPDATE SET
            server_url = excluded.server_url, username = excluded.username,
            display_name = excluded.display_name, home = excluded.home,
-           json = json_set(dav_accounts.json, '$.google', ?7),
+           json = json_set(dav_accounts.json, '$.google', ?7, '$.microsoft', ?8),
            updated_at = excluded.updated_at",
         params![
             account.id,
@@ -220,6 +230,7 @@ pub fn save_account(conn: &Connection, account: &DavAccount) -> Result<()> {
             account.home,
             now,
             account.google,
+            account.microsoft,
         ],
     )?;
     Ok(())

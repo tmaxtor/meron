@@ -375,7 +375,7 @@ fn unfold(ics: &str) -> Vec<String> {
 }
 
 /// Fold to 75 octets per line, never inside a UTF-8 character.
-fn fold_into(out: &mut String, line: &str) {
+pub(super) fn fold_into(out: &mut String, line: &str) {
     let mut width = 0;
     for ch in line.chars() {
         let len = ch.len_utf8();

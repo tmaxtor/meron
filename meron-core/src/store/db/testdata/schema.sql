@@ -1,4 +1,4 @@
-PRAGMA user_version = 46;
+PRAGMA user_version = 47;
 
 -- table account_secrets
 CREATE TABLE account_secrets (
@@ -290,6 +290,13 @@ CREATE VIRTUAL TABLE messages_recipients_fts USING fts5(
 CREATE TABLE meta (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
+);
+
+-- table microsoft_grants
+CREATE TABLE microsoft_grants (
+  email TEXT PRIMARY KEY,
+  id TEXT NOT NULL UNIQUE,
+  scopes TEXT NOT NULL DEFAULT ''
 );
 
 -- table observed_mail_identities
@@ -1060,14 +1067,14 @@ CREATE TRIGGER sync_carddav_books_update AFTER UPDATE OF id, account, url, enabl
 
 -- trigger sync_dav_accounts_delete
 CREATE TRIGGER sync_dav_accounts_delete AFTER DELETE ON dav_accounts
-             WHEN (SELECT applying FROM sync_state) = 0 AND ((1) AND (COALESCE(json_extract(CASE WHEN json_valid(OLD.json) THEN OLD.json END, '$.google'), 0) = 0))
+             WHEN (SELECT applying FROM sync_state) = 0 AND ((1) AND (COALESCE(json_extract(CASE WHEN json_valid(OLD.json) THEN OLD.json END, '$.google'), 0) = 0 AND COALESCE(json_extract(CASE WHEN json_valid(OLD.json) THEN OLD.json END, '$.microsoft'), 0) = 0))
              BEGIN
                  INSERT INTO sync_changes (source, row_key, deleted) VALUES ('dav_accounts', OLD.id, 1);
              END;
 
 -- trigger sync_dav_accounts_insert
 CREATE TRIGGER sync_dav_accounts_insert AFTER INSERT ON dav_accounts
-             WHEN (SELECT applying FROM sync_state) = 0 AND ((1) AND (COALESCE(json_extract(CASE WHEN json_valid(NEW.json) THEN NEW.json END, '$.google'), 0) = 0))
+             WHEN (SELECT applying FROM sync_state) = 0 AND ((1) AND (COALESCE(json_extract(CASE WHEN json_valid(NEW.json) THEN NEW.json END, '$.google'), 0) = 0 AND COALESCE(json_extract(CASE WHEN json_valid(NEW.json) THEN NEW.json END, '$.microsoft'), 0) = 0))
              BEGIN
                  INSERT INTO sync_changes (source, row_key, deleted) VALUES ('dav_accounts', NEW.id, 0);
              END;
@@ -1075,17 +1082,17 @@ CREATE TRIGGER sync_dav_accounts_insert AFTER INSERT ON dav_accounts
 -- trigger sync_dav_accounts_update
 CREATE TRIGGER sync_dav_accounts_update AFTER UPDATE OF id, json, server_url, username, display_name ON dav_accounts
              WHEN (SELECT applying FROM sync_state) = 0 AND (
-                 (((1) AND (COALESCE(json_extract(CASE WHEN json_valid(OLD.json) THEN OLD.json END, '$.google'), 0) = 0)) AND (NOT ((1) AND (COALESCE(json_extract(CASE WHEN json_valid(NEW.json) THEN NEW.json END, '$.google'), 0) = 0)) OR OLD.id IS NOT NEW.id))
-                 OR (((1) AND (COALESCE(json_extract(CASE WHEN json_valid(NEW.json) THEN NEW.json END, '$.google'), 0) = 0)) AND (NOT ((1) AND (COALESCE(json_extract(CASE WHEN json_valid(OLD.json) THEN OLD.json END, '$.google'), 0) = 0)) OR OLD.id IS NOT NEW.id OR OLD.server_url IS NOT NEW.server_url
+                 (((1) AND (COALESCE(json_extract(CASE WHEN json_valid(OLD.json) THEN OLD.json END, '$.google'), 0) = 0 AND COALESCE(json_extract(CASE WHEN json_valid(OLD.json) THEN OLD.json END, '$.microsoft'), 0) = 0)) AND (NOT ((1) AND (COALESCE(json_extract(CASE WHEN json_valid(NEW.json) THEN NEW.json END, '$.google'), 0) = 0 AND COALESCE(json_extract(CASE WHEN json_valid(NEW.json) THEN NEW.json END, '$.microsoft'), 0) = 0)) OR OLD.id IS NOT NEW.id))
+                 OR (((1) AND (COALESCE(json_extract(CASE WHEN json_valid(NEW.json) THEN NEW.json END, '$.google'), 0) = 0 AND COALESCE(json_extract(CASE WHEN json_valid(NEW.json) THEN NEW.json END, '$.microsoft'), 0) = 0)) AND (NOT ((1) AND (COALESCE(json_extract(CASE WHEN json_valid(OLD.json) THEN OLD.json END, '$.google'), 0) = 0 AND COALESCE(json_extract(CASE WHEN json_valid(OLD.json) THEN OLD.json END, '$.microsoft'), 0) = 0)) OR OLD.id IS NOT NEW.id OR OLD.server_url IS NOT NEW.server_url
                      OR OLD.username IS NOT NEW.username
                      OR OLD.display_name IS NOT NEW.display_name
                      OR json_extract(CASE WHEN json_valid(OLD.json) THEN OLD.json END, '$.sync_interval') IS NOT json_extract(CASE WHEN json_valid(NEW.json) THEN NEW.json END, '$.sync_interval')))
              )
              BEGIN
                  INSERT INTO sync_changes (source, row_key, deleted) SELECT 'dav_accounts', OLD.id, 1
-                 WHERE ((1) AND (COALESCE(json_extract(CASE WHEN json_valid(OLD.json) THEN OLD.json END, '$.google'), 0) = 0)) AND (NOT ((1) AND (COALESCE(json_extract(CASE WHEN json_valid(NEW.json) THEN NEW.json END, '$.google'), 0) = 0)) OR OLD.id IS NOT NEW.id);
+                 WHERE ((1) AND (COALESCE(json_extract(CASE WHEN json_valid(OLD.json) THEN OLD.json END, '$.google'), 0) = 0 AND COALESCE(json_extract(CASE WHEN json_valid(OLD.json) THEN OLD.json END, '$.microsoft'), 0) = 0)) AND (NOT ((1) AND (COALESCE(json_extract(CASE WHEN json_valid(NEW.json) THEN NEW.json END, '$.google'), 0) = 0 AND COALESCE(json_extract(CASE WHEN json_valid(NEW.json) THEN NEW.json END, '$.microsoft'), 0) = 0)) OR OLD.id IS NOT NEW.id);
                  INSERT INTO sync_changes (source, row_key, deleted) SELECT 'dav_accounts', NEW.id, 0
-                 WHERE ((1) AND (COALESCE(json_extract(CASE WHEN json_valid(NEW.json) THEN NEW.json END, '$.google'), 0) = 0)) AND (NOT ((1) AND (COALESCE(json_extract(CASE WHEN json_valid(OLD.json) THEN OLD.json END, '$.google'), 0) = 0)) OR OLD.id IS NOT NEW.id OR OLD.server_url IS NOT NEW.server_url
+                 WHERE ((1) AND (COALESCE(json_extract(CASE WHEN json_valid(NEW.json) THEN NEW.json END, '$.google'), 0) = 0 AND COALESCE(json_extract(CASE WHEN json_valid(NEW.json) THEN NEW.json END, '$.microsoft'), 0) = 0)) AND (NOT ((1) AND (COALESCE(json_extract(CASE WHEN json_valid(OLD.json) THEN OLD.json END, '$.google'), 0) = 0 AND COALESCE(json_extract(CASE WHEN json_valid(OLD.json) THEN OLD.json END, '$.microsoft'), 0) = 0)) OR OLD.id IS NOT NEW.id OR OLD.server_url IS NOT NEW.server_url
                      OR OLD.username IS NOT NEW.username
                      OR OLD.display_name IS NOT NEW.display_name
                      OR json_extract(CASE WHEN json_valid(OLD.json) THEN OLD.json END, '$.sync_interval') IS NOT json_extract(CASE WHEN json_valid(NEW.json) THEN NEW.json END, '$.sync_interval'));
@@ -1094,7 +1101,8 @@ CREATE TRIGGER sync_dav_accounts_update AFTER UPDATE OF id, json, server_url, us
 -- trigger sync_dav_calendars_delete
 CREATE TRIGGER sync_dav_calendars_delete AFTER DELETE ON dav_calendars
              WHEN (SELECT applying FROM sync_state) = 0 AND ((1) AND (EXISTS (SELECT 1 FROM dav_accounts AS a WHERE a.id = OLD.account
-             AND COALESCE(json_extract(a.json, '$.google'), 0) = 0)))
+             AND COALESCE(json_extract(a.json, '$.google'), 0) = 0
+             AND COALESCE(json_extract(a.json, '$.microsoft'), 0) = 0)))
              BEGIN
                  INSERT INTO sync_changes (source, row_key, deleted) VALUES ('dav_calendars', OLD.id, 1);
              END;
@@ -1102,7 +1110,8 @@ CREATE TRIGGER sync_dav_calendars_delete AFTER DELETE ON dav_calendars
 -- trigger sync_dav_calendars_insert
 CREATE TRIGGER sync_dav_calendars_insert AFTER INSERT ON dav_calendars
              WHEN (SELECT applying FROM sync_state) = 0 AND ((1) AND (EXISTS (SELECT 1 FROM dav_accounts AS a WHERE a.id = NEW.account
-             AND COALESCE(json_extract(a.json, '$.google'), 0) = 0)))
+             AND COALESCE(json_extract(a.json, '$.google'), 0) = 0
+             AND COALESCE(json_extract(a.json, '$.microsoft'), 0) = 0)))
              BEGIN
                  INSERT INTO sync_changes (source, row_key, deleted) VALUES ('dav_calendars', NEW.id, 0);
              END;
@@ -1111,11 +1120,15 @@ CREATE TRIGGER sync_dav_calendars_insert AFTER INSERT ON dav_calendars
 CREATE TRIGGER sync_dav_calendars_update AFTER UPDATE OF id, account, url, enabled, json ON dav_calendars
              WHEN (SELECT applying FROM sync_state) = 0 AND (
                  (((1) AND (EXISTS (SELECT 1 FROM dav_accounts AS a WHERE a.id = OLD.account
-             AND COALESCE(json_extract(a.json, '$.google'), 0) = 0))) AND (NOT ((1) AND (EXISTS (SELECT 1 FROM dav_accounts AS a WHERE a.id = NEW.account
-             AND COALESCE(json_extract(a.json, '$.google'), 0) = 0))) OR OLD.id IS NOT NEW.id))
+             AND COALESCE(json_extract(a.json, '$.google'), 0) = 0
+             AND COALESCE(json_extract(a.json, '$.microsoft'), 0) = 0))) AND (NOT ((1) AND (EXISTS (SELECT 1 FROM dav_accounts AS a WHERE a.id = NEW.account
+             AND COALESCE(json_extract(a.json, '$.google'), 0) = 0
+             AND COALESCE(json_extract(a.json, '$.microsoft'), 0) = 0))) OR OLD.id IS NOT NEW.id))
                  OR (((1) AND (EXISTS (SELECT 1 FROM dav_accounts AS a WHERE a.id = NEW.account
-             AND COALESCE(json_extract(a.json, '$.google'), 0) = 0))) AND (NOT ((1) AND (EXISTS (SELECT 1 FROM dav_accounts AS a WHERE a.id = OLD.account
-             AND COALESCE(json_extract(a.json, '$.google'), 0) = 0))) OR OLD.id IS NOT NEW.id OR OLD.account IS NOT NEW.account
+             AND COALESCE(json_extract(a.json, '$.google'), 0) = 0
+             AND COALESCE(json_extract(a.json, '$.microsoft'), 0) = 0))) AND (NOT ((1) AND (EXISTS (SELECT 1 FROM dav_accounts AS a WHERE a.id = OLD.account
+             AND COALESCE(json_extract(a.json, '$.google'), 0) = 0
+             AND COALESCE(json_extract(a.json, '$.microsoft'), 0) = 0))) OR OLD.id IS NOT NEW.id OR OLD.account IS NOT NEW.account
                      OR OLD.url IS NOT NEW.url
                      OR OLD.enabled IS NOT NEW.enabled
                      OR json_extract(CASE WHEN json_valid(OLD.json) THEN OLD.json END, '$.tasks_enabled') IS NOT json_extract(CASE WHEN json_valid(NEW.json) THEN NEW.json END, '$.tasks_enabled')
@@ -1124,12 +1137,16 @@ CREATE TRIGGER sync_dav_calendars_update AFTER UPDATE OF id, account, url, enabl
              BEGIN
                  INSERT INTO sync_changes (source, row_key, deleted) SELECT 'dav_calendars', OLD.id, 1
                  WHERE ((1) AND (EXISTS (SELECT 1 FROM dav_accounts AS a WHERE a.id = OLD.account
-             AND COALESCE(json_extract(a.json, '$.google'), 0) = 0))) AND (NOT ((1) AND (EXISTS (SELECT 1 FROM dav_accounts AS a WHERE a.id = NEW.account
-             AND COALESCE(json_extract(a.json, '$.google'), 0) = 0))) OR OLD.id IS NOT NEW.id);
+             AND COALESCE(json_extract(a.json, '$.google'), 0) = 0
+             AND COALESCE(json_extract(a.json, '$.microsoft'), 0) = 0))) AND (NOT ((1) AND (EXISTS (SELECT 1 FROM dav_accounts AS a WHERE a.id = NEW.account
+             AND COALESCE(json_extract(a.json, '$.google'), 0) = 0
+             AND COALESCE(json_extract(a.json, '$.microsoft'), 0) = 0))) OR OLD.id IS NOT NEW.id);
                  INSERT INTO sync_changes (source, row_key, deleted) SELECT 'dav_calendars', NEW.id, 0
                  WHERE ((1) AND (EXISTS (SELECT 1 FROM dav_accounts AS a WHERE a.id = NEW.account
-             AND COALESCE(json_extract(a.json, '$.google'), 0) = 0))) AND (NOT ((1) AND (EXISTS (SELECT 1 FROM dav_accounts AS a WHERE a.id = OLD.account
-             AND COALESCE(json_extract(a.json, '$.google'), 0) = 0))) OR OLD.id IS NOT NEW.id OR OLD.account IS NOT NEW.account
+             AND COALESCE(json_extract(a.json, '$.google'), 0) = 0
+             AND COALESCE(json_extract(a.json, '$.microsoft'), 0) = 0))) AND (NOT ((1) AND (EXISTS (SELECT 1 FROM dav_accounts AS a WHERE a.id = OLD.account
+             AND COALESCE(json_extract(a.json, '$.google'), 0) = 0
+             AND COALESCE(json_extract(a.json, '$.microsoft'), 0) = 0))) OR OLD.id IS NOT NEW.id OR OLD.account IS NOT NEW.account
                      OR OLD.url IS NOT NEW.url
                      OR OLD.enabled IS NOT NEW.enabled
                      OR json_extract(CASE WHEN json_valid(OLD.json) THEN OLD.json END, '$.tasks_enabled') IS NOT json_extract(CASE WHEN json_valid(NEW.json) THEN NEW.json END, '$.tasks_enabled')

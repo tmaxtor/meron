@@ -287,6 +287,306 @@ pub(super) fn syncs(calendar: &store::DavCalendar, tasks_on: bool) -> bool {
     calendar.syncs_events() || (tasks_on && calendar.syncs_tasks())
 }
 
+/// Sync every enabled calendar of a Microsoft Graph account: push local edits
+/// (creates/updates/deletions, honoring `moved_to`), then pull deltas (or full
+/// fallback snapshot).
+pub fn sync_microsoft_account(
+    db: &impl Db,
+    client: &super::microsoft::MicrosoftClient,
+    account_id: &str,
+) -> Report {
+    let mut report = Report::default();
+    let result = db
+        .with(|conn| store::account(conn, account_id))
+        .and_then(|account| account.ok_or_else(|| anyhow!("no such calendar account: {account_id}")));
+    let account = match result {
+        Ok(account) => account,
+        Err(err) => {
+            report.fail(err);
+            return report;
+        }
+    };
+    if let Some(error) = account.cooldown_error(db::now_unix()) {
+        report.error = error;
+        return report;
+    }
+
+    let mut retry_at = 0;
+    let mut throttle_count = 0;
+    if let Err(err) = sync_microsoft_calendars(db, client, &account, &mut report) {
+        if let Some(throttle) = err.downcast_ref::<RateLimited>() {
+            throttle_count = account.throttle_count.saturating_add(1);
+            let base = 30_i64 << (throttle_count - 1).min(5);
+            let delay = (base + rand::thread_rng().gen_range(0..=base / 4))
+                .max(throttle.retry_after.unwrap_or(0));
+            retry_at = db::now_unix().saturating_add(delay);
+            report.error.clear();
+        }
+        report.fail(err);
+    }
+    if let Err(err) = db.with(|conn| {
+        store::record_sync_with_retry(conn, account_id, &report.error, retry_at, throttle_count)
+    }) {
+        report.fail(err);
+    }
+    report
+}
+
+fn sync_microsoft_calendars(
+    db: &impl Db,
+    client: &super::microsoft::MicrosoftClient,
+    account: &store::DavAccount,
+    report: &mut Report,
+) -> Result<()> {
+    let account_id = &account.id;
+    let (listed, default_url) = client.calendars()?;
+    let calendars = db.with(|conn| {
+        let Some(current) = store::account(conn, account_id)? else {
+            return Ok(None);
+        };
+        if let Some(default_url) = &default_url
+            && current.home != *default_url
+        {
+            store::save_account(
+                conn,
+                &store::DavAccount {
+                    home: default_url.clone(),
+                    ..current
+                },
+            )?;
+        }
+        let before = store::event_count(conn, account_id)?;
+        let calendars = store::reconcile_calendars(conn, account_id, &listed)?;
+        report.pulled += before.saturating_sub(store::event_count(conn, account_id)?);
+        Ok(Some(calendars))
+    })?;
+    let Some(calendars) = calendars else {
+        return Ok(());
+    };
+    let synced: Vec<&DavCalendar> = calendars.iter().filter(|c| c.syncs_events()).collect();
+    let mut needs_pull = HashSet::new();
+    for pass in [Pass::Writes, Pass::Deletions] {
+        for calendar in synced.iter().filter(|c| !c.read_only) {
+            match push_microsoft(db, client, calendar, pass) {
+                Ok(pushed) => {
+                    report.pushed += pushed.sent;
+                    report.pulled += pushed.conflicts;
+                    if pushed.conflicts > 0 || pushed.sent > 0 {
+                        needs_pull.insert(calendar.id.clone());
+                    }
+                    if let Some(err) = pushed.error {
+                        if err.is::<RateLimited>() {
+                            return Err(err);
+                        }
+                        report.fail(err.context(format!("calendar {}", calendar.name)));
+                    }
+                }
+                Err(err) if err.is::<crate::microsoft_grant::Rejected>() => return Err(err),
+                Err(err) => report.fail(err.context(format!("calendar {}", calendar.name))),
+            }
+        }
+    }
+    for calendar in synced {
+        let relist = db::now_unix() - calendar.listed_at > RELIST_AFTER_SECS;
+        let token = if relist { "" } else { calendar.sync_token.as_str() };
+        let pulled = match client.pull_events(&calendar.url, token) {
+            Ok(pulled) => pulled,
+            Err(err) if err.is::<SyncTokenInvalid>() && !token.is_empty() => {
+                client.pull_events(&calendar.url, "")?
+            }
+            Err(err) if err.is::<crate::microsoft_grant::Rejected>() || err.is::<RateLimited>() => {
+                return Err(err);
+            }
+            Err(err) => {
+                report.fail(err.context(format!("calendar {}", calendar.name)));
+                continue;
+            }
+        };
+        let _ = needs_pull.contains(&calendar.id);
+        let applied = db.with(|conn| {
+            if !store::calendar(conn, &calendar.id)?.is_some_and(|c| c.syncs_events()) {
+                return Ok(0);
+            }
+            let known = store::objects(conn, &calendar.id)?;
+            let mut count = 0;
+            let mut seen_urls = HashSet::new();
+            for object in &pulled.objects {
+                seen_urls.insert(object.url.as_str());
+                count += apply_remote(conn, calendar, object)? as usize;
+            }
+            let mut removed: Vec<String> = pulled.removed.clone();
+            if pulled.full_snapshot {
+                for k in &known {
+                    if k.state != CREATED && !seen_urls.contains(k.url.as_str()) {
+                        removed.push(k.url.clone());
+                    }
+                }
+            }
+            for url in &removed {
+                count += apply_removal(conn, calendar, url)? as usize;
+            }
+            store::set_synced(conn, &calendar.id, "", &pulled.delta_link, pulled.full_snapshot)?;
+            Ok(count)
+        })?;
+        report.pulled += applied;
+    }
+    Ok(())
+}
+
+fn push_microsoft(
+    db: &impl Db,
+    client: &super::microsoft::MicrosoftClient,
+    calendar: &DavCalendar,
+    pass: Pass,
+) -> Result<Pushed> {
+    let pending = db.with(|conn| store::pending(conn, &calendar.id))?;
+    let mut pushed = Pushed::default();
+    for object in pending {
+        if todo::is_task(&object.local_id) {
+            continue;
+        }
+        let outcome = match (pass, object.state == DELETED) {
+            (Pass::Deletions, true) => push_microsoft_deletion(db, client, calendar, &object),
+            (Pass::Writes, false) => push_microsoft_write(db, client, calendar, &object),
+            _ => continue,
+        };
+        match outcome {
+            Ok(Sent::Done) => pushed.sent += 1,
+            Ok(Sent::Conflict) => pushed.conflicts += 1,
+            Ok(Sent::Waiting) => {}
+            Err(err) if err.is::<crate::microsoft_grant::Rejected>() => return Err(err),
+            Err(err) if err.is::<RateLimited>() => {
+                pushed.error = Some(err);
+                break;
+            }
+            Err(err) => {
+                pushed.error.get_or_insert(err);
+            }
+        }
+    }
+    Ok(pushed)
+}
+
+fn push_microsoft_deletion(
+    db: &impl Db,
+    client: &super::microsoft::MicrosoftClient,
+    calendar: &DavCalendar,
+    object: &DavObject,
+) -> Result<Sent> {
+    let Some(object) = db
+        .with(|conn| store::object(conn, &object.calendar, &object.url))?
+        .filter(|row| row.state == DELETED)
+    else {
+        return Ok(Sent::Waiting);
+    };
+    if !object.moved_to.is_empty() {
+        let destination = db.with(|conn| store::object_at(conn, &object.moved_to))?;
+        let landed = destination.as_ref().is_none_or(|d| d.state != CREATED);
+        if !landed {
+            return Ok(Sent::Waiting);
+        }
+    }
+    let etag = Some(object.etag.as_str()).filter(|e| !e.is_empty());
+    let outcome = match client.delete_event(&object.url, etag) {
+        Ok(()) => Sent::Done,
+        Err(err) if err.is::<PreconditionFailed>() => Sent::Conflict,
+        Err(err) => return Err(err),
+    };
+    let server = match outcome {
+        Sent::Conflict => client.get_event(&object.url)?,
+        _ => None,
+    };
+    db.with(|conn| match store::object(conn, &object.calendar, &object.url)? {
+        Some(current) if current.state != DELETED && !current.local_id.is_empty() => {
+            store::save_object(
+                conn,
+                &DavObject {
+                    etag: String::new(),
+                    state: if server.is_some() { CHANGED } else { CREATED }.into(),
+                    moved_to: String::new(),
+                    ..current
+                },
+            )
+        }
+        _ => {
+            store::delete_object(conn, &object.calendar, &object.url)?;
+            match &server {
+                Some(copy) => apply_remote(conn, calendar, copy).map(drop),
+                None => Ok(()),
+            }
+        }
+    })?;
+    Ok(outcome)
+}
+
+fn push_microsoft_write(
+    db: &impl Db,
+    client: &super::microsoft::MicrosoftClient,
+    calendar: &DavCalendar,
+    object: &DavObject,
+) -> Result<Sent> {
+    let (row, event, content) = db.with(|conn| {
+        let row = store::object(conn, &object.calendar, &object.url)?
+            .filter(|r| r.state == CREATED || r.state == CHANGED);
+        let event = match &row {
+            Some(row) => db::event(conn, &row.local_id)?,
+            None => None,
+        };
+        let content = event.as_ref().map(|e| e.ics.clone());
+        Ok((row, event, content))
+    })?;
+    let Some(row) = row else {
+        return Ok(Sent::Waiting);
+    };
+    let (Some(event), Some(content)) = (event, content) else {
+        db.with(|conn| store::delete_object(conn, &row.calendar, &row.url))?;
+        return Ok(Sent::Waiting);
+    };
+    let create = row.state == CREATED;
+    let etag = Some(row.etag.as_str()).filter(|e| !e.is_empty());
+    let written = if create {
+        client.create_event(&calendar.url, &event)
+    } else if !event.invite_uid.is_empty() {
+        client
+            .respond_event(&row.url, &event.response)
+            .and_then(|()| client.update_event(&row.url, etag, &event))
+    } else {
+        client.update_event(&row.url, etag, &event)
+    };
+    match written {
+        Ok(written) => {
+            db.with(|conn| complete_write(conn, &row, &content, written))?;
+            Ok(Sent::Done)
+        }
+        Err(err) if err.is::<PreconditionFailed>() => {
+            if let Some(server) = client.get_event(&row.url)? {
+                db.with(|conn| {
+                    let Some(current) = store::object(conn, &row.calendar, &row.url)? else {
+                        return Ok(());
+                    };
+                    if current.state != row.state || current.local_id != row.local_id {
+                        return Ok(());
+                    }
+                    store::save_object(
+                        conn,
+                        &DavObject {
+                            etag: String::new(),
+                            state: String::new(),
+                            moved_to: String::new(),
+                            ..current
+                        },
+                    )?;
+                    take_in(conn, calendar, &server, false).map(drop)
+                })?;
+            } else {
+                db.with(|conn| apply_removal(conn, calendar, &row.url).map(drop))?;
+            }
+            Ok(Sent::Conflict)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 // An empty sync token returns a full snapshot, so missing objects are deletions.
 fn full_sync_changes(mut changes: super::Changes, known: &[DavObject]) -> super::Changes {
     let reported: HashSet<_> = changes

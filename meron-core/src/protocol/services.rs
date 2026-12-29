@@ -163,7 +163,11 @@ fn announce(method: &str, result: &Value) {
     };
     if method.starts_with("caldav.") {
         let events: &[&str] = match method {
-            "caldav.add" | "caldav.addGoogle" | "caldav.setPassword" | "caldav.setSyncInterval" => {
+            "caldav.add"
+            | "caldav.addGoogle"
+            | "caldav.addMicrosoft"
+            | "caldav.setPassword"
+            | "caldav.setSyncInterval" => {
                 &["caldav.changed"]
             }
             "caldav.createCalendar"

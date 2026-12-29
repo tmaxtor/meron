@@ -54,7 +54,8 @@ fn client(p: &Value) -> Result<oauth::Client, String> {
         | "outlook"
         | oauth::GOOGLE_CALENDAR_PROVIDER
         | oauth::GOOGLE_CONTACTS_PROVIDER
-        | oauth::GOOGLE_TASKS_PROVIDER) => Ok(default_oauth_client(provider)),
+        | oauth::GOOGLE_TASKS_PROVIDER
+        | oauth::MICROSOFT_CALENDAR_PROVIDER) => Ok(default_oauth_client(provider)),
         _ => Err("unsupported oauth provider".to_string()),
     }
 }

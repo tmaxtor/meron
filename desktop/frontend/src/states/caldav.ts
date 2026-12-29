@@ -27,6 +27,7 @@ export type CalendarAccount = {
   server_url: string
   username: string
   google: boolean
+  microsoft?: boolean
   /** The name the user gave; empty for a Google account that goes by its
    * mailbox's. */
   display_name: string
@@ -95,6 +96,16 @@ export async function connectGoogleCalendar({ accountId, email }: { accountId?: 
   const res = await invoke<{ account_id: string; accounts?: CalendarAccount[] }>('caldav.connectGoogle', {
     account_id: accountId,
     login_hint: email,
+  })
+  setAccounts(res)
+  refreshCalendars()
+  return res?.account_id
+}
+
+export async function connectMicrosoftCalendar({ accountId, email }: { accountId?: string; email?: string }) {
+  const res = await invoke<{ account_id: string; accounts?: CalendarAccount[] }>('caldav.connectMicrosoft', {
+    account_id: accountId,
+    login_hint: email ?? '',
   })
   setAccounts(res)
   refreshCalendars()

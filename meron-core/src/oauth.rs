@@ -29,6 +29,10 @@ pub const OUTLOOK_SCOPES: &str = "https://outlook.office.com/IMAP.AccessAsUser.A
 /// refresh token as a token of its own (see `fetch_photo`).
 pub const OUTLOOK_PHOTO_SCOPE: &str = "https://graph.microsoft.com/User.Read";
 pub const OUTLOOK_PHOTO_URL: &str = "https://graph.microsoft.com/v1.0/me/photo/$value";
+pub const MICROSOFT_CALENDAR_PROVIDER: &str = "microsoft_calendar";
+pub const MICROSOFT_CALENDAR_SCOPE: &str = "https://graph.microsoft.com/Calendars.ReadWrite";
+pub const MICROSOFT_GRAPH_BASE_URL: &str = "https://graph.microsoft.com/v1.0";
+pub const MICROSOFT_CALENDAR_SCOPES: &str = "offline_access openid email profile https://graph.microsoft.com/User.Read https://graph.microsoft.com/Calendars.ReadWrite";
 
 const PHOTO_MAX_BYTES: u64 = 5 * 1024 * 1024;
 
@@ -86,15 +90,24 @@ pub struct Client {
     pub provider: String,
     pub client_id: String,
     pub client_secret: String,
+    pub authorize_url: String,
     pub token_url: String,
     pub userinfo_url: String,
     pub photo_url: String,
 }
 
 impl Client {
+    pub fn authorize_url(&self) -> &str {
+        match (self.authorize_url.trim(), self.provider.as_str()) {
+            ("", "outlook" | MICROSOFT_CALENDAR_PROVIDER) => OUTLOOK_AUTHORIZE_URL,
+            ("", _) => GOOGLE_AUTHORIZE_URL,
+            (url, _) => url,
+        }
+    }
+
     pub fn token_url(&self) -> &str {
         match (self.token_url.trim(), self.provider.as_str()) {
-            ("", "outlook") => OUTLOOK_TOKEN_URL,
+            ("", "outlook" | MICROSOFT_CALENDAR_PROVIDER) => OUTLOOK_TOKEN_URL,
             ("", _) => GOOGLE_TOKEN_URL,
             (url, _) => url,
         }
@@ -172,6 +185,15 @@ pub fn authorize_url(
     also: &[&str],
 ) -> Result<String, String> {
     let outlook_scopes = format!("{OUTLOOK_SCOPES} {OUTLOOK_PHOTO_SCOPE}");
+    let ms_calendar_scopes = {
+        let mut scopes: Vec<&str> = MICROSOFT_CALENDAR_SCOPES.split_whitespace().collect();
+        for scope in also {
+            if scope.starts_with("https://graph.microsoft.com/") && !scopes.contains(scope) {
+                scopes.push(scope);
+            }
+        }
+        scopes.join(" ")
+    };
     let dav_scopes = |own: &str| {
         let mut scopes = vec!["openid", "email", own];
         for scope in also {
@@ -189,7 +211,8 @@ pub fn authorize_url(
         GOOGLE_CALENDAR_PROVIDER => (GOOGLE_AUTHORIZE_URL, calendar_scopes.as_str()),
         GOOGLE_TASKS_PROVIDER => (GOOGLE_AUTHORIZE_URL, tasks_scopes.as_str()),
         GOOGLE_CONTACTS_PROVIDER => (GOOGLE_AUTHORIZE_URL, contacts_scopes.as_str()),
-        "outlook" => (OUTLOOK_AUTHORIZE_URL, outlook_scopes.as_str()),
+        "outlook" => (client.authorize_url(), outlook_scopes.as_str()),
+        MICROSOFT_CALENDAR_PROVIDER => (client.authorize_url(), ms_calendar_scopes.as_str()),
         _ => return Err("unsupported oauth provider".to_string()),
     };
     let mut url = url::Url::parse(base).map_err(|err| err.to_string())?;
@@ -208,7 +231,9 @@ pub fn authorize_url(
             query
                 .append_pair("access_type", "offline")
                 .append_pair("prompt", "consent");
-        } else if base == OUTLOOK_AUTHORIZE_URL && login_hint.is_empty() {
+        } else if matches!(client.provider.as_str(), "outlook" | MICROSOFT_CALENDAR_PROVIDER)
+            && login_hint.is_empty()
+        {
             // Let users pick another Microsoft account instead of reusing the browser session.
             query.append_pair("prompt", "select_account");
         }
@@ -242,6 +267,8 @@ pub fn exchange_code(
     }
     if client.provider == "outlook" {
         form.push(("scope", OUTLOOK_SCOPES));
+    } else if client.provider == MICROSOFT_CALENDAR_PROVIDER {
+        form.push(("scope", MICROSOFT_CALENDAR_SCOPES));
     }
     let tokens = post_token(client.token_url(), form, "oauth code exchange")?;
     if client.provider == "gmail" && !grants_gmail(&tokens) {
@@ -275,11 +302,61 @@ pub fn refresh_google_dav(client: &Client, refresh_token: &str) -> Result<Tokens
     )
 }
 
+/// Refresh a Microsoft Graph grant for `scope`, keeping offline/OIDC scopes.
+pub fn refresh_microsoft_graph(
+    client: &Client,
+    refresh_token: &str,
+    scope: &str,
+) -> Result<Tokens, String> {
+    let mut scopes = vec!["offline_access", "openid", "email", "profile"];
+    for part in scope.split_whitespace() {
+        if !scopes.contains(&part) {
+            scopes.push(part);
+        }
+    }
+    let scope_value = scopes.join(" ");
+    post_token(
+        client.token_url(),
+        vec![
+            ("client_id", &client.client_id),
+            ("refresh_token", refresh_token),
+            ("grant_type", "refresh_token"),
+            ("scope", &scope_value),
+        ],
+        "Microsoft token refresh",
+    )
+}
+
 /// The account's email and name: Google's userinfo endpoint, or the claims of
-/// Microsoft's id_token (Graph is a resource the IMAP/SMTP token can't address).
+/// Microsoft's id_token (with Graph `/me` fallback for calendar sign-in when
+/// the `id_token` lacks an email address).
 pub fn fetch_profile(client: &Client, tokens: &Tokens) -> Result<Profile, String> {
     if client.provider == "outlook" {
         let (email, name) = parse_id_token_claims(tokens.id_token.as_deref().unwrap_or(""));
+        return Ok(Profile {
+            email,
+            name,
+            picture: String::new(),
+        });
+    }
+    if client.provider == MICROSOFT_CALENDAR_PROVIDER {
+        let (mut email, mut name) = parse_id_token_claims(tokens.id_token.as_deref().unwrap_or(""));
+        if !email.contains('@') || name.is_empty() {
+            let me_url = match client.userinfo_url.trim() {
+                "" => format!(
+                    "{MICROSOFT_GRAPH_BASE_URL}/me?$select=displayName,mail,userPrincipalName"
+                ),
+                url => url.to_string(),
+            };
+            if let Ok(me) = fetch_microsoft_me(&me_url, &tokens.access_token) {
+                if !email.contains('@') && me.email.contains('@') {
+                    email = me.email;
+                }
+                if name.is_empty() && !me.name.is_empty() {
+                    name = me.name;
+                }
+            }
+        }
         return Ok(Profile {
             email,
             name,
@@ -396,6 +473,47 @@ pub fn parse_id_token_claims(id_token: &str) -> (String, String) {
                 .join(" ")
         });
     (email, name)
+}
+
+fn fetch_microsoft_me(url: &str, access_token: &str) -> Result<Profile, String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Me {
+        display_name: Option<String>,
+        mail: Option<String>,
+        user_principal_name: Option<String>,
+    }
+    let mut resp = agent()?
+        .get(url)
+        .header("Authorization", &format!("Bearer {access_token}"))
+        .config()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(8)))
+        .build()
+        .call()
+        .map_err(|err| format!("Microsoft /me request: {err:#}"))?;
+    let status = resp.status();
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|err| format!("read Microsoft /me response: {err:#}"))?;
+    if !status.is_success() {
+        return Err(format!("Microsoft /me failed ({status}): {body}"));
+    }
+    let me: Me = serde_json::from_str(&body)
+        .map_err(|err| format!("parse Microsoft /me response: {err}"))?;
+    let trimmed = |v: Option<String>| v.unwrap_or_default().trim().to_string();
+    let mail = trimmed(me.mail);
+    let email = if mail.contains('@') {
+        mail
+    } else {
+        trimmed(me.user_principal_name)
+    };
+    Ok(Profile {
+        email,
+        name: trimmed(me.display_name),
+        picture: String::new(),
+    })
 }
 
 fn agent() -> Result<ureq::Agent, String> {
@@ -701,5 +819,42 @@ mod tests {
         assert!(rx.recv().unwrap().contains("Bearer graph"));
         // No photo: Graph answers 404.
         assert!(fetch_photo(&client, "imap", "refresh", "").is_err());
+    }
+
+    #[test]
+    fn microsoft_calendar_authorize_exchange_and_me_fallback() {
+        let (base, rx) = serve(vec![
+            (
+                "application/json",
+                br#"{"access_token":"graph-tok","refresh_token":"ms-ref","expires_in":3600,"scope":"openid email Calendars.ReadWrite"}"#.to_vec(),
+            ),
+            (
+                "application/json",
+                br#"{"displayName":"Ada Work","mail":"ada@contoso.com","userPrincipalName":"ada@contoso.onmicrosoft.com"}"#.to_vec(),
+            ),
+        ]);
+        let client = Client {
+            provider: MICROSOFT_CALENDAR_PROVIDER.into(),
+            client_id: "ms-client".into(),
+            token_url: format!("{base}/token"),
+            userinfo_url: format!("{base}/me"),
+            ..Client::default()
+        };
+        let auth = authorize_url(&client, "http://127.0.0.1:1234", "st", "ch", "", &[]).unwrap();
+        assert!(auth.starts_with(OUTLOOK_AUTHORIZE_URL));
+        assert!(auth.contains("Calendars.ReadWrite"));
+        assert!(auth.contains("prompt=select_account"));
+        assert!(!auth.contains("IMAP.AccessAsUser.All"));
+
+        let tokens = exchange_code(&client, "code1", "http://127.0.0.1:1234", "ver").unwrap();
+        let req = rx.recv().unwrap();
+        assert!(req.contains("Calendars.ReadWrite"), "{req}");
+        assert!(!req.contains("IMAP.AccessAsUser.All"), "{req}");
+
+        let profile = fetch_profile(&client, &tokens).unwrap();
+        assert_eq!(profile.email, "ada@contoso.com");
+        assert_eq!(profile.name, "Ada Work");
+        let me_req = rx.recv().unwrap();
+        assert!(me_req.contains("Bearer graph-tok"), "{me_req}");
     }
 }

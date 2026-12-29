@@ -31,7 +31,7 @@ pub(crate) async fn dispatch(
     }
     match req.method.as_str() {
         // A new account, or a calendar turned on, has events to fetch.
-        "caldav.add" | "caldav.addGoogle" | "caldav.setPassword" => {
+        "caldav.add" | "caldav.addGoogle" | "caldav.addMicrosoft" | "caldav.setPassword" => {
             let account = result
                 .get("account_id")
                 .and_then(Value::as_str)

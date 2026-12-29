@@ -817,6 +817,8 @@ func (a *App) invokeLocal(ctx context.Context, command string, payload map[strin
 		return a.oauthPollProfile("outlook", payload), nil
 	case "caldav.connectGoogle":
 		return a.connectGoogleCalendar(ctx, payload)
+	case "caldav.connectMicrosoft":
+		return a.connectMicrosoftCalendar(ctx, payload)
 	case "googleTasks.connect":
 		return a.connectGoogleService(ctx, payload, "google_tasks", "googleTasks.add")
 	case "googleTasks.accounts", "googleTasks.sync", "googleTasks.remove":
@@ -886,7 +888,7 @@ func (a *App) invokeLocal(ctx context.Context, command string, payload map[strin
 		}
 		// Synced calendar accounts; the password in caldav.add and
 		// caldav.setPassword is never logged (Invoke logs only the name).
-		if strings.HasPrefix(command, "caldav.") && command != "caldav.addGoogle" {
+		if strings.HasPrefix(command, "caldav.") && command != "caldav.addGoogle" && command != "caldav.addMicrosoft" {
 			return a.calendarInvoke(command, payload)
 		}
 		if strings.HasPrefix(command, "carddav.") && command != "carddav.addGoogle" {
